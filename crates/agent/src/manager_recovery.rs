@@ -120,6 +120,7 @@ mod tests {
             continue_generation: true,
             model_override: Some("recovery-model".to_owned()),
             retained_provider_history: vec![crate::RetainedProviderHistoryMessage {
+                pending_approval: None,
                 sequence: 1,
                 message: ChatMessage::tool_result("tool_1", "read_file", "{}"),
             }],

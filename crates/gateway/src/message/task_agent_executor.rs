@@ -12945,6 +12945,9 @@ async fn render_context_policy(
             .map(|value| format!("Context:\n{value}"))),
         _ if history_is_separate => Ok(None),
         TaskAgentContextMode::SummaryOnly => match frozen_parent_history {
+            Some(history) if linked_history.is_some() && policy.include_parent_summary => {
+                Ok(render_linked_summary(history))
+            }
             Some(history) => Ok(render_frozen_parent_summary(
                 history,
                 policy.include_parent_summary,
@@ -12989,6 +12992,19 @@ async fn render_context_policy(
     } else {
         Ok(Some(frame_background_context(sections.join("\n\n"))))
     }
+}
+
+// For summary_only the source has already selected just the authorized
+// checkpoints. They are historical User messages, not system instructions.
+// Preserve every selected summary inside the background context frame.
+fn render_linked_summary(history: &[pioneer_provider::ChatMessage]) -> Option<String> {
+    let summary = history
+        .iter()
+        .map(|message| message.content.trim())
+        .filter(|content| !content.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!summary.is_empty()).then(|| format!("Parent thread summary:\n{summary}"))
 }
 
 fn render_frozen_parent_summary(
@@ -13878,6 +13894,20 @@ mod tests {
         ComputerUseToolsConfig, ToolLoopBudgetConfig, ToolRetryBudgetConfig, WebToolsConfig,
     };
     use sea_orm::ConnectionTrait;
+
+    #[test]
+    fn linked_summary_only_keeps_preselected_historical_messages() {
+        use pioneer_provider::ChatMessage;
+        let history = [ChatMessage::user("first"), ChatMessage::user("second")];
+        assert_eq!(
+            render_linked_summary(&history).as_deref(),
+            Some("Parent thread summary:\nfirst\n\nsecond")
+        );
+        assert!(render_linked_summary(&[]).is_none());
+        assert!(render_linked_summary(&[ChatMessage::user(" ")]).is_none());
+        // Ordinary conversation messages are not legacy system summaries.
+        assert!(render_frozen_parent_summary(&history, true).is_none());
+    }
 
     fn test_task_run_turn() -> TaskRunTurn {
         TaskRunTurn {

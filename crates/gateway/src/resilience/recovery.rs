@@ -4881,9 +4881,26 @@ impl RecoveryCoordinator {
                 }
             }
         }
+        let mut pending_approvals = HashMap::new();
+        if let Some(round) = last_assistant_sequence.and_then(|sequence| origins.get(&sequence)) {
+            let missing = round
+                .tools
+                .values()
+                .filter(|tool| tool.provenance.is_none() && !recovered.contains_key(&tool.item_id))
+                .map(|tool| tool.item_id.as_str())
+                .collect::<HashSet<_>>();
+            if !missing.is_empty() {
+                pending_approvals =
+                    undelivered_command_approvals(&store, &workspace, &thread, turn_id, &missing)
+                        .await?;
+            }
+        }
         let mut resumable_item_ids = HashSet::new();
         for tool in origins.values().flat_map(|round| round.tools.values()) {
-            if tool.provenance.is_some() || recovered.contains_key(&tool.item_id) {
+            if tool.provenance.is_some()
+                || recovered.contains_key(&tool.item_id)
+                || pending_approvals.contains_key(&tool.item_id)
+            {
                 continue;
             }
             if crate::compaction::retained_tool_policy(
@@ -4910,6 +4927,7 @@ impl RecoveryCoordinator {
             rows,
             &resumable_item_ids,
             &recovered,
+            &pending_approvals,
         )?;
         let mut round = None;
         let mut can_complete_page_selection = false;
@@ -5453,6 +5471,100 @@ fn retained_history_origins(
     Ok(result)
 }
 
+/// An unanswered primary shell approval is durable evidence that the handler
+/// has not run. Match the original broker identity, including the item id and
+/// scope. Sandbox extensions, nested tools and forms are not dispatch proofs.
+async fn undelivered_command_approvals(
+    store: &CrudStore,
+    workspace: &str,
+    thread: &str,
+    turn: &str,
+    missing: &HashSet<&str>,
+) -> Result<HashMap<String, pioneer_agent::PendingToolApproval>> {
+    let records = store
+        .list_cli_runtime_pending_requests(pioneer_crud::CliRuntimePendingRequestListFilter {
+            runtime_id: Some(
+                pioneer_protocol::constants::runtime_ids::NATIVE_PERMISSION.to_owned(),
+            ),
+            turn_id: Some(turn.to_owned()),
+            open_only: true,
+            ..Default::default()
+        })
+        .await?;
+    let requests = records
+        .iter()
+        .filter_map(crate::message::undelivered_native_approval)
+        .filter(|r| {
+            r.workspace_id == workspace
+                && r.thread_id == thread
+                && r.turn_id == turn
+                && r.tool_name == "exec_command"
+                && r.action == pioneer_protocol::TurnPermissionActionKind::ShellCommand
+        })
+        .collect::<Vec<_>>();
+    let mut pending = HashMap::new();
+    if requests.is_empty() {
+        return Ok(pending);
+    }
+    let (owner, snapshot) = store
+        .get_turn(thread, turn)
+        .await?
+        .context("missing permission turn")?;
+    anyhow::ensure!(owner == workspace, "permission turn workspace mismatch");
+    let context = pioneer_tools::PermissionEvaluationContext::for_turn(
+        workspace,
+        thread,
+        turn,
+        snapshot.permission_profile,
+    );
+    for request in requests {
+        let key = pioneer_tools::PermissionRequestKey {
+            turn_id: turn.to_owned(),
+            tool_name: request.tool_name,
+            profile_mode: context.permission_profile.mode,
+            action: request.action,
+            normalized_scope_hash: request.scope_hash,
+        };
+        let Some(&item) = missing.iter().find(|item| {
+            crate::permissions::deterministic_native_permission_request_id(
+                &context,
+                item,
+                &key.tool_name,
+                &key,
+            ) == request.request_id
+        }) else {
+            continue;
+        };
+        if let Some(pioneer_protocol::TurnItem::CommandExecution {
+            tool_name,
+            status: pioneer_protocol::ToolCallStatus::InProgress,
+            success: None,
+            outcome: None,
+            observation: Some(observation),
+            ..
+        }) = store.get_turn_item(turn, item).await?
+            && tool_name == key.tool_name
+            && observation.turn_id == turn
+            && observation.tool_call_id == item
+            && observation.attempt_id == 1
+        {
+            // The observation ledger keeps immutable ownership across a
+            // process restart. Preserve the original causal parent exactly.
+            let approval = pioneer_agent::PendingToolApproval {
+                key,
+                parent_operation_id: observation
+                    .parent_operation_id
+                    .unwrap_or_else(|| format!("turn:{turn}")),
+            };
+            anyhow::ensure!(
+                pending.insert(item.to_owned(), approval).is_none(),
+                "ambiguous pending command approval"
+            );
+        }
+    }
+    Ok(pending)
+}
+
 #[cfg(test)]
 fn assemble_retained_provider_history(
     turn_id: &str,
@@ -5463,6 +5575,7 @@ fn assemble_retained_provider_history(
         rows,
         &HashSet::new(),
         &HashMap::new(),
+        &HashMap::new(),
     )
 }
 
@@ -5471,6 +5584,7 @@ fn assemble_retained_provider_history_with_outcomes(
     mut rows: Vec<RetainedProviderHistoryRow>,
     resumable_item_ids: &HashSet<String>,
     recovered: &HashMap<String, ChatMessage>,
+    pending_approvals: &HashMap<String, pioneer_agent::PendingToolApproval>,
 ) -> Result<Vec<RetainedProviderHistoryMessage>> {
     rows.retain(|row| pioneer_crud::compaction::model_history_context_source(&row.source));
     rows.sort_by_key(|row| row.sequence);
@@ -5492,7 +5606,13 @@ fn assemble_retained_provider_history_with_outcomes(
         }
         canonical_rows.push(row);
     }
-    assemble_canonical_provider_history(turn_id, canonical_rows, resumable_item_ids, recovered)
+    assemble_canonical_provider_history(
+        turn_id,
+        canonical_rows,
+        resumable_item_ids,
+        recovered,
+        pending_approvals,
+    )
 }
 
 fn validated_legacy_assistant_calls<'a>(
@@ -5526,6 +5646,7 @@ fn assemble_canonical_provider_history(
     rows: Vec<RetainedProviderHistoryRow>,
     resumable_item_ids: &HashSet<String>,
     recovered: &HashMap<String, ChatMessage>,
+    pending_approvals: &HashMap<String, pioneer_agent::PendingToolApproval>,
 ) -> Result<Vec<RetainedProviderHistoryMessage>> {
     use pioneer_provider::{CanonicalProviderRoundEnvelope, ProviderTermination};
 
@@ -5540,6 +5661,7 @@ fn assemble_canonical_provider_history(
         mut pending: PendingRound,
         resumable_item_ids: &HashSet<String>,
         recovered: &HashMap<String, ChatMessage>,
+        pending_approvals: Option<&HashMap<String, pioneer_agent::PendingToolApproval>>,
         retained: &mut Vec<RetainedProviderHistoryMessage>,
     ) -> Result<()> {
         if pending.envelope.version != 1 {
@@ -5572,6 +5694,7 @@ fn assemble_canonical_provider_history(
                 "invalid retained canonical assistant response"
             );
             retained.push(RetainedProviderHistoryMessage {
+                pending_approval: None,
                 sequence: pending.sequence,
                 message: pending.envelope.message,
             });
@@ -5661,7 +5784,18 @@ fn assemble_canonical_provider_history(
             .filter(|identity| !pending.results.contains_key(identity.turn_item_id.as_str()))
             .map(|identity| identity.turn_item_id.clone())
             .collect::<Vec<_>>();
-        if !missing.is_empty() {
+        let mut requests = HashMap::new();
+        for identity in &identities {
+            if let Some(approval) =
+                pending_approvals.and_then(|keys| keys.get(&identity.turn_item_id))
+                && !pending.results.contains_key(&identity.turn_item_id)
+                && approval.key.tool_name == calls[identity.ordinal as usize].name
+                && approval.key.turn_id == turn_id
+            {
+                requests.insert(identity.turn_item_id.clone(), approval.clone());
+            }
+        }
+        if requests.len() != missing.len() {
             bail!(
                 "retained provider round `{}` for turn `{turn_id}` requires side-effect reconciliation; missing durable results for Turn items: {}",
                 pending.envelope.round_id,
@@ -5670,7 +5804,9 @@ fn assemble_canonical_provider_history(
         }
 
         for identity in &identities {
-            let message = &pending.results[&identity.turn_item_id];
+            let Some(message) = pending.results.get(&identity.turn_item_id) else {
+                continue;
+            };
             anyhow::ensure!(
                 !pioneer_agent::compaction::thread_pages::is_thread_reader(message)
                     || calls.get(identity.ordinal as usize).is_some_and(|call| {
@@ -5680,15 +5816,17 @@ fn assemble_canonical_provider_history(
             );
         }
         retained.push(RetainedProviderHistoryMessage {
+            pending_approval: (!requests.is_empty()).then(|| pioneer_agent::PendingApprovalRound {
+                round_id: pending.envelope.round_id.clone(),
+                requests,
+            }),
             sequence: pending.sequence,
             message: pending.envelope.message,
         });
         for (offset, identity) in identities.into_iter().enumerate() {
-            let message = pending
-                .results
-                .get(identity.turn_item_id.as_str())
-                .expect("missing results were checked")
-                .clone();
+            let Some(message) = pending.results.remove(&identity.turn_item_id) else {
+                continue;
+            };
             if message.role != Role::Tool
                 || message.tool_call_id.as_deref() != Some(identity.provider_call_id.as_str())
             {
@@ -5699,6 +5837,7 @@ fn assemble_canonical_provider_history(
                 );
             }
             retained.push(RetainedProviderHistoryMessage {
+                pending_approval: None,
                 sequence: pending.sequence.saturating_add(offset as i64 + 1),
                 message,
             });
@@ -5717,6 +5856,7 @@ fn assemble_canonical_provider_history(
                         previous,
                         resumable_item_ids,
                         recovered,
+                        None,
                         &mut retained,
                     )?;
                 }
@@ -5758,6 +5898,7 @@ fn assemble_canonical_provider_history(
                     "retained runtime context must be user-level"
                 );
                 retained.push(RetainedProviderHistoryMessage {
+                    pending_approval: None,
                     sequence: row.sequence,
                     message,
                 });
@@ -5769,6 +5910,7 @@ fn assemble_canonical_provider_history(
                         previous,
                         resumable_item_ids,
                         recovered,
+                        None,
                         &mut retained,
                     )?;
                 }
@@ -5826,6 +5968,7 @@ fn assemble_canonical_provider_history(
             pending,
             resumable_item_ids,
             recovered,
+            Some(pending_approvals),
             &mut retained,
         )?;
     }
@@ -6943,6 +7086,65 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("requires side-effect reconciliation"));
         assert!(message.contains("turn_item_missing"));
+    }
+
+    #[test]
+    fn only_the_last_pending_command_can_resume_and_never_with_a_durable_result() {
+        let key = pioneer_tools::PermissionRequestKey {
+            turn_id: "turn".into(),
+            tool_name: "exec_command".into(),
+            profile_mode: pioneer_protocol::TurnPermissionMode::Supervised,
+            action: pioneer_tools::PermissionActionKind::ShellCommand,
+            normalized_scope_hash: "scope".into(),
+        };
+        let assemble = |rows, item: &str| {
+            super::assemble_retained_provider_history_with_outcomes(
+                "turn",
+                rows,
+                &Default::default(),
+                &Default::default(),
+                &[(
+                    item.to_owned(),
+                    pioneer_agent::PendingToolApproval {
+                        key: key.clone(),
+                        parent_operation_id: "provider:turn:attempt".into(),
+                    },
+                )]
+                .into(),
+            )
+        };
+        let shell = || {
+            let mut row = canonical_round_row(1, "round", "call", "item");
+            let mut envelope: CanonicalProviderRoundEnvelope =
+                serde_json::from_str(&row.payload).unwrap();
+            envelope.message.tool_calls.as_mut().unwrap()[0].name = "exec_command".into();
+            row.payload = serde_json::to_string(&envelope).unwrap();
+            row
+        };
+        let resumed = assemble(vec![shell()], "item").unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(
+            resumed[0].pending_approval.as_ref().unwrap().requests["item"].key,
+            key
+        );
+        assert!(assemble(vec![shell()], "another").is_err());
+        assert!(
+            assemble(
+                vec![shell(), canonical_round_row(2, "later", "call", "other")],
+                "item"
+            )
+            .is_err()
+        );
+        let mut result = exact_result_row(2, "item", "call", "done");
+        result.payload = result.payload.replace("read_file", "exec_command");
+        result.tool_name = Some("exec_command".into());
+        let completed = assemble(vec![shell(), result], "item").unwrap();
+        assert!(
+            completed
+                .iter()
+                .all(|entry| entry.pending_approval.is_none())
+        );
+        assert_eq!(completed[1].message.content, "done");
     }
 
     #[test]

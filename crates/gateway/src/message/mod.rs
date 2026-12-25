@@ -65,6 +65,7 @@ mod package_delivery;
 pub(crate) mod packages;
 mod patch_history_handlers;
 mod permission_handlers;
+pub(crate) use permission_handlers::undelivered_native_approval;
 mod pioneer_avatar;
 mod projection_work;
 mod provider_handlers;

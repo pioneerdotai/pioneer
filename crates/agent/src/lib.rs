@@ -1158,7 +1158,23 @@ impl Display for AgentTerminalEffectExecutionError {
 impl Error for AgentTerminalEffectExecutionError {}
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct PendingToolApproval {
+    pub key: pioneer_tools::PermissionRequestKey,
+    /// The original provider attempt owns both events of this invocation.
+    pub parent_operation_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingApprovalRound {
+    pub round_id: String,
+    /// Keyed by the original Pioneer turn item, never by a reusable provider id.
+    pub requests: HashMap<String, PendingToolApproval>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RetainedProviderHistoryMessage {
+    /// Only set on the last canonical assistant round by durable recovery.
+    pub pending_approval: Option<PendingApprovalRound>,
     pub sequence: i64,
     pub message: ChatMessage,
 }

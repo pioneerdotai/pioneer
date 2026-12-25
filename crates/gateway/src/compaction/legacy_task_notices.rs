@@ -153,7 +153,11 @@ pub(crate) async fn restore(
         insertions
             .entry(position)
             .or_default()
-            .push(RetainedProviderHistoryMessage { sequence, message });
+            .push(RetainedProviderHistoryMessage {
+                sequence,
+                message,
+                pending_approval: None,
+            });
     }
     if restored_hashes.as_slice() != expected {
         return Ok(());

@@ -3182,10 +3182,8 @@ impl MessageProcessor {
             .await
             .context("tool permission authority is no longer current")?;
         Ok(pioneer_tools::PermissionEvaluationContext {
-            workspace_id: requested.workspace_id.clone(),
-            thread_id: requested.thread_id.clone(),
-            turn_id: requested.turn_id.clone(),
             permission_profile: revalidated.effective_permission_profile().clone(),
+            ..requested.clone()
         })
     }
 

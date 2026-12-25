@@ -1950,7 +1950,11 @@ impl MessageProcessor {
                         if let Some(request) =
                             super::permission_handlers::durable_native_permission_request(&row)
                         {
-                            native.push(TurnPermissionRequestOpenedNotification { request });
+                            // The delivery queue also contains accepted responses.
+                            // Only an unanswered request belongs in the UI.
+                            if row.status == pioneer_crud::CliRuntimePendingRequestStatus::Pending {
+                                native.push(TurnPermissionRequestOpenedNotification { request });
+                            }
                         } else if row.authorization_binding.is_some()
                             && row.runtime_id != constants::runtime_ids::WORKFLOW
                         {

@@ -385,6 +385,7 @@ impl Live {
             use sha2::{Digest, Sha256};
             let hash = hex::encode(Sha256::digest(json!(&missing).to_string().as_bytes()));
             let request = crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: request_id.clone(),
                 workspace_id: Some(self.ctx.workspace_id.clone()),
                 thread_id: Some(self.ctx.thread_id.clone()),
@@ -737,6 +738,7 @@ impl MessageProcessor {
             _ => anyhow::bail!("tool_changed"),
         };
         let context = PermissionEvaluationContext {
+            pending_approvals: Default::default(),
             workspace_id: Some(call.scope.workspace),
             thread_id: Some(call.origin.thread),
             turn_id: None,

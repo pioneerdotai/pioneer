@@ -166,52 +166,75 @@ impl MessageProcessor {
             }
         };
         let now = chrono::Utc::now().fixed_offset();
-        let opened = match self
-            .crud_store
-            .open_native_human_interaction_request_with_authorization(
-                NewCliRuntimePendingRequest {
-                    request_id: protocol_request.request_id.clone(),
-                    runtime_id: NATIVE_HUMAN_INTERACTION_RUNTIME_ID.to_owned(),
-                    runtime_kind: NATIVE_HUMAN_INTERACTION_RUNTIME_KIND.to_owned(),
-                    workspace_id: workspace_id.clone(),
-                    thread_id: thread_id.clone(),
-                    turn_id: Some(turn_id.clone()),
-                    native_thread_id: None,
-                    native_turn_id: None,
-                    native_item_id: None,
-                    request_kind: NATIVE_HUMAN_INTERACTION_REQUEST_KIND.to_owned(),
-                    payload_json,
-                    created_at: now,
-                    updated_at: now,
-                },
-                pioneer_crud::CliRuntimeRequestAuthorizationBinding {
-                    initiating_principal_id: initiating_principal_id.to_string(),
-                    initiating_session_id: initiating_session_id.to_string(),
-                    initiating_session_generation: 0,
-                    authorization_context_fingerprint: authorization_context_fingerprint.clone(),
-                },
-                interaction_service
-                    .budget()
-                    .max_pending_requests_per_execution,
-            )
-            .await
-        {
-            Ok(opened) => opened,
-            Err(error) => {
-                warn!(
-                    workspace_id,
-                    thread_id,
-                    turn_id,
-                    error = %format!("{error:#}"),
-                    "failed to persist native permission request"
-                );
-                let _ =
-                    request
-                        .respond_to
-                        .send(pioneer_tools::PermissionApprovalResolution::Deny {
-                            message: "permission request could not be persisted".to_owned(),
-                        });
+        let binding = pioneer_crud::CliRuntimeRequestAuthorizationBinding {
+            initiating_principal_id: initiating_principal_id.to_string(),
+            initiating_session_id: initiating_session_id.to_string(),
+            initiating_session_generation: 0,
+            authorization_context_fingerprint: authorization_context_fingerprint.clone(),
+        };
+        let load_undelivered = || async {
+            self.crud_store
+                .get_cli_runtime_pending_request(&protocol_request.request_id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|row| {
+                    row.authorization_binding.as_ref() == Some(&binding)
+                        && undelivered_native_approval(row).is_some_and(|durable| {
+                            same_native_permission_request_contract(&durable, &protocol_request)
+                        })
+                })
+        };
+        let opened = if request.resuming {
+            let Some(record) = load_undelivered().await else {
+                let _ = request
+                    .respond_to
+                    .send(pioneer_tools::PermissionApprovalResolution::Expired);
                 return;
+            };
+            record
+        } else {
+            match self
+                .crud_store
+                .open_native_human_interaction_request_with_authorization(
+                    NewCliRuntimePendingRequest {
+                        request_id: protocol_request.request_id.clone(),
+                        runtime_id: NATIVE_HUMAN_INTERACTION_RUNTIME_ID.to_owned(),
+                        runtime_kind: NATIVE_HUMAN_INTERACTION_RUNTIME_KIND.to_owned(),
+                        workspace_id: workspace_id.clone(),
+                        thread_id: thread_id.clone(),
+                        turn_id: Some(turn_id.clone()),
+                        native_thread_id: None,
+                        native_turn_id: None,
+                        native_item_id: None,
+                        request_kind: NATIVE_HUMAN_INTERACTION_REQUEST_KIND.to_owned(),
+                        payload_json,
+                        created_at: now,
+                        updated_at: now,
+                    },
+                    binding.clone(),
+                    interaction_service
+                        .budget()
+                        .max_pending_requests_per_execution,
+                )
+                .await
+            {
+                Ok(opened) => opened,
+                Err(error) => {
+                    warn!(
+                        workspace_id,
+                        thread_id,
+                        turn_id,
+                        error = %format!("{error:#}"),
+                        "failed to persist native permission request"
+                    );
+                    let _ = request.respond_to.send(
+                        pioneer_tools::PermissionApprovalResolution::Deny {
+                            message: "permission request could not be persisted".to_owned(),
+                        },
+                    );
+                    return;
+                }
             }
         };
 
@@ -229,80 +252,8 @@ impl MessageProcessor {
                     .send(pioneer_tools::PermissionApprovalResolution::Expired);
                 return;
             }
-            if let Some(resolution) = durable_native_permission_resolution(&opened) {
-                if opened.status.is_terminal() {
-                    let _ = request
-                        .respond_to
-                        .send(permission_approval_resolution_from_protocol(resolution));
-                    return;
-                }
-                let delivering =
-                    if opened.status == StoredCliRuntimePendingRequestStatus::Delivering {
-                        opened.clone()
-                    } else {
-                        let Some(delivering) = self
-                            .crud_store
-                            .transition_native_human_interaction_delivery(
-                                pioneer_crud::TransitionCliRuntimePendingRequestDelivery {
-                                    request_id: opened.request_id.clone(),
-                                    expected_status: opened.status,
-                                    status: StoredCliRuntimePendingRequestStatus::Delivering,
-                                    delivery_error: None,
-                                    updated_at: now,
-                                    resolved_at: None,
-                                },
-                            )
-                            .await
-                            .ok()
-                            .flatten()
-                        else {
-                            let _ = request
-                                .respond_to
-                                .send(pioneer_tools::PermissionApprovalResolution::Expired);
-                            return;
-                        };
-                        delivering
-                    };
-                let resolution_for_tool =
-                    permission_approval_resolution_from_protocol(resolution.clone());
-                if request.respond_to.send(resolution_for_tool).is_err() {
-                    let now = chrono::Utc::now().fixed_offset();
-                    let _ = self
-                        .crud_store
-                        .transition_native_human_interaction_delivery(
-                            pioneer_crud::TransitionCliRuntimePendingRequestDelivery {
-                                request_id: delivering.request_id,
-                                expected_status: StoredCliRuntimePendingRequestStatus::Delivering,
-                                status: StoredCliRuntimePendingRequestStatus::Expired,
-                                delivery_error: Some(
-                                    "native response lane did not acknowledge".to_owned(),
-                                ),
-                                updated_at: now,
-                                resolved_at: Some(now),
-                            },
-                        )
-                        .await;
-                    return;
-                }
-                let now = chrono::Utc::now().fixed_offset();
-                let _ = self
-                    .crud_store
-                    .transition_native_human_interaction_delivery(
-                        pioneer_crud::TransitionCliRuntimePendingRequestDelivery {
-                            request_id: delivering.request_id,
-                            expected_status: StoredCliRuntimePendingRequestStatus::Delivering,
-                            status: StoredCliRuntimePendingRequestStatus::Resolved,
-                            delivery_error: None,
-                            updated_at: now,
-                            resolved_at: Some(now),
-                        },
-                    )
-                    .await;
-                return;
-            }
-            let _ = request
-                .respond_to
-                .send(pioneer_tools::PermissionApprovalResolution::Expired);
+            self.deliver_stored_native_permission(opened, request.respond_to)
+                .await;
             return;
         }
         let pending = PendingNativePermissionApprovalRequest {
@@ -328,6 +279,34 @@ impl MessageProcessor {
                 .send(pioneer_tools::PermissionApprovalResolution::Expired);
         }
 
+        // A collaborator can answer between the durable read and registering
+        // this sender. After registration either the live responder takes it,
+        // or we take it here and claim the previously accepted response.
+        if request.resuming {
+            let current = load_undelivered().await;
+            if !current
+                .as_ref()
+                .is_some_and(|row| row.status == StoredCliRuntimePendingRequestStatus::Pending)
+            {
+                let sender = self
+                    .native_permission_pending_requests
+                    .lock()
+                    .await
+                    .remove(&protocol_request.request_id);
+                if let Some(pending) = sender {
+                    if let Some(row) = current {
+                        self.deliver_stored_native_permission(row, pending.respond_to)
+                            .await;
+                    } else {
+                        let _ = pending
+                            .respond_to
+                            .send(pioneer_tools::PermissionApprovalResolution::Expired);
+                    }
+                }
+                return;
+            }
+        }
+
         let notification = TurnPermissionRequestOpenedNotification {
             request: protocol_request.clone(),
         };
@@ -349,6 +328,90 @@ impl MessageProcessor {
             self.retire_pending_delivery_observers(&protocol_request.thread_id)
                 .await;
         }
+    }
+
+    async fn deliver_stored_native_permission(
+        &self,
+        opened: CliRuntimePendingRequestRecord,
+        respond_to: tokio::sync::oneshot::Sender<pioneer_tools::PermissionApprovalResolution>,
+    ) {
+        let now = chrono::Utc::now().fixed_offset();
+        if let Some(resolution) = durable_native_permission_resolution(&opened) {
+            if opened.status.is_terminal() {
+                let _ = respond_to.send(permission_approval_resolution_from_protocol(resolution));
+                return;
+            }
+            let delivering = if opened.status == StoredCliRuntimePendingRequestStatus::Delivering {
+                opened.clone()
+            } else {
+                let Some(delivering) = self
+                    .crud_store
+                    .transition_native_human_interaction_delivery(
+                        pioneer_crud::TransitionCliRuntimePendingRequestDelivery {
+                            request_id: opened.request_id.clone(),
+                            expected_status: opened.status,
+                            status: StoredCliRuntimePendingRequestStatus::Delivering,
+                            delivery_error: None,
+                            updated_at: now,
+                            resolved_at: None,
+                        },
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                else {
+                    let _ = respond_to.send(pioneer_tools::PermissionApprovalResolution::Expired);
+                    return;
+                };
+                delivering
+            };
+            let resolution_for_tool =
+                permission_approval_resolution_from_protocol(resolution.clone());
+            if respond_to.send(resolution_for_tool).is_err() {
+                let now = chrono::Utc::now().fixed_offset();
+                let _ = self
+                    .crud_store
+                    .transition_native_human_interaction_delivery(
+                        pioneer_crud::TransitionCliRuntimePendingRequestDelivery {
+                            request_id: delivering.request_id,
+                            expected_status: StoredCliRuntimePendingRequestStatus::Delivering,
+                            status: StoredCliRuntimePendingRequestStatus::Expired,
+                            delivery_error: Some(
+                                "native response lane did not acknowledge".to_owned(),
+                            ),
+                            updated_at: now,
+                            resolved_at: Some(now),
+                        },
+                    )
+                    .await;
+                return;
+            }
+            let now = chrono::Utc::now().fixed_offset();
+            let delivered = self
+                .crud_store
+                .transition_native_human_interaction_delivery(
+                    pioneer_crud::TransitionCliRuntimePendingRequestDelivery {
+                        request_id: delivering.request_id,
+                        expected_status: StoredCliRuntimePendingRequestStatus::Delivering,
+                        status: StoredCliRuntimePendingRequestStatus::Resolved,
+                        delivery_error: None,
+                        updated_at: now,
+                        resolved_at: Some(now),
+                    },
+                )
+                .await;
+            // A restart may have interrupted the response notification. Close
+            // the same card by id after the durable delivery was acknowledged.
+            if matches!(delivered, Ok(Some(_)))
+                && opened.status == StoredCliRuntimePendingRequestStatus::ResponseAccepted
+                && let Some(request) = durable_native_permission_request(&opened)
+            {
+                self.notify_native_permission_resolved(&request, resolution)
+                    .await;
+            }
+            return;
+        }
+        let _ = respond_to.send(pioneer_tools::PermissionApprovalResolution::Expired);
     }
 
     pub(super) async fn replay_native_permission_requests_for_thread(
@@ -769,19 +832,8 @@ impl MessageProcessor {
             };
 
             if let Some(request) = durable_native_permission_request(&accepted) {
-                let notification = TurnPermissionRequestResolvedNotification {
-                    request_id: request.request_id.clone(),
-                    workspace_id: request.workspace_id.clone(),
-                    thread_id: request.thread_id.clone(),
-                    turn_id: request.turn_id.clone(),
-                    resolution: params.resolution,
-                };
-                self.send_native_permission_collaborator_notification(
-                    &request,
-                    events::TURN_PERMISSION_REQUEST_RESOLVED,
-                    &notification,
-                )
-                .await;
+                self.notify_native_permission_resolved(&request, params.resolution)
+                    .await;
             }
             return Ok(response);
         };
@@ -940,21 +992,28 @@ impl MessageProcessor {
             resolution: resolution.clone(),
         };
 
-        let workspace_id = pending.workspace_id.clone();
-        let notification = TurnPermissionRequestResolvedNotification {
-            request_id: params.request_id,
-            workspace_id: workspace_id.clone(),
-            thread_id: pending.thread_id,
-            turn_id: pending.turn_id,
-            resolution,
-        };
+        self.notify_native_permission_resolved(&notification_request, resolution)
+            .await;
+        Ok(response)
+    }
+
+    async fn notify_native_permission_resolved(
+        &self,
+        request: &TurnPermissionApprovalRequest,
+        resolution: TurnPermissionApprovalResolution,
+    ) {
         self.send_native_permission_collaborator_notification(
-            &notification_request,
+            request,
             events::TURN_PERMISSION_REQUEST_RESOLVED,
-            &notification,
+            &TurnPermissionRequestResolvedNotification {
+                request_id: request.request_id.clone(),
+                workspace_id: request.workspace_id.clone(),
+                thread_id: request.thread_id.clone(),
+                turn_id: request.turn_id.clone(),
+                resolution,
+            },
         )
         .await;
-        Ok(response)
     }
 
     pub(super) async fn cancel_native_permission_request(&self, request_id: &str) {
@@ -1521,6 +1580,26 @@ fn native_permission_notification_thread_ids(request: &TurnPermissionApprovalReq
         }
     }
     thread_ids
+}
+
+/// Delivery is claimed in the database *before* waking the tool. Even a
+/// single attempt means we cannot prove that execution has not started.
+pub(crate) fn undelivered_native_approval(
+    record: &CliRuntimePendingRequestRecord,
+) -> Option<TurnPermissionApprovalRequest> {
+    use StoredCliRuntimePendingRequestStatus::{Pending, ResponseAccepted};
+    if record.delivery_attempts != 0
+        || record.authorization_binding.is_none()
+        || record.response_contains_secret
+        || !match record.status {
+            Pending => record.response_json.is_none(),
+            ResponseAccepted => durable_native_permission_resolution(record).is_some(),
+            _ => false,
+        }
+    {
+        return None;
+    }
+    durable_native_permission_request(record).filter(|r| r.secret_fields.is_empty())
 }
 
 pub(super) fn durable_native_permission_request(

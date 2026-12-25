@@ -586,6 +586,61 @@ async fn source_creation_order_keeps_child_tool_work_before_later_parent_input()
         .await
         .unwrap();
     assert_eq!(history, once);
+    // Standalone linked results can arrive in the middle of a tool round.
+    // Reopening an older snapshot must retain the real user input in place
+    // while keeping all assistant deliveries behind the tool response.
+    let mut notices = Vec::new();
+    for (id, second) in [("first", 10), ("second", 50)] {
+        let item_id = pioneer_protocol::task_delivery_result_item_id(id);
+        f.store
+            .materialize_item_completed(
+                pioneer_protocol::ItemCompletedNotification {
+                    workspace_id: "ws".into(),
+                    thread_id: "thread".into(),
+                    turn_id: "turn".into(),
+                    item: pioneer_protocol::TurnItem::AgentMessage {
+                        id: item_id.clone(),
+                        text: id.into(),
+                        phase: pioneer_protocol::AgentMessagePhase::FinalAnswer,
+                        markdown: None,
+                        markdown_version: None,
+                    },
+                },
+                chrono::DateTime::parse_from_rfc3339("2026-09-29T09:59:00Z")
+                    .unwrap()
+                    .timestamp()
+                    + second,
+            )
+            .await
+            .unwrap();
+        let source = f
+            .store
+            .compaction_source_metadata_page("ws", "thread", "turn", PagedSource::Event, 0)
+            .await
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|row| row.item_id.as_deref() == Some(item_id.as_str()))
+            .unwrap()
+            .reference;
+        let mut notice = with_origin(ChatMessage::assistant(id), "thread", id, &source.id);
+        notice.provenance.as_mut().unwrap().sources = vec![MessageSourceRef {
+            scope: source.scope,
+            id: source.id,
+            version: source.version,
+        }];
+        notices.push(notice);
+    }
+    let mut split = once.clone();
+    split.splice(2..2, notices.iter().rev().cloned());
+    let mut recovered = once.clone();
+    recovered.splice(4..4, notices);
+    for _ in 0..2 {
+        super::frozen::order_history_by_creation(&f.store, "ws", &mut split)
+            .await
+            .unwrap();
+        assert_eq!(split, recovered);
+    }
     let missing = with_origin(
         ChatMessage::user("missing original"),
         "thread",

@@ -7759,6 +7759,7 @@ async fn linked_native_task_recovers_its_execution_and_stops_on_permission_cance
         let (respond_to, response) = tokio::sync::oneshot::channel();
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: request_id.clone(),
                 workspace_id: Some(context.workspace_id.clone()),
                 thread_id: Some(turn.thread_id.clone()),
@@ -7779,6 +7780,71 @@ async fn linked_native_task_recovers_its_execution_and_stops_on_permission_cance
             .await;
         (request_id, response)
     };
+    // A authorizes participants before forwarding. Race the two forwarded
+    // decisions on B and verify the durable winner is the only one dispatched.
+    let origin = processor.active_linked_origin(&task_id).await.unwrap();
+    let (race_id, decision) = open_request("race").await;
+    let reply_for = |user: &str, resolution| TaskOperation::Permission {
+        run_id: turn.run_id.clone(),
+        actor: ReplyActor {
+            principal_id: pioneer_protocol::PrincipalId::new(generate_test_request_id(
+                "user", user,
+            ))
+            .unwrap(),
+            session_id: pioneer_protocol::AuthSessionId::new(generate_test_request_id(
+                "session", user,
+            ))
+            .unwrap(),
+            request: pioneer_protocol::RequestId::new(generate_test_request_id("reply", user))
+                .unwrap(),
+        },
+        response: TurnPermissionRequestRespondParams {
+            request_id: race_id.clone(),
+            resolution,
+            secret_values: None,
+        },
+    };
+    let (allow, deny) = tokio::join!(
+        processor.linked_interaction(
+            &origin,
+            &turn.thread_id,
+            reply_for("alice", TurnPermissionApprovalResolution::AllowOnce)
+        ),
+        processor.linked_interaction(
+            &origin,
+            &turn.thread_id,
+            reply_for("bob", TurnPermissionApprovalResolution::Deny)
+        ),
+    );
+    assert_ne!(allow.is_ok(), deny.is_ok());
+    let delivered = timeout(Duration::from_secs(5), decision)
+        .await
+        .unwrap()
+        .unwrap();
+    let winner = if allow.is_ok() {
+        assert!(matches!(
+            delivered,
+            pioneer_tools::PermissionApprovalResolution::AllowOnce
+        ));
+        "alice"
+    } else {
+        assert!(matches!(
+            delivered,
+            pioneer_tools::PermissionApprovalResolution::Deny { .. }
+        ));
+        "bob"
+    };
+    let saved = store
+        .get_cli_runtime_pending_request(&race_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.delivery_attempts, 1);
+    assert_eq!(
+        saved.responding_principal_id,
+        Some(generate_test_request_id("user", winner))
+    );
+
     let (request_id, response) = open_request("stop").await;
     let (other_id, other_response) = open_request("other").await;
     let (stale_id, _) = open_request("stale").await;
@@ -7791,7 +7857,6 @@ async fn linked_native_task_recovers_its_execution_and_stops_on_permission_cance
         .load_turn_execution_authorization_context(&context.turn_id)
         .await
         .unwrap();
-    let origin = processor.active_linked_origin(&task_id).await.unwrap();
     let reply = processor
         .linked_interaction(
             &origin,

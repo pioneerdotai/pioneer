@@ -4994,6 +4994,7 @@ async fn discovery_history_before_next_snapshot(
         };
         if let Some(message) = message {
             retained.push(crate::RetainedProviderHistoryMessage {
+                pending_approval: None,
                 sequence: retained.len() as i64 + 1,
                 message,
             });
@@ -5402,6 +5403,7 @@ async fn provider_failure_checkpoints_window_and_recovery_continues_in_next_wind
                 // alongside the system snapshot and its disclosure metadata.
                 let message = serde_json::from_value(value).unwrap();
                 retained_history.push(crate::RetainedProviderHistoryMessage {
+                    pending_approval: None,
                     sequence: retained_history.len() as i64 + 1,
                     message,
                 });
@@ -13276,6 +13278,7 @@ async fn continue_generation_recovery_reuses_saved_system_and_adds_context_at_ta
                 "turn_input_projection_v1" | "runtime_context_v1" | "system_snapshot_v1"
             ) {
                 retained.push(super::RetainedProviderHistoryMessage {
+                    pending_approval: None,
                     sequence: retained.len() as i64,
                     message: serde_json::from_value(value.clone()).unwrap(),
                 });

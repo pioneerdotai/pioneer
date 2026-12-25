@@ -60697,6 +60697,7 @@ async fn turn_permission_request_respond_allows_another_current_collaborator_use
 
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: "perm-approval-request-1".to_owned(),
                 workspace_id: Some(workspace_id.clone()),
                 thread_id: Some(THREAD_ID.to_owned()),
@@ -60963,6 +60964,7 @@ async fn native_permission_request_from_grandchild_is_visible_in_all_ancestor_sc
 
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: "perm-approval-grandchild-visible-1".to_owned(),
                 workspace_id: Some(workspace_id.clone()),
                 thread_id: Some(grandchild_thread_id.to_owned()),
@@ -61137,6 +61139,7 @@ async fn native_secret_form_retries_a_failed_write_without_closing_or_disclosing
     processor
         .open_native_form(
             crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: id.into(),
                 workspace_id: Some(workspace),
                 thread_id: Some(thread.into()),
@@ -61268,6 +61271,7 @@ async fn native_permission_request_cancellation_resolves_and_removes_pending_req
 
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: "perm-approval-cancelled-1".to_owned(),
                 workspace_id: Some(workspace_id.clone()),
                 thread_id: Some("thread_native_permission_cancelled".to_owned()),
@@ -61387,6 +61391,7 @@ async fn native_permission_request_replays_and_accepts_durable_response_after_re
         let (respond_tx, _respond_rx) = tokio::sync::oneshot::channel();
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: "perm-approval-restart-1".to_owned(),
                 workspace_id: Some(workspace_id.clone()),
                 thread_id: Some(thread_id.to_owned()),
@@ -61491,9 +61496,18 @@ async fn native_permission_request_replays_and_accepts_durable_response_after_re
         // the already accepted durable request. Merely replaying and accepting
         // the UI response is insufficient if reopening the request cannot consume
         // it after restart.
+        assert!(super::undelivered_native_approval(&stored).is_some());
+        let mut claimed = stored.clone();
+        claimed.status = pioneer_crud::CliRuntimePendingRequestStatus::Delivering;
+        assert!(super::undelivered_native_approval(&claimed).is_none());
+        claimed.status = pioneer_crud::CliRuntimePendingRequestStatus::ResponseAccepted;
+        claimed.delivery_attempts = 1;
+        assert!(super::undelivered_native_approval(&claimed).is_none());
+
         let (recovered_respond_tx, recovered_respond_rx) = tokio::sync::oneshot::channel();
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: true,
                 request_id: "perm-approval-restart-1".to_owned(),
                 workspace_id: Some(workspace_id.clone()),
                 thread_id: Some(thread_id.to_owned()),
@@ -61524,6 +61538,12 @@ async fn native_permission_request_replays_and_accepts_durable_response_after_re
             .await
             .expect("delivered request lookup should succeed")
             .expect("delivered request should remain durable");
+        let correction =
+            recv_notification_by_method(&mut replay_rx, events::TURN_PERMISSION_REQUEST_RESOLVED)
+                .await;
+        assert_eq!(correction.params, resolved.params);
+        assert_eq!(delivered.delivery_attempts, 1);
+        assert!(super::undelivered_native_approval(&delivered).is_none());
         assert_eq!(
             delivered.status,
             pioneer_crud::CliRuntimePendingRequestStatus::Resolved

@@ -37,6 +37,8 @@ pub use pioneer_protocol::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionEvaluationContext {
+    /// Pre-dispatch approvals that must rendezvous with their original request.
+    pub pending_approvals: std::collections::HashMap<String, PermissionRequestKey>,
     pub workspace_id: Option<String>,
     pub thread_id: Option<String>,
     pub turn_id: Option<String>,
@@ -51,6 +53,7 @@ impl PermissionEvaluationContext {
         permission_profile: TurnPermissionProfileSnapshot,
     ) -> Self {
         Self {
+            pending_approvals: Default::default(),
             workspace_id: Some(workspace_id.into()),
             thread_id: Some(thread_id.into()),
             turn_id: Some(turn_id.into()),
@@ -2431,6 +2434,7 @@ mod tests {
 
     fn context_with_policy(policy: ToolPermissionPolicySnapshot) -> PermissionEvaluationContext {
         PermissionEvaluationContext {
+            pending_approvals: Default::default(),
             workspace_id: Some("workspace".to_owned()),
             thread_id: Some("thread".to_owned()),
             turn_id: Some("turn".to_owned()),

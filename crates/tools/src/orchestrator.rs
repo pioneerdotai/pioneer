@@ -908,6 +908,18 @@ impl ToolOrchestrator {
             PermissionDecision::Deny { .. } => pioneer_observability::tool_call::Fact::Rejected,
             _ => pioneer_observability::tool_call::Fact::Returned,
         });
+        // A different policy or a grant cached by a sibling must never skip
+        // the durable one-shot delivery of a recovered permission decision.
+        let pending = permission_context
+            .pending_approvals
+            .get(&invocation.call_id);
+        if let Some(expected) = pending
+            && !matches!(&decision, PermissionDecision::Ask { key, .. } if key == expected)
+        {
+            return Err(ToolError::Rejected(
+                "the pending tool permission no longer matches this invocation".into(),
+            ));
+        }
         match decision {
             PermissionDecision::Allow { reason } => {
                 self.emit_permission_audit(
@@ -951,11 +963,12 @@ impl ToolOrchestrator {
                 Err(ToolError::Rejected(message))
             }
             PermissionDecision::Ask { key, reason } => {
-                if self
-                    .approval_cache
-                    .lock()
-                    .map(|cache| cache.contains(&key))
-                    .unwrap_or(false)
+                if pending.is_none()
+                    && self
+                        .approval_cache
+                        .lock()
+                        .map(|cache| cache.contains(&key))
+                        .unwrap_or(false)
                 {
                     trace.emit_stage(
                         invocation.attempt_id,
@@ -4022,6 +4035,30 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(broker_calls.load(Ordering::SeqCst), 1);
+
+        // A pending call must still consume its own decision even if a
+        // sibling with the same scope has just granted access for the turn.
+        let mut context = context;
+        let mut key = default_test_request_key(&intent);
+        context
+            .pending_approvals
+            .insert(invocation().call_id, key.clone());
+        orchestrator
+            .run_with_context(&registry, invocation(), &trace, &context)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(broker_calls.load(Ordering::SeqCst), 2);
+        key.normalized_scope_hash = "changed".into();
+        context.pending_approvals.insert(invocation().call_id, key);
+        assert!(
+            orchestrator
+                .run_with_context(&registry, invocation(), &trace, &context)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(broker_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

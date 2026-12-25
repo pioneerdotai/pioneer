@@ -1008,6 +1008,7 @@ fn task_create_context_for(params: &TaskCreateParams) -> TaskCreateContext {
     let (launch, identity, profile, authorization) = test_agent_launch_facts();
     assert_eq!(params.launch.as_ref(), Some(&launch));
     TaskCreateContext {
+        linked_origin: None,
         native_context: None,
         codex_model_options: None,
         native_summary: None,

@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug)]
 pub struct GatewayPermissionApprovalRequest {
+    pub resuming: bool,
     pub request_id: String,
     pub workspace_id: Option<String>,
     pub thread_id: Option<String>,
@@ -94,9 +95,15 @@ impl PermissionApprovalBroker for GatewayPermissionApprovalBroker {
     ) -> PermissionApprovalResolution {
         let deadline = tokio::time::Instant::now()
             + crate::human_interaction::HUMAN_INTERACTION_RESPONSE_TIMEOUT;
-        let request_id = deterministic_native_permission_request_id(context, invocation, key);
+        let request_id = deterministic_native_permission_request_id(
+            context,
+            &invocation.call_id,
+            &invocation.tool_name,
+            key,
+        );
         let (respond_tx, respond_rx) = oneshot::channel();
         let request = GatewayPermissionApprovalRequest {
+            resuming: context.pending_approvals.get(&invocation.call_id) == Some(key),
             request_id: request_id.clone(),
             workspace_id: context.workspace_id.clone(),
             thread_id: context.thread_id.clone(),
@@ -146,9 +153,10 @@ impl PermissionApprovalBroker for GatewayPermissionApprovalBroker {
 /// The request identity is part of the durable approval contract.  A retry or
 /// a recovered native Turn must reopen the same logical request instead of
 /// creating a second approval row with a process-local random id.
-fn deterministic_native_permission_request_id(
+pub(crate) fn deterministic_native_permission_request_id(
     context: &PermissionEvaluationContext,
-    invocation: &ToolInvocation,
+    call_id: &str,
+    tool_name: &str,
     key: &PermissionRequestKey,
 ) -> String {
     let mut digest = Sha256::new();
@@ -167,9 +175,9 @@ fn deterministic_native_permission_request_id(
     digest.update([0]);
     digest.update(key.turn_id.as_bytes());
     digest.update([0]);
-    digest.update(invocation.call_id.as_bytes());
+    digest.update(call_id.as_bytes());
     digest.update([0]);
-    digest.update(invocation.tool_name.as_bytes());
+    digest.update(tool_name.as_bytes());
     digest.update([0]);
     digest.update(key.action.as_str().as_bytes());
     digest.update([0]);
