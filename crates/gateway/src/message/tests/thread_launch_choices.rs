@@ -7532,18 +7532,18 @@ async fn terminal_detached_admission_outbox_preserves_outcome_and_acks_even_afte
     }
 }
 
-#[pioneer_postgres_test::postgres_test]
-async fn linked_native_task_finalizes_without_a_local_root_and_honors_revocation() {
-    use pioneer_agent::{TaskToolProvider, TaskTurnContext};
+async fn start_linked_native_task(
+    processor: &Arc<MessageProcessor>,
+    context: &TurnToolContext,
+    pair: &str,
+    publication: &str,
+) -> String {
     use pioneer_gateway_links::{Catalog, Query, TaskSource};
     use pioneer_protocol::linked_tasks::{
         TaskAddress, TaskLaunch, TaskOperation, TaskReply, TaskRequest,
     };
 
-    let (processor, context, _) = fixture().await;
     let store = &processor.crud_store;
-    let pair = "native-pair";
-    let publication = "native-publication";
     let ws = &context.workspace_id;
     store
         .change_link_grant(pair, ws, None, None, publication)
@@ -7615,7 +7615,7 @@ async fn linked_native_task_finalizes_without_a_local_root_and_honors_revocation
     processor.bind_context_compaction().await;
     processor.bind_task_bridge().await;
     processor.start_task_event_listener().await;
-    let source = crate::message::linked_tasks::Source(Arc::downgrade(&processor));
+    let source = crate::message::linked_tasks::Source(Arc::downgrade(processor));
     let TaskReply::Accepted(state) = source
         .request(
             pair.into(),
@@ -7639,11 +7639,24 @@ async fn linked_native_task_finalizes_without_a_local_root_and_honors_revocation
         .process_due_once(now_timestamp_secs())
         .await
         .unwrap();
+    state.task_id
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn linked_native_task_finalizes_without_a_local_root_and_honors_revocation() {
+    use pioneer_agent::{TaskToolProvider, TaskTurnContext};
+
+    let (processor, context, _) = fixture().await;
+    let store = &processor.crud_store;
+    let pair = "native-pair";
+    let publication = "native-publication";
+    let ws = &context.workspace_id;
+    let task_id = start_linked_native_task(&processor, &context, pair, publication).await;
     assert_eq!(
-        wait_for_task_status(store.clone(), &state.task_id, TaskStatus::Completed).await,
+        wait_for_task_status(store.clone(), &task_id, TaskStatus::Completed).await,
         TaskStatus::Completed
     );
-    let saved = store.get_task(&state.task_id).await.unwrap().unwrap();
+    let saved = store.get_task(&task_id).await.unwrap().unwrap();
     let turns = store.list_task_run_turns(&saved.runs[0].id).await.unwrap();
     let turn = TaskTurnContext {
         workspace_id: ws.clone(),
@@ -7687,6 +7700,145 @@ async fn linked_native_task_finalizes_without_a_local_root_and_honors_revocation
             .attached_task_finalization_snapshot(turn)
             .await
             .is_err()
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn linked_native_task_recovers_its_execution_and_stops_on_permission_cancel() {
+    use pioneer_protocol::linked_tasks::{ReplyActor, TaskOperation, TaskReply};
+    use pioneer_protocol::{TurnPermissionApprovalResolution, TurnPermissionRequestRespondParams};
+
+    let probe = Arc::new(ChoiceRuntimeProbe::default());
+    probe.hold_main.store(true, Ordering::SeqCst);
+    let (processor, context, _) = fixture_with_probe(
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        false,
+        probe.clone(),
+    )
+    .await;
+    let task_id = start_linked_native_task(&processor, &context, "pair", "publication").await;
+    timeout(Duration::from_secs(10), probe.main_started.notified())
+        .await
+        .expect("linked provider did not start");
+    let store = &processor.crud_store;
+    let task = store.get_task(&task_id).await.unwrap().unwrap();
+    let turns = store.list_task_run_turns(&task.runs[0].id).await.unwrap();
+    let turn = &turns[0];
+
+    // A restarted gateway has the persisted execution and no in-memory binding.
+    processor
+        .unregister_agent_action_binding(&turn.turn_id)
+        .await;
+    crate::message::agent_action_tools::materialize_with_proof(
+        processor.clone(),
+        TurnToolContext {
+            workspace_id: context.workspace_id.clone(),
+            thread_id: turn.thread_id.clone(),
+            turn_id: turn.turn_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let restored = processor.agent_action_binding(&turn.turn_id).await.unwrap();
+    let facts = restored.adapter.lock().await.persistence_facts();
+    assert_eq!(
+        turn.execution_id.as_deref(),
+        Some(facts.execution_id.as_str())
+    );
+
+    let open_request = async |key: &str| {
+        let request_id = generate_test_request_id("native", key);
+        let (respond_to, response) = tokio::sync::oneshot::channel();
+        processor
+            .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                request_id: request_id.clone(),
+                workspace_id: Some(context.workspace_id.clone()),
+                thread_id: Some(turn.thread_id.clone()),
+                turn_id: Some(turn.turn_id.clone()),
+                tool_name: "exec_command".into(),
+                key: pioneer_tools::PermissionRequestKey {
+                    profile_mode: pioneer_protocol::TurnPermissionMode::Supervised,
+                    tool_name: "exec_command".into(),
+                    action: pioneer_tools::PermissionActionKind::ShellCommand,
+                    normalized_scope_hash: format!("linked-native-{key}"),
+                    turn_id: turn.turn_id.clone(),
+                },
+                reason: pioneer_tools::PermissionDecisionReason::PolicyRequiresApproval,
+                summary: Some("test native stop".into()),
+                details: vec![],
+                respond_to,
+            })
+            .await;
+        (request_id, response)
+    };
+    let (request_id, response) = open_request("stop").await;
+    let (other_id, other_response) = open_request("other").await;
+    let (stale_id, _) = open_request("stale").await;
+    processor
+        .native_permission_pending_requests
+        .lock()
+        .await
+        .remove(&stale_id);
+    let authority = processor
+        .load_turn_execution_authorization_context(&context.turn_id)
+        .await
+        .unwrap();
+    let origin = processor.active_linked_origin(&task_id).await.unwrap();
+    let reply = processor
+        .linked_interaction(
+            &origin,
+            &turn.thread_id,
+            TaskOperation::Permission {
+                run_id: turn.run_id.clone(),
+                actor: ReplyActor {
+                    principal_id: authority.initiating_principal_id().clone(),
+                    session_id: authority.initiating_session_id().clone(),
+                    request: pioneer_protocol::RequestId::new(generate_test_request_id(
+                        "stop", "reply",
+                    ))
+                    .unwrap(),
+                },
+                response: TurnPermissionRequestRespondParams {
+                    request_id,
+                    resolution: TurnPermissionApprovalResolution::Cancelled,
+                    secret_values: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reply, TaskReply::Permission(_)));
+    for rx in [response, other_response] {
+        assert!(matches!(
+            timeout(Duration::from_secs(5), rx).await.unwrap().unwrap(),
+            pioneer_tools::PermissionApprovalResolution::Cancelled
+        ));
+    }
+    assert!(
+        !store
+            .get_cli_runtime_pending_request(&other_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .is_open()
+    );
+    assert_eq!(
+        store
+            .get_cli_runtime_pending_request(&stale_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        pioneer_crud::CliRuntimePendingRequestStatus::Expired
+    );
+    probe.hold_main.store(false, Ordering::SeqCst);
+    probe.release_main.notify_one();
+    assert_eq!(
+        wait_for_task_status(store.clone(), &task_id, TaskStatus::Cancelled).await,
+        TaskStatus::Cancelled
     );
 }
 

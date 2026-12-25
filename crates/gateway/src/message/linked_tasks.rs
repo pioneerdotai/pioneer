@@ -1939,7 +1939,11 @@ impl MessageProcessor {
                             .crud_store
                             .get_task_run_turn_by_turn(thread, turn)
                             .await?
-                            .is_some_and(|t| t.task_id == o.id && &t.run_id == run_id)
+                            .is_some_and(|t| {
+                                t.task_id == o.id
+                                    && &t.run_id == run_id
+                                    && t.status == TaskRunTurnStatus::InProgress
+                            })
                         {
                             continue;
                         }
@@ -1992,7 +1996,11 @@ impl MessageProcessor {
                     .crud_store
                     .get_task_run_turn_by_turn(thread, turn_id)
                     .await?
-                    .is_some_and(|t| t.task_id == o.id && &t.run_id == run),
+                    .is_some_and(|t| {
+                        t.task_id == o.id
+                            && &t.run_id == run
+                            && t.status == TaskRunTurnStatus::InProgress
+                    }),
             "different task action"
         );
         let actor = actor.clone();
@@ -2008,11 +2016,19 @@ impl MessageProcessor {
             role_key: Some(RoleKey::member()),
         };
         match op {
-            Op::Permission { response, .. } => self
-                .apply_turn_permission_request_respond(scope, actor.request.clone(), response)
-                .await
-                .map(|v| TaskReply::Permission(Box::new(v)))
-                .map_err(|_| anyhow::anyhow!("approval rejected")),
+            Op::Permission { response, .. } => {
+                let reply = self
+                    .apply_turn_permission_request_respond(scope, actor.request.clone(), response)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("approval rejected"))?;
+                if matches!(
+                    reply.resolution,
+                    TurnPermissionApprovalResolution::Cancelled
+                ) {
+                    self.stop_linked_run(o, &run, thread, turn_id).await?;
+                }
+                Ok(TaskReply::Permission(Box::new(reply)))
+            }
             Op::CliPermission { mut response, .. } => {
                 response.workspace_id = o.workspace_id.clone();
                 let reply = self
@@ -2074,6 +2090,13 @@ impl MessageProcessor {
                 },
                 "approval scope exceeded"
             );
+            if matches!(
+                response.resolution,
+                TurnPermissionApprovalResolution::Cancelled
+            ) {
+                self.authorize_linked_view(c, &r, ResourceAction::AgentExecutionCancel)
+                    .await?;
+            }
             response.request_id = original.into();
             TaskOperation::Permission {
                 actor,

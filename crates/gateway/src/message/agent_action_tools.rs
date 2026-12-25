@@ -2383,6 +2383,46 @@ async fn restore_persisted_agent_action_binding(
     let execution = pioneer_crud::load_agent_execution(&database, execution_id.as_str())
         .await?
         .ok_or_else(|| anyhow::anyhow!("persisted AgentExecution is missing"))?;
+    if let Some(task_id) = execution.linked_task_id.as_deref() {
+        // On restart the native turn can resume before the task executor has
+        // registered its binding. The task owns this turn on the receiving peer.
+        let turn = processor
+            .crud_store
+            .get_task_run_turn_by_turn(&context.thread_id, &context.turn_id)
+            .await?
+            .context("missing linked Task turn binding")?;
+        anyhow::ensure!(
+            execution.workspace_id == context.workspace_id
+                && execution.parent_thread_id.is_none()
+                && execution.home_root_thread_id.is_none()
+                && turn.task_id == task_id
+                && turn.execution_id.as_deref() == Some(execution_id.as_str())
+                && turn.status == pioneer_protocol::TaskRunTurnStatus::InProgress,
+            "linked Task execution does not own this active Turn"
+        );
+        processor.active_linked_origin(task_id).await?;
+        let task = processor
+            .crud_store
+            .get_task(task_id)
+            .await?
+            .context("missing linked Task")?;
+        let spec = task
+            .agent_spec_for_run(&turn.run_id)
+            .context("missing linked Task agent specification")?;
+        let binding =
+            super::task_agent_executor::materialize_task_agent_action_binding_for_execution(
+                processor,
+                &task.task,
+                spec,
+                execution_id.as_str(),
+                &turn.run_id,
+                task_id,
+                processor.current_authorization_revision().await?,
+                false,
+            )
+            .await?;
+        return register_restored_agent_action_binding(processor, context, binding).await;
+    }
     if execution.workspace_id != context.workspace_id
         || execution.parent_thread_id.as_deref() != Some(context.thread_id.as_str())
         || execution.finished_at.is_some()
@@ -2508,6 +2548,15 @@ async fn restore_persisted_agent_action_binding(
             allowed_action_names.as_slice(),
         )
         .map_err(|error| anyhow::anyhow!("failed to restore Agent action binding: {error:?}"))?;
+    register_restored_agent_action_binding(processor, context, (adapter, options, capabilities))
+        .await
+}
+
+async fn register_restored_agent_action_binding(
+    processor: &Arc<MessageProcessor>,
+    context: &TurnToolContext,
+    (adapter, options, capabilities): super::task_agent_executor::TaskAgentActionBinding,
+) -> anyhow::Result<()> {
     let binding = processor
         .prepare_agent_action_binding(
             context.turn_id.clone(),

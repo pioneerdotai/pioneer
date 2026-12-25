@@ -7666,6 +7666,13 @@ impl TaskAgentExecutor {
             .with_database_class(PostgresWriteClass::Critical);
         let handle = handle.with_critical_writes();
         let blocked_at = now_timestamp_secs();
+        if child_runtime.lineage.is_none() {
+            // A linked turn blocked by recovery has no live tool to receive
+            // an approval. Keep its recovery history, retire the open form.
+            processor
+                .close_linked_native_permissions_for_turn(&child_runtime.task_run_turn.turn_id)
+                .await?;
+        }
         let mut error = match start_failure {
             Some(descriptor) => {
                 descriptor.task_error(Some(child_runtime.task_run_turn.run_id.clone()))
@@ -7899,6 +7906,8 @@ impl TaskExecutor for TaskAgentExecutor {
                     reason,
                 )
                 .await;
+            let linked_native =
+                child_runtime.lineage.is_none() && matches!(cancelled_cli_runtime, Ok(false));
             match cancelled_cli_runtime {
                 Ok(true) => {}
                 Ok(false) => {
@@ -7929,6 +7938,11 @@ impl TaskExecutor for TaskAgentExecutor {
                     cancelled_at,
                 )
                 .await?;
+            }
+            if linked_native {
+                processor
+                    .close_linked_native_permissions_for_turn(&task_run_turn.turn_id)
+                    .await?;
             }
         }
         Ok(())

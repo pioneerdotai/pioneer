@@ -1032,6 +1032,51 @@ impl MessageProcessor {
         .await;
     }
 
+    async fn open_native_permissions_for_turn(
+        &self,
+        turn_id: &str,
+    ) -> anyhow::Result<Vec<CliRuntimePendingRequestRecord>> {
+        self.crud_store
+            .list_cli_runtime_pending_requests(pioneer_crud::CliRuntimePendingRequestListFilter {
+                runtime_id: Some(NATIVE_HUMAN_INTERACTION_RUNTIME_ID.to_owned()),
+                turn_id: Some(turn_id.to_owned()),
+                open_only: true,
+                limit: None,
+                ..Default::default()
+            })
+            .await
+    }
+
+    pub(super) async fn close_linked_native_permissions_for_turn(
+        &self,
+        turn_id: &str,
+    ) -> anyhow::Result<()> {
+        // Cancellation can drop the tool future before its broker notifies us.
+        // A blocked recovery may have only the durable request left.
+        for record in self.open_native_permissions_for_turn(turn_id).await? {
+            let live = self
+                .native_permission_pending_requests
+                .lock()
+                .await
+                .contains_key(&record.request_id);
+            if live {
+                self.cancel_native_permission_request(&record.request_id)
+                    .await;
+            } else if let Err(error) = self.expire_durable_native_permission_record(&record).await {
+                // The broker may already have closed it after the listing.
+                if self
+                    .crud_store
+                    .get_cli_runtime_pending_request(&record.request_id)
+                    .await?
+                    .is_some_and(|current| current.status.is_open())
+                {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns whether a native Turn is currently waiting for a durable human
     /// approval.  The timeout supervisor uses this as a typed wait state: an
     /// approval wait is not ordinary tool liveness and must not be renewed by
@@ -1043,16 +1088,7 @@ impl MessageProcessor {
         turn_id: &str,
         now_unix_ms: i64,
     ) -> anyhow::Result<bool> {
-        let records = self
-            .crud_store
-            .list_cli_runtime_pending_requests(pioneer_crud::CliRuntimePendingRequestListFilter {
-                runtime_id: Some(NATIVE_HUMAN_INTERACTION_RUNTIME_ID.to_owned()),
-                turn_id: Some(turn_id.to_owned()),
-                open_only: true,
-                limit: None,
-                ..Default::default()
-            })
-            .await?;
+        let records = self.open_native_permissions_for_turn(turn_id).await?;
         let pending = records
             .into_iter()
             .filter(|record| record.status.is_open())
