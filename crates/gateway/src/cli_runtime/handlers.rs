@@ -13034,6 +13034,17 @@ fn find_cli_runtime_instance(
         .find(|instance| instance.id == runtime_id)
 }
 
+pub(super) fn cli_execution_backend(
+    instances: Vec<EffectiveGatewayCliAgentRuntimeInstanceConfig>,
+    runtime_id: &str,
+) -> Option<pioneer_protocol::AgentExecutionBackend> {
+    let instance = find_cli_runtime_instance(instances, runtime_id).filter(|r| r.enabled)?;
+    Some(pioneer_protocol::AgentExecutionBackend::CLIAgentRuntime {
+        runtime_id: instance.id,
+        runtime_kind: cli_runtime_kind_from_config(instance.kind),
+    })
+}
+
 fn cli_runtime_thread_binding_from_record(
     binding: pioneer_crud::CliRuntimeThreadBindingRecord,
 ) -> anyhow::Result<(CLIRuntimeThreadBinding, CLIRuntimeThreadBindingManagement)> {
@@ -15962,6 +15973,22 @@ mod tests {
         instance: EffectiveGatewayCliAgentRuntimeInstanceConfig,
     ) -> RuntimeSummary {
         super::cli_runtime_summary_from_instance(instance, None)
+    }
+
+    #[test]
+    fn cli_execution_backend_resolves_only_enabled_acp_instances() {
+        let mut acp = effective_instance("grok", true);
+        acp.kind = GatewayCliAgentRuntimeKindConfig::Acp;
+        assert_eq!(
+            cli_execution_backend(vec![effective_instance("codex", true), acp.clone()], "grok"),
+            Some(pioneer_protocol::AgentExecutionBackend::CLIAgentRuntime {
+                runtime_id: "grok".to_owned(),
+                runtime_kind: CLIAgentRuntimeKind::Acp,
+            })
+        );
+        acp.enabled = false;
+        assert!(cli_execution_backend(vec![acp], "grok").is_none());
+        assert!(cli_execution_backend(vec![effective_instance("codex", true)], "grok").is_none());
     }
 
     #[test]

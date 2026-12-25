@@ -467,25 +467,12 @@ impl MessageProcessor {
             bail!("explicit model required")
         };
         let backend = if let Some(id) = provider.strip_prefix("cli_runtime:") {
-            let config = self
-                .load_cli_runtime_instances()?
-                .into_iter()
-                .find(|r| r.id == id && r.enabled)
-                .context("unknown runtime")?;
-            use pioneer_config::GatewayCliAgentRuntimeKindConfig as Kind;
-            Some(AgentExecutionBackend::CLIAgentRuntime {
-                runtime_id: id.to_owned(),
-                runtime_kind: match config.kind {
-                    Kind::Codex => CLIAgentRuntimeKind::Codex,
-                    Kind::Claude => CLIAgentRuntimeKind::Claude,
-                    Kind::OpenCode => CLIAgentRuntimeKind::OpenCode,
-                    Kind::Acp => bail!("unsupported runtime"),
-                },
-            })
+            super::cli_runtime::cli_execution_backend(self.load_cli_runtime_instances()?, id)
+                .context("unknown runtime")?
         } else {
-            Some(AgentExecutionBackend::ApiProvider {
+            AgentExecutionBackend::ApiProvider {
                 provider: provider.clone(),
-            })
+            }
         };
         let (selection, binding) = agent_action_tools::resolve_workspace_task_launch(
             self,
@@ -493,7 +480,7 @@ impl MessageProcessor {
             provider,
             model_id,
             Some(selection),
-            backend.as_ref(),
+            Some(&backend),
             &address.request_id,
         )
         .await
@@ -541,7 +528,7 @@ impl MessageProcessor {
             include_result: true,
             format: TaskDeliveryFormat::FullResult,
         });
-        launch.backend = backend;
+        launch.backend = Some(backend);
         let origin = Origin {
             id: task_id,
             pairing: pair.to_owned(),

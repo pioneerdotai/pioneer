@@ -1509,36 +1509,17 @@ pub(crate) fn execution_backend_for_profile(
         pioneer_protocol::AgentExecutionProfileBackend::CliRuntime {
             runtime_instance_id,
         } => {
-            let runtime = processor
-                .load_cli_runtime_instances()
-                .map_err(|error| {
-                    ToolError::execution_failed(format!(
-                        "failed to resolve CLI runtime selection: {error:#}"
-                    ))
-                })?
-                .into_iter()
-                .find(|runtime| runtime.id == *runtime_instance_id && runtime.enabled)
-                .ok_or_else(|| {
-                    ToolError::execution_failed("selected CLI runtime is no longer available")
-                })?;
-            let runtime_kind = match runtime.kind {
-                pioneer_config::GatewayCliAgentRuntimeKindConfig::Codex => {
-                    pioneer_protocol::CLIAgentRuntimeKind::Codex
-                }
-                pioneer_config::GatewayCliAgentRuntimeKindConfig::Claude => {
-                    pioneer_protocol::CLIAgentRuntimeKind::Claude
-                }
-                pioneer_config::GatewayCliAgentRuntimeKindConfig::OpenCode => {
-                    pioneer_protocol::CLIAgentRuntimeKind::OpenCode
-                }
-                pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp => {
-                    pioneer_protocol::CLIAgentRuntimeKind::Acp
-                }
-            };
-            Some(pioneer_protocol::AgentExecutionBackend::CLIAgentRuntime {
-                runtime_id: runtime_instance_id.clone(),
-                runtime_kind,
-            })
+            let instances = processor.load_cli_runtime_instances().map_err(|error| {
+                ToolError::execution_failed(format!(
+                    "failed to resolve CLI runtime selection: {error:#}"
+                ))
+            })?;
+            Some(
+                super::cli_runtime::cli_execution_backend(instances, runtime_instance_id)
+                    .ok_or_else(|| {
+                        ToolError::execution_failed("selected CLI runtime is no longer available")
+                    })?,
+            )
         }
     })
 }
