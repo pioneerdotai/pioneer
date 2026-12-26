@@ -305,57 +305,12 @@ mod publication_tests {
 
     #[test]
     fn steering_operation_and_late_completion_match_the_ffi_owner() {
+        use pioneer_client::composer::steer::test_support::cli_steer_core;
         use pioneer_client::composer::store::*;
-        use pioneer_protocol::*;
-        let direct = ClientCore::shared();
-        let ffi = crate::ClientFfiRuntime::default();
+        use pioneer_protocol::ThreadMode;
+        let direct = cli_steer_core(ThreadMode::Agent);
+        let ffi = crate::provider_runtime_tests::fixture(cli_steer_core(ThreadMode::Agent));
         ffi.initialize(r#"{"platform":"ios"}"#).unwrap();
-        for core in [&direct, &ffi.core] {
-            let thread: Thread = serde_json::from_value(serde_json::json!({
-                "workspace_id":"ws", "id":"a", "preview":"", "mode":"Agent", "model":"model", "model_provider":"provider",
-                "created_at":1,"updated_at":1,"status":"Idle","origin_kind":"user","sidebar_visibility":"visible","turns":[]
-            })).unwrap();
-            core.upsert_thread(thread);
-            core.set_thread_cli_binding(
-                "a",
-                Some(CLIRuntimeThreadBinding {
-                    workspace_id: "ws".into(),
-                    thread_id: "a".into(),
-                    runtime_id: "runtime".into(),
-                    runtime_kind: CLIAgentRuntimeKind::Codex,
-                    status: "ready".into(),
-                }),
-            );
-            core.apply_thread_conversation_event("ws", pioneer_client::conversation::events::ConversationEvent::TurnStarted {
-                thread_id:"a".into(), turn:serde_json::from_value(serde_json::json!({"id":"turn", "status":"InProgress", "permission_profile":default_turn_permission_profile_snapshot()})).unwrap()
-            }, None);
-            pioneer_client::core::ClientMutationAuthority::for_test()
-                .accept_thread_capabilities_for_test(
-                    core,
-                    AuthorizationCapabilitySnapshot {
-                        schema_version: AUTHORIZATION_CAPABILITY_SNAPSHOT_SCHEMA_VERSION,
-                        authorization_revision: 1,
-                        principal_id: PrincipalId::new("P00000000000000000001").unwrap(),
-                        role_key: "member".into(),
-                        role: AuthorizationRolePresentation {
-                            key: "member".into(),
-                            display_name: "Synthetic".into(),
-                            description: String::new(),
-                            built_in: false,
-                        },
-                        global: Default::default(),
-                        workspace: None,
-                        thread: Some(AuthorizationThreadCapabilitySnapshot {
-                            workspace_id: "ws".into(),
-                            thread_id: "a".into(),
-                            capabilities: AuthorizationThreadCapabilities {
-                                can_steer_agent_execution: true,
-                                ..Default::default()
-                            },
-                        }),
-                    },
-                );
-        }
         let dispatch = |intent: ComposerIntent| {
             direct.composer_intent(intent.clone());
             ffi.client_intent_dispatch(&serde_json::json!({"schema_version":1,"intent":{"kind":"composer","intent":intent}}).to_string()).unwrap();
@@ -381,7 +336,17 @@ mod publication_tests {
             draft_id: input.draft_id(),
             operation: ComposerOperationKind::Steer,
         });
-        let identity = pending.operation().unwrap().identity.clone();
+        let operation = pending
+            .operation()
+            .expect("CLI steering should be admitted");
+        let target = operation
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.steer_target.as_ref())
+            .expect("steering plan should capture the active CLI turn");
+        assert_eq!(target.runtime_id.as_deref(), Some("runtime"));
+        assert_eq!(target.turn_id, "turn");
+        let identity = operation.identity.clone();
         dispatch(ComposerIntent::PrepareOperation {
             identity: identity.clone(),
         });
