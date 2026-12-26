@@ -58,6 +58,9 @@ pub use image_views::{ImageViewConfig, ImageViewPort, ImageViews};
 mod catalog_summary_card;
 pub use catalog_summary_card::CatalogSummaryCard;
 
+mod gateway_code_input;
+pub use gateway_code_input::gateway_code_input;
+
 mod settings_surface;
 pub use settings_surface::{settings_divider, settings_group, settings_row, settings_section};
 

@@ -1943,6 +1943,7 @@ pub fn protocol_schema_documents() -> Vec<SchemaDocument> {
             "cli_runtime_thread_compact_response.json",
             CLIRuntimeThreadCompactResponse
         ),
+        schema_doc!("turn_steer_params.json", crate::TurnSteerParams),
         schema_doc!(
             "cli_runtime_turn_steer_params.json",
             CLIRuntimeTurnSteerParams
@@ -2402,6 +2403,8 @@ pub fn protocol_schema_documents() -> Vec<SchemaDocument> {
             "gateway_voice_input_status_changed_notification.json",
             GatewayVoiceInputStatusChangedNotification
         ),
+        schema_doc!("gateway_links_command.json", crate::gateway_links::Command),
+        schema_doc!("gateway_links_reply.json", crate::gateway_links::Reply),
         schema_doc!("gateway_settings_get_params.json", GatewaySettingsGetParams),
         schema_doc!(
             "gateway_settings_get_response.json",

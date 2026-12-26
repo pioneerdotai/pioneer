@@ -404,7 +404,7 @@ async fn validate_agent_delegation_route_input(
         .context("agent delegation route source execution is missing")?;
     if source_execution.workspace_id != source_workspace_id
         || source_execution.agent_identity_id != source_identity_id
-        || source_execution.home_root_thread_id != source_capsule_id
+        || source_execution.home_root_thread_id.as_deref() != Some(source_capsule_id.as_str())
         || matches!(
             source_execution.status.as_str(),
             "completed" | "succeeded" | "failed" | "blocked" | "cancelled" | "timed_out"

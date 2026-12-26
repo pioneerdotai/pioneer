@@ -385,6 +385,7 @@ impl Live {
             use sha2::{Digest, Sha256};
             let hash = hex::encode(Sha256::digest(json!(&missing).to_string().as_bytes()));
             let request = crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: request_id.clone(),
                 workspace_id: Some(self.ctx.workspace_id.clone()),
                 thread_id: Some(self.ctx.thread_id.clone()),
@@ -597,8 +598,8 @@ impl MessageProcessor {
                 .await?;
         }
         ensure!(
-            current.authorization().workspace_id() == scope.workspace
-                && current.authorization().thread_id() == scope.root,
+            current.authorization()?.workspace_id() == scope.workspace
+                && current.authorization()?.thread_id() == scope.root,
             "access_denied"
         );
         let mut snapshot = self
@@ -695,20 +696,20 @@ impl MessageProcessor {
                         .as_str()
                         .context("missing artifactId")?;
                     let gate = crate::authorization::AuthorizationService::new().authorize_action(
-                        current.principal().kind,
-                        current.principal().role_key.as_ref(),
+                        current.principal()?.kind,
+                        current.principal()?.role_key.as_ref(),
                         ResourceAction::ArtifactRead,
                     );
                     let proof = crate::authorization::AuthorizationResolver::new(
                         self.crud_store.as_ref().clone(),
                     )
                     .authorize_artifact(
-                        current.principal(),
+                        current.principal()?,
                         &gate,
                         ResourceAction::ArtifactRead,
                         id,
-                        Some(current.authorization().workspace_id()),
-                        Some(current.authorization().thread_id()),
+                        Some(current.authorization()?.workspace_id()),
+                        Some(current.authorization()?.thread_id()),
                     )
                     .await?;
                     ensure!(
@@ -737,6 +738,7 @@ impl MessageProcessor {
             _ => anyhow::bail!("tool_changed"),
         };
         let context = PermissionEvaluationContext {
+            pending_approvals: Default::default(),
             workspace_id: Some(call.scope.workspace),
             thread_id: Some(call.origin.thread),
             turn_id: None,

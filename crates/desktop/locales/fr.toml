@@ -33,7 +33,7 @@ revisions_system = "Système"
 [chat.composer]
 placeholder = "Écrivez un message"
 stop_reason = "Tour annule par l'utilisateur"
-steer_cli_runtime = "Envoyer au tour CLI en cours"
+steer_cli_runtime = "Envoyer au tour en cours"
 capabilities_removed_for_provider = "Certaines capacités ne sont pas disponibles pour ce fournisseur et ont été supprimées."
 send_failed = "Le message n’a pas été envoyé. Vérifiez puis réessayez."
 

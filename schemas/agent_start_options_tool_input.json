@@ -11,12 +11,24 @@
       ],
       "default": null
     },
+    "gatewayId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "limit": {
       "type": "integer",
       "format": "uint32",
       "default": 100,
       "maximum": 100,
       "minimum": 1
+    },
+    "publicationId": {
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "additionalProperties": false

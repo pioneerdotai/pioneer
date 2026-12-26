@@ -1049,7 +1049,6 @@ impl PreparedHistory {
     }
 }
 
-#[cfg(test)]
 pub(crate) async fn capture_execution_basis_prepared(
     store: &CrudStore,
     workspace: &str,
@@ -3270,7 +3269,7 @@ pub(super) async fn order_history_by_creation(
         }
     }
     let mut created = BTreeMap::new();
-    let delivery_item_prefix = pioneer_protocol::task_delivery_result_item_id("");
+    let mut deliveries = BTreeMap::new();
     for ((thread, turn, kind), mut ids) in wanted {
         let kind = match kind {
             "input" => PagedSource::Input,
@@ -3292,19 +3291,22 @@ pub(super) async fn order_history_by_creation(
                 // delivery copy without reading its body. Keep its old place.
                 // input_copy can retain authoritative attachment metadata;
                 // its classification alone does not make its date unusable.
-                // Task deliveries use the exact imported output sources,
-                // never the acknowledgement's creation time.
                 if ids.remove(&row.reference.id)
                     && (!matches!(kind, PagedSource::Event) || row.projection_kind.is_some())
-                    && !row
+                {
+                    let key = (thread.clone(), row.reference.scope, row.reference.id);
+                    if row
                         .item_id
                         .as_deref()
-                        .is_some_and(|item| item.starts_with(&delivery_item_prefix))
-                {
-                    created.insert(
-                        (thread.clone(), row.reference.scope, row.reference.id),
-                        row.created_at,
-                    );
+                        .and_then(pioneer_protocol::task_delivery_id_from_result_item_id)
+                        .is_some()
+                    {
+                        // Imported output keeps its original dates. For a linked
+                        // result the delivery itself is the only local source.
+                        deliveries.insert(key, row.created_at);
+                    } else {
+                        created.insert(key, row.created_at);
+                    }
                 }
             }
         }
@@ -3338,7 +3340,7 @@ pub(super) async fn order_history_by_creation(
             created.insert((thread, format!("item:{turn}"), id), time);
         }
     }
-    if created.is_empty() {
+    if created.is_empty() && deliveries.is_empty() {
         return Ok(());
     }
     let created_at = |message: &ChatMessage| {
@@ -3372,33 +3374,73 @@ pub(super) async fn order_history_by_creation(
             }
         }
     }
+    let call_time = |message: &ChatMessage| {
+        let origin = message.provenance.as_ref()?;
+        calls
+            .get(&(
+                origin.thread_id.clone(),
+                origin.unit_id.clone(),
+                message.tool_call_id.clone()?,
+            ))
+            .copied()
+    };
+    // A standalone result is an assistant message. A delivery received
+    // mid-round must follow all of that round's tool outcomes, even when
+    // replaying a snapshot that put it between the call and its results.
+    let mut release = deliveries
+        .values()
+        .map(|&at| (at, at))
+        .collect::<BTreeMap<_, _>>();
+    if !release.is_empty() {
+        for message in messages
+            .iter()
+            .filter(|m| m.role == pioneer_provider::Role::Tool)
+        {
+            if let (Some(start), Some(end)) = (call_time(message), created_at(message))
+                && start <= end
+            {
+                for (_, at) in release.range_mut(start..=end) {
+                    *at = (*at).max(end);
+                }
+            }
+        }
+    }
     let ordering_time = |message: &ChatMessage| {
-        let time = created_at(message)?;
+        let Some(time) = created_at(message) else {
+            let origin = message.provenance.as_ref()?;
+            let [source] = origin.sources.as_slice() else {
+                return None;
+            };
+            let at = deliveries.get(&(
+                origin.thread_id.clone(),
+                source.scope.clone(),
+                source.id.clone(),
+            ))?;
+            return Some((release[at], 2u8, *at));
+        };
         // Item events have whole-second dates, while provider rounds retain
         // fractions. That rounding cannot put an outcome before its own call.
         if message.role == pioneer_provider::Role::Tool
             && time.timestamp_subsec_nanos() == 0
-            && let (Some(origin), Some(id)) = (&message.provenance, &message.tool_call_id)
-            && let Some(call_time) =
-                calls.get(&(origin.thread_id.clone(), origin.unit_id.clone(), id.clone()))
-            && time.timestamp() == call_time.timestamp()
+            && let Some(call) = call_time(message)
+            && time.timestamp() == call.timestamp()
         {
-            return Some((time.max(*call_time), time < *call_time));
+            return Some((time.max(call), u8::from(time < call), time.max(call)));
         }
-        Some((time, false))
+        Some((time, 0, time))
     };
     // Unknown originals keep their slots, but are not chronological barriers.
     // Sort only dated messages, then put them back into the dated slots. The
     // stable sort preserves the recorded order of equal source timestamps.
     let mut dated = messages
         .iter()
-        .filter(|message| created_at(message).is_some())
+        .filter(|message| ordering_time(message).is_some())
         .cloned()
         .collect::<Vec<_>>();
     dated.sort_by_cached_key(&ordering_time);
     let mut dated = dated.into_iter();
     for message in messages.iter_mut() {
-        if created_at(message).is_some() {
+        if ordering_time(message).is_some() {
             *message = dated.next().expect("one message per dated slot");
         }
     }
@@ -3426,6 +3468,11 @@ pub(super) fn select_task_history(
     }
     let mut keys = Vec::with_capacity(messages.len());
     let mut last_occurrence = BTreeMap::new();
+    let mut delivered = messages
+        .iter()
+        .filter_map(|m| m.provenance.as_ref()?.logical_turn_id.as_deref())
+        .collect::<BTreeSet<_>>();
+    let mut siblings = BTreeMap::<&str, Vec<String>>::new();
     for (index, message) in messages.iter().enumerate() {
         let origin = message.provenance.as_ref().ok_or_else(|| {
             anyhow::anyhow!("Task context selection requires canonical source identities")
@@ -3458,9 +3505,27 @@ pub(super) fn select_task_history(
             "Task message spans unrelated canonical turns"
         );
         let physical = turns.pop_first().expect("one source turn");
+        if origin.logical_turn_id.is_none() && delivered.remove(physical.as_str()) {
+            siblings
+                .entry(&origin.thread_id)
+                .or_default()
+                .push(physical.clone());
+        }
         let key = origin.logical_turn_id.clone().unwrap_or(physical);
         last_occurrence.insert(key.clone(), index);
         keys.push(Some(key));
+    }
+    // A late outcome keeps its exchange recent relative to unrelated work.
+    // Among sibling Tasks, spend those same history slots in command order:
+    // a slower first worker must not displace the newer command. Only selection
+    // changes, never the order of messages or their frozen source identities.
+    for commands in siblings.into_values().filter(|group| group.len() > 1) {
+        let mut slots = commands
+            .iter()
+            .map(|id| last_occurrence[id])
+            .collect::<Vec<_>>();
+        slots.sort_unstable();
+        last_occurrence.extend(commands.into_iter().zip(slots));
     }
     let selected = selected_task_turns(last_occurrence, policy);
     let mut index = 0;
@@ -8536,6 +8601,45 @@ mod policy_tests {
                 .collect::<Vec<_>>(),
             vec!["Task command", "Task outcome"]
         );
+    }
+
+    #[test]
+    fn sibling_task_history_uses_command_order_for_reversed_completions() {
+        let mut history = Vec::new();
+        for (turn, command) in [
+            ("a", None),
+            ("b", None),
+            ("unrelated", None),
+            ("result-b", Some("b")),
+            ("result-a", Some("a")),
+        ] {
+            let mut message = ordered_message(turn, "parent", turn);
+            let origin = message.provenance.as_mut().unwrap();
+            origin.sources[0].scope = format!("event:{turn}");
+            origin.logical_turn_id = command.map(str::to_owned);
+            history.push(message);
+        }
+        for (limit, expected) in [
+            (1, vec!["b", "result-b"]),
+            (2, vec!["a", "b", "result-b", "result-a"]),
+        ] {
+            let mut selected = history.clone();
+            select_task_history(
+                &mut selected,
+                &pioneer_protocol::TaskAgentContextPolicy {
+                    max_turns: Some(limit),
+                    ..default_task_context_policy()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                selected
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -115,7 +115,8 @@ async fn graph_for_source(
         parent_execution_id: parent_id.map(str::to_owned),
         parent_task_id: None,
         parent_thread_id: None,
-        home_root_thread_id: "continuity-root".to_owned(),
+        home_root_thread_id: Some("continuity-root".to_owned()),
+        linked_task_id: None,
         work_graph_root_execution_id: root_id.clone(),
         requested_identity_selection_json: "{}".to_owned(),
         requested_profile_selection_json: "{}".to_owned(),
@@ -250,7 +251,11 @@ async fn empty_task_resume_action_wakes_control_after_commit_and_exact_replay_pa
             policy_fingerprint: fingerprint.clone(),
             execution_grant_fingerprint: fingerprint,
             execution_grant_policy_generation: generation,
-            source_scope_id: graph.child_execution.home_root_thread_id.clone(),
+            source_scope_id: graph
+                .child_execution
+                .home_root_thread_id
+                .clone()
+                .expect("local child must have a collaboration root"),
             destination_scope_id: None,
             subject_role_key: "owner".into(),
             authorized_resource_action: "task_schedule_manage".into(),

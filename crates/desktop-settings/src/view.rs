@@ -29,7 +29,7 @@ use pioneer_client::settings::types::{
 };
 use std::rc::Rc;
 
-const SETTINGS_CONTENT_MAX_WIDTH_PX: f32 = 860.0;
+pub(crate) const SETTINGS_CONTENT_MAX_WIDTH_PX: f32 = 860.0;
 
 #[derive(Clone, Debug, PartialEq)]
 struct VoiceInputDownloadPresentation {
@@ -56,6 +56,9 @@ impl SettingsScreenView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match self.settings_content_view() {
+            SettingsContentView::LinkedGateways => {
+                unreachable!("links have a separate settings surface")
+            }
             SettingsContentView::General => self.render_settings_general(window, cx),
             SettingsContentView::Account => self.render_settings_account(window, cx),
             SettingsContentView::Memory => self.render_settings_memory(window, cx),
@@ -2622,6 +2625,48 @@ mod tests {
                 "[settings.memory.proactive_writes_model]",
             ] {
                 assert!(source.contains(key), "missing locale key `{key}`");
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn linked_gateway_translations_cover_every_settings_language_without_fallback() {
+        fn placeholders(value: &str) -> Vec<&str> {
+            let mut names: Vec<_> = value
+                .split("%{")
+                .skip(1)
+                .map(|part| part.split_once('}').expect("unclosed placeholder").0)
+                .collect();
+            names.sort_unstable();
+            names
+        }
+
+        let keys = include_str!("../locales/en.toml")
+            .split_once("[links]")
+            .expect("missing links section")
+            .1
+            .lines()
+            .take_while(|line| !line.starts_with('['))
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, _)| format!("links.{}", key.trim()))
+            .collect::<Vec<_>>();
+        assert!(!keys.is_empty());
+        // Look up the compiled strings directly so the English fallback cannot mask omissions.
+        let backend = crate::_rust_i18n_backend();
+        for locale in super::LANGUAGE_OPTIONS
+            .iter()
+            .filter_map(|l| l.explicit_locale())
+        {
+            for key in &keys {
+                let value = backend
+                    .translate(locale, key)
+                    .unwrap_or_else(|| panic!("missing {locale} translation for {key}"));
+                assert!(
+                    !value.trim().is_empty(),
+                    "empty {locale} translation for {key}"
+                );
+                let en = backend.translate("en", key).unwrap();
+                assert_eq!(placeholders(&value), placeholders(&en), "{locale} {key}");
             }
         }
     }

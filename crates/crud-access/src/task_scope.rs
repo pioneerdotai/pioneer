@@ -16,6 +16,7 @@ pub enum TaskScopeAlias {
     Task,
     #[sea_orm(iden = "scope_root")]
     Root,
+    LinkedOrigin,
     #[sea_orm(iden = "scope_workspace")]
     Workspace,
     #[sea_orm(iden = "scope_turn")]
@@ -101,6 +102,25 @@ pub fn task_scope_query(
                 .equals((S::Task, task::Column::WorkspaceId)),
         )
         .and_where(Expr::col((S::Root, task::Column::RootTaskId)).is_null())
+        // Incoming tasks have no local collaboration audience. This also
+        // covers nested children, the completion inbox and direct-id reads.
+        .join_as(
+            JoinType::LeftJoin,
+            pioneer_entity::linked_task_origin::Entity,
+            S::LinkedOrigin,
+            Expr::col((
+                S::LinkedOrigin,
+                pioneer_entity::linked_task_origin::Column::Id,
+            ))
+            .equals((S::Root, task::Column::Id)),
+        )
+        .and_where(
+            Expr::col((
+                S::LinkedOrigin,
+                pioneer_entity::linked_task_origin::Column::Id,
+            ))
+            .is_null(),
+        )
         .cross_join(workspace::Entity.table_ref().alias(S::Workspace))
         .and_where(
             Expr::col((S::Workspace, workspace::Column::Id))

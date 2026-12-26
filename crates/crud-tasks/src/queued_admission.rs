@@ -109,7 +109,15 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                 }
                 reactivation = true;
             }
-            if !crate::subscriptions::is_current(transaction, source).await? {
+            if !crate::subscriptions::is_current(transaction, source).await?
+                || !crate::subscriptions::dependency_ready(
+                    transaction,
+                    prepared.expected_trigger,
+                    source,
+                    prepared.run.run_number,
+                )
+                .await?
+            {
                 return Ok(Some(Vec::new()));
             }
         }
@@ -167,7 +175,7 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                     run,
                     occurrence,
                     events,
-                    false,
+                    run.trigger_id.is_none(),
                 )
                 .await?;
             let prepared = &prepared;

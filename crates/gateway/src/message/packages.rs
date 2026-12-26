@@ -2106,7 +2106,7 @@ impl MessageProcessor {
         &self,
         id: &str,
     ) -> Arc<tokio::sync::Mutex<()>> {
-        plugin_mutex(&self.plugin_mutation_locks, id).await
+        super::mutation_mutex(&self.plugin_mutation_locks, id).await
     }
 
     pub(super) async fn app_install_lock(
@@ -3046,19 +3046,7 @@ impl MessageProcessor {
     }
 }
 
-pub(crate) type PluginMutationLocks =
-    Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>;
-
-async fn plugin_mutex(gates: &PluginMutationLocks, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut locks = gates.lock().await;
-    locks.retain(|_, gate| gate.strong_count() != 0);
-    if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    locks.insert(id.into(), Arc::downgrade(&lock));
-    lock
-}
+pub(crate) type PluginMutationLocks = super::MutationLocks;
 
 /// Shared Gateway admission seam for ordinary API starts and native recovery.
 /// Callers retain the returned mutex guards through actual publication ACK.
@@ -3092,7 +3080,7 @@ pub(super) async fn acquire_plugin_selection_admission(
     parents.sort_by(|a, b| a.id.cmp(&b.id));
     let mut guards = Vec::with_capacity(parents.len());
     for selected in parents {
-        let guard = plugin_mutex(gates, &selected.id)
+        let guard = super::mutation_mutex(gates, &selected.id)
             .await
             .try_lock_owned()
             .map_err(|_| anyhow::anyhow!("plugins.busy"))?;

@@ -438,8 +438,9 @@ pub async fn commit_agent_execution_graph(
     }
     for route in &input.root_routes {
         if route.source_execution_id != root.id
-            || route.source_capsule_id.as_deref() != Some(root.home_root_thread_id.as_str())
-            || route.home_capsule_id.as_deref() != Some(root.home_root_thread_id.as_str())
+            || root.home_root_thread_id.is_none()
+            || route.source_capsule_id != root.home_root_thread_id
+            || route.home_capsule_id != root.home_root_thread_id
             || route.source_workspace_id.as_deref() != Some(root.workspace_id.as_str())
             || route.source_identity_id.as_deref() != Some(root.agent_identity_id.as_str())
             || route.route_kind != "execution_bound"

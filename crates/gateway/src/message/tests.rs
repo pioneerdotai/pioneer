@@ -11278,6 +11278,7 @@ async fn service_items_cannot_gain_markdown_from_stream_or_payload() {
     }
     items.push(TurnItem::Task {
         item: TaskTurnItem {
+            linked: None,
             id: "denied_task".into(),
             task_id: "task_denied".into(),
             created_by_turn_id: None,
@@ -48112,6 +48113,7 @@ async fn thread_episodic_store_ingestor_indexes_visible_task_summaries_only() {
             turn_id,
             TurnItem::Task {
                 item: TaskTurnItem {
+                    linked: None,
                     id: "task_summary_item".to_owned(),
                     task_id: "task_1".to_owned(),
                     created_by_turn_id: None,
@@ -60695,6 +60697,7 @@ async fn turn_permission_request_respond_allows_another_current_collaborator_use
 
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: "perm-approval-request-1".to_owned(),
                 workspace_id: Some(workspace_id.clone()),
                 thread_id: Some(THREAD_ID.to_owned()),
@@ -60961,6 +60964,7 @@ async fn native_permission_request_from_grandchild_is_visible_in_all_ancestor_sc
 
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: "perm-approval-grandchild-visible-1".to_owned(),
                 workspace_id: Some(workspace_id.clone()),
                 thread_id: Some(grandchild_thread_id.to_owned()),
@@ -61135,6 +61139,7 @@ async fn native_secret_form_retries_a_failed_write_without_closing_or_disclosing
     processor
         .open_native_form(
             crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: id.into(),
                 workspace_id: Some(workspace),
                 thread_id: Some(thread.into()),
@@ -61266,6 +61271,7 @@ async fn native_permission_request_cancellation_resolves_and_removes_pending_req
 
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: "perm-approval-cancelled-1".to_owned(),
                 workspace_id: Some(workspace_id.clone()),
                 thread_id: Some("thread_native_permission_cancelled".to_owned()),
@@ -61385,6 +61391,7 @@ async fn native_permission_request_replays_and_accepts_durable_response_after_re
         let (respond_tx, _respond_rx) = tokio::sync::oneshot::channel();
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: "perm-approval-restart-1".to_owned(),
                 workspace_id: Some(workspace_id.clone()),
                 thread_id: Some(thread_id.to_owned()),
@@ -61462,14 +61469,17 @@ async fn native_permission_request_replays_and_accepts_durable_response_after_re
                 .to_string(),
             )
             .await;
-        let response = recv_response_by_id(&mut replay_rx, response_id).await;
+        // Durable acceptance can broadcast the resolution before the RPC reply.
+        let (response, resolved) = recv_response_and_notification_by_id_method(
+            &mut replay_rx,
+            response_id,
+            events::TURN_PERMISSION_REQUEST_RESOLVED,
+        )
+        .await;
         assert_eq!(
             response.result["resolution"],
             serde_json::json!("allow_once")
         );
-        let resolved =
-            recv_notification_by_method(&mut replay_rx, events::TURN_PERMISSION_REQUEST_RESOLVED)
-                .await;
         assert_eq!(
             resolved.params.as_ref().expect("resolved params")["request_id"],
             serde_json::json!("perm-approval-restart-1")
@@ -61489,9 +61499,18 @@ async fn native_permission_request_replays_and_accepts_durable_response_after_re
         // the already accepted durable request. Merely replaying and accepting
         // the UI response is insufficient if reopening the request cannot consume
         // it after restart.
+        assert!(super::undelivered_native_approval(&stored).is_some());
+        let mut claimed = stored.clone();
+        claimed.status = pioneer_crud::CliRuntimePendingRequestStatus::Delivering;
+        assert!(super::undelivered_native_approval(&claimed).is_none());
+        claimed.status = pioneer_crud::CliRuntimePendingRequestStatus::ResponseAccepted;
+        claimed.delivery_attempts = 1;
+        assert!(super::undelivered_native_approval(&claimed).is_none());
+
         let (recovered_respond_tx, recovered_respond_rx) = tokio::sync::oneshot::channel();
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: true,
                 request_id: "perm-approval-restart-1".to_owned(),
                 workspace_id: Some(workspace_id.clone()),
                 thread_id: Some(thread_id.to_owned()),
@@ -61522,6 +61541,12 @@ async fn native_permission_request_replays_and_accepts_durable_response_after_re
             .await
             .expect("delivered request lookup should succeed")
             .expect("delivered request should remain durable");
+        let correction =
+            recv_notification_by_method(&mut replay_rx, events::TURN_PERMISSION_REQUEST_RESOLVED)
+                .await;
+        assert_eq!(correction.params, resolved.params);
+        assert_eq!(delivered.delivery_attempts, 1);
+        assert!(super::undelivered_native_approval(&delivered).is_none());
         assert_eq!(
             delivered.status,
             pioneer_crud::CliRuntimePendingRequestStatus::Resolved
@@ -71297,6 +71322,7 @@ async fn historical_task_snapshot_does_not_refresh_terminal_work_summary() {
     let base = super::now_timestamp_secs();
     let task_item = |updated_at| TurnItem::Task {
         item: TaskTurnItem {
+            linked: None,
             id: "historical_task_anchor".to_owned(),
             task_id: "historical_task".to_owned(),
             created_by_turn_id: Some(harness.turn_id.clone()),
@@ -71509,6 +71535,7 @@ async fn detached_task_wrapper_diagnostics_do_not_persist_parent_work_group() {
                     turn_id: turn_id.to_owned(),
                     item: TurnItem::Task {
                         item: TaskTurnItem {
+                            linked: None,
                             id: "detached_task_anchor".to_owned(),
                             task_id: "detached_task".to_owned(),
                             created_by_turn_id: None,

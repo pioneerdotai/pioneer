@@ -24,7 +24,7 @@ pub async fn project(db: &impl ConnectionTrait, trigger: &TaskTrigger) -> Result
     }
     let source_ids = trigger
         .spec
-        .subscription()
+        .dependency()
         .map_or(&[][..], |policy| policy.depends_on_task_ids.as_slice());
     let existing = task_dependency::Entity::find()
         .filter(task_dependency::Column::TaskId.eq(&trigger.task_id))
@@ -203,12 +203,26 @@ pub(crate) async fn can_start(
     }
     // Both resources still have to resolve inside the admission capsule, even
     // when the outside proof was obtained before a scope projection changed.
+    if authority.root_thread_id.is_none() {
+        let Some(target) = crate::linked::origin(db, &run.task_id).await? else {
+            return Ok(false);
+        };
+        let Some(producer) = crate::linked::origin(db, &source.task_id).await? else {
+            return Ok(false);
+        };
+        if !crate::linked::shared_scope(&target, &producer)
+            || target.workspace_id != authority.workspace_id
+        {
+            return Ok(false);
+        }
+        return is_current(db, source).await;
+    }
     for task_id in [&run.task_id, &source.task_id] {
         let scope = pioneer_crud_access::authorization_scope::resolve_task_authorization_scope(
             db,
             task_id,
             Some(authority.workspace_id),
-            Some(authority.root_thread_id),
+            authority.root_thread_id,
         )
         .await?;
         if scope.is_none_or(|scope| !scope.workspace_is_active) {
@@ -276,10 +290,55 @@ pub(crate) async fn run_still_subscribed(
     };
     let trigger = crate::task_trigger::task_trigger_from_db_model(trigger)?;
     Ok(trigger.task_id == run.task_id
-        && trigger.spec.subscription().is_some_and(|policy| {
+        && trigger.spec.dependency().is_some_and(|policy| {
             policy.depends_on_task_ids.contains(&source.task_id)
-                && policy.events.contains(&source.event)
+                && policy.source_events().contains(&source.event)
         }))
+}
+
+/// Called with the subscriber locked. A one-shot dependency can receive several
+/// source events (including catch-up) but admits only one initial occurrence.
+pub(crate) async fn dependency_ready(
+    db: &impl ConnectionTrait,
+    trigger: &TaskTrigger,
+    source: &TaskSubscriptionSource,
+    next_run_number: i64,
+) -> Result<bool> {
+    use pioneer_protocol::TaskDependencyTriggerMode as Mode;
+    let Some(policy) = trigger.spec.dependency() else {
+        return Ok(false);
+    };
+    if !policy.depends_on_task_ids.contains(&source.task_id)
+        || !policy.source_events().contains(&source.event)
+    {
+        return Ok(false);
+    }
+    if policy.mode == Mode::TaskEvents {
+        return Ok(true);
+    }
+    if next_run_number != 1 {
+        return Ok(false);
+    }
+    if policy.mode == Mode::AnySucceeded {
+        return Ok(true);
+    }
+    for id in &policy.depends_on_task_ids {
+        let Some(run) = crate::task_run::find_latest_numbered_run(db, id).await? else {
+            return Ok(false);
+        };
+        let Some(event) = policy
+            .source_events()
+            .iter()
+            .copied()
+            .find(|e| status(*e) == run.status)
+        else {
+            return Ok(false);
+        };
+        if !terminal_is_final(db, &run.id, event).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub async fn is_current(

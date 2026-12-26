@@ -21,7 +21,8 @@ pub struct AgentExecutionInput {
     pub parent_execution_id: Option<String>,
     pub parent_task_id: Option<String>,
     pub parent_thread_id: Option<String>,
-    pub home_root_thread_id: String,
+    pub home_root_thread_id: Option<String>,
+    pub linked_task_id: Option<String>,
     pub work_graph_root_execution_id: String,
     pub requested_identity_selection_json: String,
     pub requested_profile_selection_json: String,
@@ -61,6 +62,7 @@ pub async fn insert_agent_execution<C: ConnectionTrait>(
         parent_task_id: Set(input.parent_task_id.clone()),
         parent_thread_id: Set(input.parent_thread_id.clone()),
         home_root_thread_id: Set(input.home_root_thread_id.clone()),
+        linked_task_id: Set(input.linked_task_id.clone()),
         work_graph_root_execution_id: Set(input.work_graph_root_execution_id.clone()),
         requested_identity_selection_json: Set(input.requested_identity_selection_json.clone()),
         requested_profile_selection_json: Set(input.requested_profile_selection_json.clone()),
@@ -96,6 +98,7 @@ pub async fn insert_agent_execution<C: ConnectionTrait>(
         || execution.parent_task_id != input.parent_task_id
         || execution.parent_thread_id != input.parent_thread_id
         || execution.home_root_thread_id != input.home_root_thread_id
+        || execution.linked_task_id != input.linked_task_id
         || execution.work_graph_root_execution_id != input.work_graph_root_execution_id
         || execution.requested_identity_selection_json != input.requested_identity_selection_json
         || execution.requested_profile_selection_json != input.requested_profile_selection_json
@@ -754,7 +757,8 @@ mod tests {
                 parent_execution_id: None,
                 parent_task_id: None,
                 parent_thread_id: None,
-                home_root_thread_id: "execution-thread".to_owned(),
+                home_root_thread_id: Some("execution-thread".to_owned()),
+                linked_task_id: None,
                 work_graph_root_execution_id: id.to_owned(),
                 requested_identity_selection_json: "{}".to_owned(),
                 requested_profile_selection_json: "{}".to_owned(),

@@ -266,6 +266,66 @@ pub(crate) fn task_security_cap_from_snapshot(
     }
 }
 
+pub(crate) fn linked_task_permission_profile(
+    requested: &TurnPermissionProfileSnapshot,
+    cap: &TaskAgentSecurityCap,
+) -> Result<TurnPermissionProfileSnapshot> {
+    let local = crate::authorization::AuthorizationService::new()
+        .turn_permission_profile_cap(
+            pioneer_protocol::PrincipalKind::User,
+            Some(&pioneer_protocol::RoleKey::member()),
+        )
+        .context("missing local permission policy")?;
+    let mut profile = requested.clone();
+    for ceiling in [&cap.max_permission_profile, &local] {
+        profile = pioneer_protocol::intersect_turn_permission_profiles(
+            &profile,
+            &pioneer_protocol::task_permission_cap_snapshot(ceiling),
+            pioneer_protocol::TurnPermissionProfileSource::TaskPermissionCap,
+        );
+    }
+    Ok(profile)
+}
+
+/// Source filesystem paths have no authority on this host. Resolve paths
+/// from the same local input as a root turn and intersect behavioral limits.
+pub(crate) fn resolve_linked_task_security(
+    workspace: &str,
+    thread: &str,
+    turn: &str,
+    cap: &TaskAgentSecurityCap,
+    requested: TurnPermissionProfileSnapshot,
+    execution_backend: TurnSecurityResolverExecutionBackend,
+) -> Result<TurnExecutionSecuritySnapshot> {
+    let profile = linked_task_permission_profile(&requested, cap)?;
+    let mut snapshot = resolve_turn_execution_security(&TurnSecurityResolverInput {
+        workspace_id: workspace.into(),
+        thread_id: thread.into(),
+        turn_id: turn.into(),
+        cwd: std::env::current_dir()?,
+        project_roots: vec![],
+        app_read_roots: vec![],
+        composer_permission_selection: None,
+        resolved_permission_profile: profile,
+        execution_backend,
+        parent_cap: None,
+        managed_policy: TurnSecurityManagedPolicyInput::default(),
+        created_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+    })?;
+    anyhow::ensure!(
+        most_restrictive_sandbox_mode(snapshot.sandbox.mode, cap.max_sandbox_mode)
+            == snapshot.sandbox.mode,
+        "incoming sandbox ceiling would be exceeded"
+    );
+    snapshot.network = intersect_network_policies(&snapshot.network, &cap.max_network_policy);
+    snapshot.process = intersect_process_policies(&snapshot.process, &cap.max_process_policy);
+    snapshot.authority_cap.network =
+        intersect_network_policies(&snapshot.authority_cap.network, &cap.max_network_policy);
+    snapshot.authority_cap.process =
+        intersect_process_policies(&snapshot.authority_cap.process, &cap.max_process_policy);
+    Ok(snapshot)
+}
+
 pub(crate) fn resolve_task_child_execution_security(
     workspace_id: &str,
     parent_turn_id: &str,
@@ -2235,6 +2295,49 @@ mod tests {
             assert!(!snapshot.approval.request_permissions);
             assert_eq!(snapshot.approval, snapshot.authority_cap.approval);
         }
+    }
+
+    #[test]
+    fn linked_codex_task_keeps_parent_limits_without_importing_source_paths() {
+        let source_path = "/source-only/project";
+        let source = TurnExecutionSecuritySnapshot::unrestricted_full_access(source_path, 1);
+        let mut cap = task_security_cap_from_snapshot(&source);
+        cap.max_permission_profile =
+            pioneer_protocol::task_permission_cap_for_mode(TurnPermissionMode::Supervised);
+        cap.max_network_policy = pioneer_protocol::TurnNetworkPolicySnapshot::disabled();
+        cap.max_process_policy.shell.enabled = false;
+        cap.max_filesystem_entries = vec![TurnFilesystemSandboxEntry::workspace_root(
+            TurnFilesystemAccess::Write,
+            source_path,
+        )];
+
+        let snapshot = resolve_linked_task_security(
+            "workspace",
+            "execution",
+            "turn",
+            &cap,
+            source.permission_profile,
+            TurnSecurityResolverExecutionBackend::CodexCli {
+                runtime_id: "codex".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot.permission_profile.mode,
+            TurnPermissionMode::Supervised
+        );
+        assert_eq!(snapshot.network.mode, TurnNetworkMode::Disabled);
+        assert_eq!(
+            snapshot.authority_cap.network.mode,
+            TurnNetworkMode::Disabled
+        );
+        assert!(!snapshot.process.shell.enabled);
+        assert!(!snapshot.authority_cap.process.shell.enabled);
+        assert!(
+            !serde_json::to_string(&snapshot)
+                .unwrap()
+                .contains(source_path)
+        );
     }
 
     #[test]

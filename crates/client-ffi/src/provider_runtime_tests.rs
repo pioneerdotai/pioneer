@@ -46,7 +46,7 @@ fn provider_runtime_direct_and_versioned_dispatch_preserve_scope_and_cancellatio
     assert!(runtime.client_intent_dispatch(r#"{"schema_version":2,"intent":{"kind":"provider_runtime","intent":{"kind":"observe","workspace_id":"synthetic"}}}"#).is_err());
 }
 
-fn fixture(wire_core: Arc<ClientCore>) -> ClientFfiRuntime {
+pub(super) fn fixture(wire_core: Arc<ClientCore>) -> ClientFfiRuntime {
     ClientFfiRuntime {
         native_oauth: Arc::new(package_shell::NativeOAuthShell::new(&wire_core)),
         plugin_uploads: Default::default(),

@@ -33,7 +33,7 @@ revisions_system = "Система"
 [chat.composer]
 placeholder = "Напишите сообщение"
 stop_reason = "Ход остановлен пользователем"
-steer_cli_runtime = "Отправить в текущий ход CLI"
+steer_cli_runtime = "Отправить в текущий ход"
 capabilities_removed_for_provider = "Некоторые возможности недоступны для этого провайдера и были удалены."
 send_failed = "Сообщение не отправлено. Проверьте и повторите."
 

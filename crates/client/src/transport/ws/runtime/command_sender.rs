@@ -740,6 +740,10 @@ impl GatewayWsCommandSender {
         client_ws_commands::cli_runtime_thread_fork(self, params)
     }
 
+    pub fn turn_steer(&self, params: pioneer_protocol::TurnSteerParams) -> Result<bool> {
+        client_ws_commands::turn_steer(self, params)
+    }
+
     pub fn cli_runtime_turn_steer(
         &self,
         params: CLIRuntimeTurnSteerParams,

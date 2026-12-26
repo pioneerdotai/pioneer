@@ -28,11 +28,14 @@ custom_elements = [
 # Catalog presentation: native MCP / Plugins headers and sidebar slots.
 # ImageViews: shared plugin catalogue / composer / timeline presentation leases.
 # Image publication and bounded byte/disk caching remain owned by Client.
-foundation_modules = ["avatar", "image_surface", "binding", "catalog_binding", "identity", "package_upload", "catalog_presentation", "catalog_details_header", "catalog_icon", "catalog_card", "image_views", "catalog_summary_card", "settings_surface", "catalog_list", "model_picker"]
-foundation_sources = ["avatar.rs", "binding.rs", "catalog_binding.rs", "catalog_card.rs", "catalog_details_header.rs", "catalog_icon.rs", "catalog_list.rs", "catalog_presentation.rs", "catalog_summary_card.rs", "identity.rs", "image_surface.rs", "image_views.rs", "lib.rs", "model_picker.rs", "package_upload.rs", "settings_surface.rs"]
-# Framework creates this transient host through on_drag's Entity<W: Render> API.
-# Its value preview has no retained UI behavior or cache.
-framework_hosts = ["desktop-workspaces/src/drag_preview.rs:SidebarDragSession"]
+# Onboarding and Settings share the editor. Each form owns its OTP state and alphabet.
+foundation_modules = ["avatar", "image_surface", "binding", "catalog_binding", "identity", "package_upload", "catalog_presentation", "catalog_details_header", "catalog_icon", "catalog_card", "image_views", "catalog_summary_card", "gateway_code_input", "settings_surface", "catalog_list", "model_picker"]
+foundation_sources = ["avatar.rs", "binding.rs", "catalog_binding.rs", "catalog_card.rs", "catalog_details_header.rs", "catalog_icon.rs", "catalog_list.rs", "catalog_presentation.rs", "catalog_summary_card.rs", "gateway_code_input.rs", "identity.rs", "image_surface.rs", "image_views.rs", "lib.rs", "model_picker.rs", "package_upload.rs", "settings_surface.rs"]
+# GPUI creates these transient preview hosts for the duration of each drag.
+framework_hosts = [
+ "desktop-workspaces/src/drag_preview.rs:SidebarDragSession",
+ "desktop-settings/src/links/page.rs:GatewayRouteDrag",
+]
 
 [[features]]
 package = "pioneer-desktop-workspaces"
@@ -238,6 +241,8 @@ artifact_preview = { owner = "Client ArtifactRegistry", source = "client/src/art
 "desktop-settings:ProfileEditor" = ["Render", "SettingsView", "TUI-39"]
 "desktop-settings:SettingsScreenView" = ["Render", "SettingsView", "TUI-39"]
 "desktop-settings:SettingsSidebarView" = ["Render", "SettingsView", "TUI-39"]
+"desktop-settings:LinksPage" = ["Render", "SettingsView", "TUI-39"]
+"desktop-settings:GatewayLinkDialogBody" = ["Render", "LinksPage", "TUI-39"]
 "desktop-settings:ModelSelectorOwner" = ["Render", "SettingsView", "TUI-39"]
 "desktop-settings:SelectorPopoverTrigger" = ["RenderOnce", "SettingsView", "TUI-39"]
 "desktop-settings:CredentialPresentationForm" = ["RenderOnce", "SettingsView", "TUI-40"]

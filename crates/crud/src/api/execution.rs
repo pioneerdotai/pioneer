@@ -165,6 +165,9 @@ pub use pioneer_crud_execution::turn_execution_window::{
     TurnExecutionWindowUsageAggregateRecord,
 };
 pub use pioneer_crud_execution::turn_item_attempt::TimeoutCandidateCursor;
+pub use pioneer_crud_execution::turn_item_terminal::{
+    TurnItemTerminalState, terminalize_turn_item_payload,
+};
 pub use pioneer_crud_execution::turn_runtime_snapshot::{
     NewTurnRuntimeSnapshot, TurnRuntimeSnapshotRecord,
 };

@@ -38,7 +38,7 @@ impl TaskOutputBinder for CompactionTaskOutputs {
 pub struct TaskCreationCommitInput {
     pub events: Vec<TaskEventPayload>,
     pub event_timestamp_secs: i64,
-    pub execution_admission: Option<NewTaskExecutionAdmission>,
+    pub execution_admission: Option<pioneer_crud_tasks::linked::TaskAdmission>,
     pub conversation_snapshot: Option<NewTaskRunConversationSnapshot>,
     pub actor_contract: pioneer_protocol::TaskActorContract,
     pub occurrence_contract: Option<pioneer_protocol::TaskOccurrenceContract>,

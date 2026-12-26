@@ -181,11 +181,40 @@ impl AgentActionRuntimeBinding {
             .ok_or_else(|| {
                 anyhow::anyhow!("AgentExecution is missing while projecting launch options")
             })?;
-        let ceiling =
-            load_execution_child_launch_ceiling(&database, facts.execution_id.as_str()).await?;
         let authority = processor
             .load_turn_execution_authorization_context(turn_id)
             .await?;
+        if let Some(task_id) = authority.linked_task_id() {
+            // A delegated execution has a local work graph but no local
+            // collaboration from which to enumerate targets or start agents.
+            let (owner, thread) = processor
+                .crud_store
+                .linked_task_turn(turn_id)
+                .await?
+                .context("missing delegated Turn binding")?;
+            anyhow::ensure!(
+                owner == task_id
+                    && execution.linked_task_id.as_deref() == Some(task_id)
+                    && execution.parent_task_id.as_deref() == Some(task_id)
+                    && execution.home_root_thread_id.is_none()
+                    && authority.workspace_id() == execution.workspace_id,
+                "launch catalog belongs to a different Task"
+            );
+            authority
+                .verify_turn_scope(
+                    &processor.crud_store,
+                    &execution.workspace_id,
+                    &thread,
+                    turn_id,
+                )
+                .await?;
+            self.capabilities.clear();
+            self.options.target_options.clear();
+            self.options.thread_creation_options.clear();
+            return Ok(());
+        }
+        let ceiling =
+            load_execution_child_launch_ceiling(&database, facts.execution_id.as_str()).await?;
         let (current_identities, current_profiles) = current_workspace_launch_options(
             processor,
             &execution.workspace_id,
@@ -214,7 +243,7 @@ impl AgentActionRuntimeBinding {
             || graph_root.workspace_id != execution.workspace_id
             // A routed child has its own destination capsule while retaining
             // the parent's work graph for resource accounting.
-            || authority.root_thread_id() != execution.home_root_thread_id
+            || Some(authority.root_thread_id()) != execution.home_root_thread_id.as_deref()
         {
             anyhow::bail!("launch catalog authority differs from its AgentExecution");
         }
@@ -263,7 +292,9 @@ impl AgentActionRuntimeBinding {
             None
         };
         let mut target_titles = std::collections::BTreeMap::new();
-        for thread_id in [&current_thread_id, &execution.home_root_thread_id] {
+        for thread_id in
+            std::iter::once(&current_thread_id).chain(execution.home_root_thread_id.iter())
+        {
             if let Some(read_authority) = read_authority.as_ref()
                 && processor
                     .thread_source_readable(read_authority, thread_id)
@@ -281,14 +312,17 @@ impl AgentActionRuntimeBinding {
                 let page = processor
                     .crud_store
                     .list_task_thread_lineage_by_root_thread_page(
-                        execution.home_root_thread_id.as_str(),
+                        execution
+                            .home_root_thread_id
+                            .as_deref()
+                            .ok_or_else(|| anyhow::anyhow!("local thread target required"))?,
                         lineage_after.as_deref(),
                     )
                     .await?;
                 let done = page.len() < 200;
                 lineage_after = page.last().map(|edge| edge.child_thread_id.clone());
                 for lineage in page {
-                    if lineage.root_thread_id != execution.home_root_thread_id {
+                    if Some(&lineage.root_thread_id) != execution.home_root_thread_id.as_ref() {
                         continue;
                     }
                     let Some(thread) = processor
@@ -371,7 +405,7 @@ impl AgentActionRuntimeBinding {
                 || projection.destination_workspace_id != execution.workspace_id
                 || projection.source_gateway_id != gateway.id.as_str()
                 || projection.destination_gateway_id != gateway.id.as_str()
-                || projection.source_capsule_id != execution.home_root_thread_id
+                || Some(&projection.source_capsule_id) != execution.home_root_thread_id.as_ref()
                 || projection.source_policy_generation != route_policy_generation
                 || projection.destination_policy_generation != route_policy_generation
                 || (projection.kind != pioneer_protocol::AgentRouteKind::CapsuleBound
@@ -725,6 +759,34 @@ async fn identity_models_catalog(
     authority: &crate::authorization::ExecutionAuthorizationContext,
     selectable_only: bool,
 ) -> anyhow::Result<Vec<pioneer_protocol::AgentToolExecutorModels>> {
+    models_for_reader(
+        processor,
+        identity,
+        source_id,
+        CatalogReader::Execution(workspace_id, authority, selectable_only),
+    )
+    .await
+}
+
+pub(super) enum CatalogReader<'a> {
+    Execution(
+        &'a str,
+        &'a crate::authorization::ExecutionAuthorizationContext,
+        bool,
+    ),
+    Published(&'a super::linked_catalog::PublishedSpace),
+}
+
+pub(super) async fn models_for_reader(
+    processor: &MessageProcessor,
+    identity: &pioneer_protocol::AgentIdentityProjection,
+    source_id: &str,
+    reader: CatalogReader<'_>,
+) -> anyhow::Result<Vec<pioneer_protocol::AgentToolExecutorModels>> {
+    let (workspace_id, authority, selectable_only) = match reader {
+        CatalogReader::Execution(id, authority, selectable) => (id, Some(authority), selectable),
+        CatalogReader::Published(space) => (space.id(), None, true),
+    };
     use pioneer_protocol::{
         AgentIdentitySourceKind, AgentToolBackendKind, AgentToolExecutorModels,
         AgentToolModelOption,
@@ -732,14 +794,17 @@ async fn identity_models_catalog(
     let mut executors = Vec::new();
     match identity.source_kind {
         AgentIdentitySourceKind::NativeAgent | AgentIdentitySourceKind::Ephemeral => {
-            if !authority.grants_action(crate::authorization::ResourceAction::ProviderUse) {
+            if authority.is_some_and(|a| {
+                !a.grants_action(crate::authorization::ResourceAction::ProviderUse)
+            }) {
                 return Ok(executors);
             }
             for definition in pioneer_provider::provider_definitions() {
                 // The built-in local adapter only provides embeddings and
                 // transcription, so it cannot be a chat launch candidate.
                 if definition.name == "local"
-                    || !authority.child_launch_executor_allowed(definition.name, false)
+                    || authority
+                        .is_some_and(|a| !a.child_launch_executor_allowed(definition.name, false))
                     || !processor.member_provider_is_configured(workspace_id, definition.name)
                 {
                     continue;
@@ -773,11 +838,13 @@ async fn identity_models_catalog(
                             .into_iter()
                             .filter(|model| {
                                 model.active != Some(false)
-                                    && authority.child_launch_model_allowed(
-                                        definition.name,
-                                        &model.id,
-                                        false,
-                                    )
+                                    && authority.is_none_or(|a| {
+                                        a.child_launch_model_allowed(
+                                            definition.name,
+                                            &model.id,
+                                            false,
+                                        )
+                                    })
                             })
                             .map(|model| AgentToolModelOption {
                                 display_name: model
@@ -800,7 +867,7 @@ async fn identity_models_catalog(
             }
         }
         AgentIdentitySourceKind::CliRuntimeInstance => {
-            if !authority.child_launch_executor_allowed(source_id, true) {
+            if authority.is_some_and(|a| !a.child_launch_executor_allowed(source_id, true)) {
                 return Ok(executors);
             }
             let provider_id = format!("cli_runtime:{source_id}");
@@ -815,7 +882,7 @@ async fn identity_models_catalog(
             match processor.cli_launch_models_catalog(workspace_id, source_id, None).await {
                 Ok(models) => executor.models = models.into_iter()
                     .filter(|model| model.active != Some(false)
-                        && authority.child_launch_model_allowed(source_id, &model.id, true))
+                        && authority.is_none_or(|a|a.child_launch_model_allowed(source_id, &model.id, true)))
                     .map(|model| {
                         let model = super::turn_handlers::provider_model_from_runtime_model_for_reasoning_lookup(&provider_id, model);
                         AgentToolModelOption { display_name: model.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| model.id.clone()), id: model.id,
@@ -863,22 +930,14 @@ fn apply_launch_model_metadata(
         .unwrap_or_default();
 }
 
-/// Project live identity sources and the already selected profile without model discovery.
-pub(crate) async fn current_workspace_launch_options(
+pub(super) async fn workspace_identities(
     processor: &MessageProcessor,
     workspace_id: &str,
-    parent_identity: &pioneer_protocol::AgentIdentityProjection,
-    parent_profile: &pioneer_protocol::AgentExecutionProfileProjection,
-    _authority: &crate::authorization::ExecutionAuthorizationContext,
-) -> anyhow::Result<(
-    Vec<pioneer_protocol::AgentIdentityProjection>,
-    Vec<pioneer_protocol::AgentExecutionProfileProjection>,
-)> {
+) -> anyhow::Result<Vec<pioneer_protocol::AgentIdentityProjection>> {
     let database = processor.crud_store.database_connection();
     let cli_runtimes = processor.load_cli_runtime_instances()?;
     let cli_identity_catalog = cli_identity_catalog(processor, cli_runtimes.as_slice())?;
     let mut projected_identities = Vec::new();
-    let mut projected_profiles = Vec::<pioneer_protocol::AgentExecutionProfileProjection>::new();
 
     let mut identity_after = None;
     loop {
@@ -961,6 +1020,22 @@ pub(crate) async fn current_workspace_launch_options(
         }
     }
 
+    Ok(projected_identities)
+}
+
+/// Project live identity sources and the already selected profile without model discovery.
+pub(crate) async fn current_workspace_launch_options(
+    processor: &MessageProcessor,
+    workspace_id: &str,
+    parent_identity: &pioneer_protocol::AgentIdentityProjection,
+    parent_profile: &pioneer_protocol::AgentExecutionProfileProjection,
+    _authority: &crate::authorization::ExecutionAuthorizationContext,
+) -> anyhow::Result<(
+    Vec<pioneer_protocol::AgentIdentityProjection>,
+    Vec<pioneer_protocol::AgentExecutionProfileProjection>,
+)> {
+    let mut projected_identities = workspace_identities(processor, workspace_id).await?;
+    let mut projected_profiles = Vec::<pioneer_protocol::AgentExecutionProfileProjection>::new();
     if parent_identity.source_kind == pioneer_protocol::AgentIdentitySourceKind::Ephemeral {
         projected_identities.push(parent_identity.clone());
     }
@@ -1434,36 +1509,17 @@ pub(crate) fn execution_backend_for_profile(
         pioneer_protocol::AgentExecutionProfileBackend::CliRuntime {
             runtime_instance_id,
         } => {
-            let runtime = processor
-                .load_cli_runtime_instances()
-                .map_err(|error| {
-                    ToolError::execution_failed(format!(
-                        "failed to resolve CLI runtime selection: {error:#}"
-                    ))
-                })?
-                .into_iter()
-                .find(|runtime| runtime.id == *runtime_instance_id && runtime.enabled)
-                .ok_or_else(|| {
-                    ToolError::execution_failed("selected CLI runtime is no longer available")
-                })?;
-            let runtime_kind = match runtime.kind {
-                pioneer_config::GatewayCliAgentRuntimeKindConfig::Codex => {
-                    pioneer_protocol::CLIAgentRuntimeKind::Codex
-                }
-                pioneer_config::GatewayCliAgentRuntimeKindConfig::Claude => {
-                    pioneer_protocol::CLIAgentRuntimeKind::Claude
-                }
-                pioneer_config::GatewayCliAgentRuntimeKindConfig::OpenCode => {
-                    pioneer_protocol::CLIAgentRuntimeKind::OpenCode
-                }
-                pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp => {
-                    pioneer_protocol::CLIAgentRuntimeKind::Acp
-                }
-            };
-            Some(pioneer_protocol::AgentExecutionBackend::CLIAgentRuntime {
-                runtime_id: runtime_instance_id.clone(),
-                runtime_kind,
-            })
+            let instances = processor.load_cli_runtime_instances().map_err(|error| {
+                ToolError::execution_failed(format!(
+                    "failed to resolve CLI runtime selection: {error:#}"
+                ))
+            })?;
+            Some(
+                super::cli_runtime::cli_execution_backend(instances, runtime_instance_id)
+                    .ok_or_else(|| {
+                        ToolError::execution_failed("selected CLI runtime is no longer available")
+                    })?,
+            )
         }
     })
 }
@@ -2327,6 +2383,51 @@ async fn restore_persisted_agent_action_binding(
     let execution = pioneer_crud::load_agent_execution(&database, execution_id.as_str())
         .await?
         .ok_or_else(|| anyhow::anyhow!("persisted AgentExecution is missing"))?;
+    if let Some(task_id) = execution.parent_task_id.as_deref() {
+        // Recovery can resume a Turn before the Task executor registers its
+        // binding. A Task owns its execution Turn through TaskRunTurn.
+        let turn = processor
+            .crud_store
+            .get_task_run_turn_by_turn(&context.thread_id, &context.turn_id)
+            .await?
+            .context("missing Task turn binding")?;
+        anyhow::ensure!(
+            execution.workspace_id == context.workspace_id
+                && turn.task_id == task_id
+                && turn.execution_id.as_deref() == Some(execution_id.as_str())
+                && turn.status == pioneer_protocol::TaskRunTurnStatus::InProgress,
+            "Task execution does not own this active Turn"
+        );
+        let task = processor
+            .crud_store
+            .get_task(task_id)
+            .await?
+            .context("missing Task")?;
+        let parent =
+            super::task_agent_executor::resolve_parent_context(processor, &task.task).await?;
+        anyhow::ensure!(
+            parent.linked.as_ref().map(|origin| &origin.id) == execution.linked_task_id.as_ref()
+                && parent.parent_thread_id == execution.parent_thread_id
+                && parent.home_root_thread_id == execution.home_root_thread_id,
+            "Task execution no longer belongs to the admitted parent"
+        );
+        let spec = task
+            .agent_spec_for_run(&turn.run_id)
+            .context("missing Task agent specification")?;
+        let binding =
+            super::task_agent_executor::materialize_task_agent_action_binding_for_execution(
+                processor,
+                &task.task,
+                spec,
+                execution_id.as_str(),
+                &turn.run_id,
+                parent.scope(),
+                processor.current_authorization_revision().await?,
+                false,
+            )
+            .await?;
+        return register_restored_agent_action_binding(processor, context, binding).await;
+    }
     if execution.workspace_id != context.workspace_id
         || execution.parent_thread_id.as_deref() != Some(context.thread_id.as_str())
         || execution.finished_at.is_some()
@@ -2431,7 +2532,10 @@ async fn restore_persisted_agent_action_binding(
     let (adapter, options, capabilities) =
         crate::authorization::materialize_persisted_task_agent_action_binding(
             execution_id.clone(),
-            execution.home_root_thread_id.as_str(),
+            execution
+                .home_root_thread_id
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("local thread target required"))?,
             typed_root,
             identity,
             profile,
@@ -2449,6 +2553,15 @@ async fn restore_persisted_agent_action_binding(
             allowed_action_names.as_slice(),
         )
         .map_err(|error| anyhow::anyhow!("failed to restore Agent action binding: {error:?}"))?;
+    register_restored_agent_action_binding(processor, context, (adapter, options, capabilities))
+        .await
+}
+
+async fn register_restored_agent_action_binding(
+    processor: &Arc<MessageProcessor>,
+    context: &TurnToolContext,
+    (adapter, options, capabilities): super::task_agent_executor::TaskAgentActionBinding,
+) -> anyhow::Result<()> {
     let binding = processor
         .prepare_agent_action_binding(
             context.turn_id.clone(),
@@ -3070,7 +3183,8 @@ pub(crate) async fn prepare_root_agent_execution_admission(
             parent_execution_id: None,
             parent_task_id: None,
             parent_thread_id: Some(context.thread_id.clone()),
-            home_root_thread_id: home_root_thread_id.clone(),
+            home_root_thread_id: Some(home_root_thread_id.clone()),
+            linked_task_id: None,
             work_graph_root_execution_id: execution_id_value.clone(),
             requested_identity_selection_json: serde_json::to_string(&selection.agent)?,
             requested_profile_selection_json: serde_json::to_string(&selection.execution)?,
@@ -3091,7 +3205,8 @@ pub(crate) async fn prepare_root_agent_execution_admission(
             parent_execution_id: None,
             parent_task_id: None,
             parent_thread_id: Some(context.thread_id.clone()),
-            home_root_thread_id: home_root_thread_id.clone(),
+            home_root_thread_id: Some(home_root_thread_id.clone()),
+            linked_task_id: None,
             work_graph_root_execution_id: execution_id_value.clone(),
             requested_identity_selection_json: serde_json::to_string(&selection.agent)?,
             requested_profile_selection_json: serde_json::to_string(&selection.execution)?,
@@ -3222,6 +3337,9 @@ pub(crate) async fn materialize_with_proof(
     // Target options are required by message as well as launch actions. The
     // catalog still capability-filters threads_start_options/threads_turn_start, while
     // every projected mutation receives the same immutable opaque targets.
+    if binding.capabilities.is_empty() {
+        return Ok(pioneer_agent::TurnToolMaterialization::default());
+    }
     let options = Some(binding.options.clone());
     let initiating_thread_id = Some(
         binding
@@ -4132,7 +4250,7 @@ async fn dispatch_agent_action_outbox_row_inner(
         || execution.resolved_profile_id.as_deref() != Some(dispatch.profile.id.as_str())
         || execution.resolved_profile_fingerprint.as_deref()
             != Some(dispatch.profile.fingerprint.as_str())
-        || execution.home_root_thread_id != dispatch.home_root_thread_id
+        || execution.home_root_thread_id.as_ref() != Some(&dispatch.home_root_thread_id)
         || execution.work_graph_root_execution_id != dispatch.work_graph_root_execution_id.as_str()
         || execution.execution_generation != dispatch.execution_generation
     {
@@ -4189,7 +4307,7 @@ async fn dispatch_agent_action_outbox_row_inner(
     }
     let independent_root = execution.parent_execution_id.is_none()
         && execution.id == execution.work_graph_root_execution_id
-        && execution.home_root_thread_id == dispatch.thread_id;
+        && execution.home_root_thread_id.as_ref() == Some(&dispatch.thread_id);
     if independent_root {
         let authority = processor
             .load_turn_execution_authorization_context(&dispatch.turn_id)
@@ -4395,7 +4513,7 @@ async fn dispatch_agent_action_outbox_row_inner(
         .await
         .map_err(|error| agent_start_proof_error(error, Failure::AuthorityDenied))?;
     if authority.workspace_id() != execution.workspace_id
-        || authority.root_thread_id() != execution.home_root_thread_id
+        || Some(authority.root_thread_id()) != execution.home_root_thread_id.as_deref()
         || authority.authorization_fingerprint()? != execution.authorization_context_fingerprint
     {
         return Err(Failure::InvalidStart.into());
@@ -4628,6 +4746,58 @@ impl AgentActionToolHandler {
         Ok(targets)
     }
 
+    async fn linked_catalog_page(
+        &self,
+        processor: &MessageProcessor,
+        gateway: &str,
+        publication: Option<&str>,
+        identity: Option<pioneer_protocol::AgentIdentityId>,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<Box<dyn ToolOutput>, ToolError> {
+        use pioneer_protocol::gateway_links::Problem;
+        let denied = || ToolError::execution_failed("linked_catalog_access_denied");
+        processor
+            .revalidate_tool_execution_authorization(
+                &self.context.workspace_id,
+                &self.context.thread_id,
+                &self.context.turn_id,
+                None,
+                crate::authorization::ResourceAction::ThreadRead,
+            )
+            .await
+            .map_err(|_| denied())?;
+        let authority = processor
+            .load_turn_execution_authorization_context(&self.context.turn_id)
+            .await
+            .map_err(|_| denied())?;
+        if authority.workspace_id() != self.context.workspace_id {
+            return Err(denied());
+        }
+        let scope = serde_json::json!([gateway, publication, identity]).to_string();
+        let value = processor
+            .linked_resources(&authority, gateway, publication, identity)
+            .await
+            .map_err(|problem| match problem {
+                Problem::Forbidden => denied(),
+                Problem::Incompatible => {
+                    ToolError::execution_failed("linked_catalog_requires_compatible_gateway")
+                }
+                Problem::Conflict => {
+                    ToolError::execution_failed("linked_catalog_changed_refresh_options")
+                }
+                _ => ToolError::execution_failed("linked_catalog_unavailable"),
+            })?;
+        let page = self
+            .launch_catalog_page(processor, value, limit, cursor, Some(&scope))
+            .await?;
+        Ok(Box::new(FunctionToolOutput::with_payload(
+            "Linked gateway resources",
+            true,
+            page,
+        )))
+    }
+
     async fn launch_catalog_page(
         &self,
         processor: &MessageProcessor,
@@ -4697,6 +4867,25 @@ impl ToolHandler for AgentActionToolHandler {
                         _ => return Err(ToolError::invalid_arguments("agent_invalid_arguments")),
                     }
                     .map_err(|_| ToolError::invalid_arguments("agent_invalid_arguments"))?;
+                if let (Some(gateway), Some(publication)) =
+                    (&input.gateway_id, &input.publication_id)
+                {
+                    return self
+                        .linked_catalog_page(
+                            &processor,
+                            gateway,
+                            Some(publication),
+                            Some(input.identity_id),
+                            input.limit,
+                            input.cursor.as_deref(),
+                        )
+                        .await;
+                }
+                if input.gateway_id.is_some() || input.publication_id.is_some() {
+                    return Err(ToolError::invalid_arguments(
+                        "gatewayId and publicationId are required together",
+                    ));
+                }
                 let identity = options
                     .identities
                     .iter()
@@ -4825,9 +5014,32 @@ impl ToolHandler for AgentActionToolHandler {
                     }
                 }
                 .map_err(|_| ToolError::invalid_arguments("agent_invalid_arguments"))?;
-                let payload = serde_json::to_value(&options).map_err(|error| {
+                if let Some(gateway) = &input.gateway_id {
+                    return self
+                        .linked_catalog_page(
+                            &processor,
+                            gateway,
+                            input.publication_id.as_deref(),
+                            None,
+                            input.limit,
+                            input.cursor.as_deref(),
+                        )
+                        .await;
+                }
+                if input.publication_id.is_some() {
+                    return Err(ToolError::invalid_arguments("missing gatewayId"));
+                }
+                let mut payload = serde_json::to_value(&options).map_err(|error| {
                     ToolError::internal(format!("failed to encode options: {error}"))
                 })?;
+                // Local options stay usable when the link store is unavailable.
+                match processor.linked_machines(&self.context.workspace_id).await {
+                    Ok(peers) if !peers.is_empty() => {
+                        payload["linkedGateways"] = serde_json::Value::Array(peers)
+                    }
+                    Ok(_) => {}
+                    Err(_) => payload["linkedCatalogUnavailable"] = true.into(),
+                }
                 let payload = self
                     .launch_catalog_page(
                         &processor,
@@ -5840,7 +6052,8 @@ impl AgentActionToolHandler {
                     .then(|| parent_facts.execution_id.as_str().to_owned()),
                 parent_task_id: None,
                 parent_thread_id: Some(thread_id.clone()),
-                home_root_thread_id: child.grant.home_root_thread_id.clone(),
+                home_root_thread_id: Some(child.grant.home_root_thread_id.clone()),
+                linked_task_id: None,
                 work_graph_root_execution_id: child.grant.root_execution_id.as_str().to_owned(),
                 requested_identity_selection_json: serde_json::to_string(&start.launch.agent)
                     .map_err(|error| {

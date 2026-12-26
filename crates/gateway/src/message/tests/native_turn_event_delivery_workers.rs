@@ -677,6 +677,99 @@ async fn deadline_ignores_past_successors_behind_future_causal_head() {
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn detach_ack_preserves_card_delivery_when_ordered_projection_is_pending() {
+    use pioneer_crud::CanonicalTurnEventPayload as Event;
+    use pioneer_protocol::{
+        ItemUpdatedNotification, TaskAttachmentMode, TaskExecutorKind, TaskStatus, TaskTriggerKind,
+        TaskTurnItem,
+    };
+    let (processor, store, workspace) = setup_execution_window_terminal_turn(THREAD, TURN).await;
+    let db = store.database_connection();
+    let now = now_timestamp_secs();
+    let mut card = TaskTurnItem {
+        linked: None,
+        id: "detached-task-anchor".into(),
+        task_id: "detached-task".into(),
+        created_by_turn_id: Some(TURN.into()),
+        run_id: Some("task-run".into()),
+        parent_task_id: None,
+        root_task_id: None,
+        title: "Detached execution".into(),
+        status: TaskStatus::Running,
+        attachment: TaskAttachmentMode::Attached,
+        trigger_kind: TaskTriggerKind::Immediate,
+        executor_kind: TaskExecutorKind::Agent,
+        child_thread_id: Some("child-thread".into()),
+        child_turn_id: Some("child-turn".into()),
+        agent_role: None,
+        depth: 0,
+        max_depth: 3,
+        next_fire_at: None,
+        progress_preview: None,
+        result_preview: None,
+        error_preview: None,
+        started_at: Some(now),
+        created_at: now,
+        updated_at: now,
+    };
+    // The independent card has no live-delivery receipt. Force an earlier
+    // projection to fail while leaving canonical appends available.
+    db.execute_unprepared(
+        "CREATE FUNCTION reject_card_projection() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'fixture card projection failed'; END;
+         $$;
+         CREATE TRIGGER reject_card_projection BEFORE UPDATE OF status ON turn_event_projection_state
+         FOR EACH ROW WHEN (NEW.status = 'projected') EXECUTE FUNCTION reject_card_projection();",
+    ).await.unwrap();
+    let error = processor
+        .persist_task_anchor_event(
+            Event::ItemCompleted(ItemCompletedNotification {
+                workspace_id: workspace.clone(),
+                thread_id: THREAD.into(),
+                turn_id: TURN.into(),
+                item: TurnItem::Task { item: card.clone() },
+            }),
+            now,
+        )
+        .await
+        .expect_err("a failed projector must not be acknowledged");
+    assert!(pioneer_crud::turn_event_was_appended_before_error(&error));
+    card.attachment = TaskAttachmentMode::Detached;
+    let live = processor
+        .persist_task_anchor_event(
+            Event::ItemUpdated(ItemUpdatedNotification {
+                workspace_id: workspace,
+                thread_id: THREAD.into(),
+                turn_id: TURN.into(),
+                item: TurnItem::Task { item: card.clone() },
+            }),
+            now + 1,
+        )
+        .await
+        .expect("a durable update waiting for the preceding event must be acknowledged");
+    assert!(
+        !live,
+        "direct notification must not be handed to a nonexistent worker"
+    );
+    db.execute_unprepared("DROP TRIGGER reject_card_projection ON turn_event_projection_state")
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let at = now + 3600;
+        let replay = store
+            .replay_turn_event_projection_frontier(at, 1, Some(&[TURN.to_owned()]), at)
+            .await
+            .unwrap();
+        assert_eq!(replay.projected, 1, "{replay:?}");
+    }
+    assert!(matches!(
+        store.get_turn_item(TURN, &card.id).await.unwrap(),
+        Some(TurnItem::Task { item }) if item.attachment == TaskAttachmentMode::Detached
+            && item.run_id == card.run_id
+    ));
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn permission_audit_ack_distinguishes_failed_and_deferred_projection() {
     use pioneer_entity::{turn_event, turn_event_projection_state as projection};
     use pioneer_protocol::{

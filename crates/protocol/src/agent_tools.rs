@@ -132,6 +132,10 @@ pub struct AgentToolOptionsProjection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentStartOptionsToolInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_id: Option<String>,
     #[serde(default = "default_catalog_page_limit")]
     #[schemars(range(min = 1, max = 100))]
     pub limit: u32,
@@ -144,6 +148,8 @@ fn default_catalog_page_limit() -> u32 {
 impl Default for AgentStartOptionsToolInput {
     fn default() -> Self {
         Self {
+            gateway_id: None,
+            publication_id: None,
             limit: default_catalog_page_limit(),
             cursor: None,
         }
@@ -154,6 +160,10 @@ impl Default for AgentStartOptionsToolInput {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentIdentityModelsToolInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_id: Option<String>,
     pub identity_id: AgentIdentityId,
     #[serde(default = "default_catalog_page_limit")]
     #[schemars(range(min = 1, max = 100))]
@@ -601,7 +611,7 @@ pub fn agent_start_options_catalog_entry() -> AgentModelToolCatalogEntry {
     AgentModelToolCatalogEntry {
         name: AgentModelToolName::AgentStartOptions,
         capability: AgentToolCapability::ChildStart,
-        description: "List permitted identity, execution profile, thread creation, and target options. Use these when explicitly selecting a task launch or a thread action; options do not grant permission to execute it. Follow nextCursor with the same limit until eof; arrays are page segments. Catalog changes require restarting. Oversized entries use fragments: concatenate text by offsets, then decode JSON.".to_owned(),
+        description: "For linked machines, read linkedGateways, then pass gatewayId to list shared workspaces, or gatewayId and publicationId for their agents. Use matching identity_models_list with both IDs and identityId. Only task_create can target a linked identity. Pass gatewayId and publicationId with its exact identity and model. Immediate linked work is attached to the current turn by default. Use background=true only for independent work. Use task_wait for attached work or task_detach to continue it in the background. Report unavailable catalogs separately. List permitted identity, execution profile, thread creation, and target options. Use these when explicitly selecting a task launch or a thread action; options do not grant permission to execute it. Follow nextCursor with the same limit until eof; arrays are page segments. Catalog changes require restarting. Oversized entries use fragments: concatenate text by offsets, then decode JSON.".to_owned(),
         parameters: schema::<AgentStartOptionsToolInput>(),
     }
 }
@@ -619,7 +629,7 @@ pub fn agent_identity_models_catalog_entry() -> AgentModelToolCatalogEntry {
     AgentModelToolCatalogEntry {
         name: AgentModelToolName::IdentityModelsList,
         capability: AgentToolCapability::ChildStart,
-        description: "List the admitted executors and models for an available identity, with per-model reasoning metadata. Select a model with launch.profile={kind: model, providerId, modelId}; identity uses launch.identity={kind: exact, id}. Set launch.useDefaultReasoning=true to avoid inheriting an effort, including for models without reasoning controls. Catalogs do not grant launch authority. Follow nextCursor with the same identityId and limit until eof; an executor may continue its models across pages. identityId is stable; the identity header appears on its segment or through fragments. Catalog changes require restarting. Concatenate oversized entry fragments by offsets and decode JSON.".to_owned(),
+        description: "For a linked agent pass gatewayId and publicationId from start_options with its identityId. Use linked results only with task_create and the same gatewayId and publicationId. List the admitted executors and models for an available identity, with per-model reasoning metadata. Select a model with launch.profile={kind: model, providerId, modelId}; identity uses launch.identity={kind: exact, id}. Set launch.useDefaultReasoning=true to avoid inheriting an effort, including for models without reasoning controls. Catalogs do not grant launch authority. Follow nextCursor with the same identityId and limit until eof; an executor may continue its models across pages. identityId is stable; the identity header appears on its segment or through fragments. Catalog changes require restarting. Concatenate oversized entry fragments by offsets and decode JSON.".to_owned(),
         parameters: schema::<AgentIdentityModelsToolInput>(),
     }
 }

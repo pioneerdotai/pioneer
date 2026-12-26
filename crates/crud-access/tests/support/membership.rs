@@ -71,6 +71,7 @@ pub async fn membership_fixture(connection: &DatabaseConnection) -> MembershipFi
             is_current: Set(false),
             created_at: Set(now),
             updated_at: Set(now),
+            recent_window_hours: sea_orm::NotSet,
         }
         .insert(&database)
         .await

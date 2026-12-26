@@ -65,6 +65,10 @@ pub struct SettingsPagePublication {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SettingsIntent {
+    GatewayLinks {
+        request_id: String,
+        command: pioneer_protocol::gateway_links::Command,
+    },
     CreateDeviceActivation,
     CloseDeviceActivation {
         generation: u64,
@@ -147,7 +151,8 @@ pub enum SettingsIntent {
 impl SettingsIntent {
     fn page(&self) -> Option<SettingsPage> {
         Some(match self {
-            Self::CreateDeviceActivation
+            Self::GatewayLinks { .. }
+            | Self::CreateDeviceActivation
             | Self::CloseDeviceActivation { .. }
             | Self::Refresh
             | Self::RefreshSessions
@@ -639,7 +644,12 @@ impl ClientCore {
             }
         }
         let page = intent.page();
-        if page.is_some() || matches!(intent, SettingsIntent::Refresh) {
+        if page.is_some()
+            || matches!(
+                intent,
+                SettingsIntent::Refresh | SettingsIntent::GatewayLinks { .. }
+            )
+        {
             let identity = self.snapshot(&ClientScope::Administration { workspace_id: None });
             let allowed=identity.and_then(|s|s.typed::<crate::gateway::identity_authorization::IdentityAuthorizationPublication>()).is_some_and(|p|p.payload().capabilities.snapshot(None,None).is_some_and(|s|s.global.can_manage_gateway_settings));
             if !allowed {
@@ -665,6 +675,30 @@ impl ClientCore {
             .settings_runtime
             .lock()
             .expect("settings owner poisoned");
+        if matches!(&intent, SettingsIntent::GatewayLinks { .. }) {
+            if runtime
+                .queue
+                .iter()
+                .filter(|w| {
+                    matches!(
+                        w,
+                        SettingsWork::Intent {
+                            intent: SettingsIntent::GatewayLinks { .. },
+                            ..
+                        }
+                    )
+                })
+                .count()
+                >= 4
+            {
+                return self.reject_intent();
+            }
+            runtime
+                .queue
+                .push_back(SettingsWork::Intent { intent, epoch });
+            runtime.wake();
+            return self.navigation_outcome(ClientTransitionOutcome::Changed);
+        }
         if let Some(page) = page {
             let action = runtime.actions.entry(page).or_default();
             if action.pending {
@@ -707,6 +741,18 @@ impl ClientCore {
         runtime.wake();
     }
     pub(crate) fn settings_demand_changed(&self, scope: &ClientScope, demand: ClientDemand) {
+        if *scope == ClientScope::GatewayLinks {
+            let _owner = self
+                .identity_authorization
+                .lock()
+                .expect("identity owner poisoned");
+            if self.current_scope_demand(scope).unwrap_or(demand) == ClientDemand::Suspended
+                && self.snapshot(scope).is_some()
+            {
+                self.publish_settings_value(scope.clone(), serde_json::Value::Null);
+            }
+            return;
+        }
         if *scope == ClientScope::DeviceActivation
             && self.current_scope_demand(scope).unwrap_or(demand) == ClientDemand::Suspended
         {
@@ -913,6 +959,14 @@ impl ClientCore {
         };
         if self.is_stopped() || self.settings_epoch() != epoch {
             self.discard_settings_work(&intent, &epoch);
+            return;
+        }
+        if let SettingsIntent::GatewayLinks {
+            request_id,
+            command,
+        } = intent
+        {
+            self.execute_links(&epoch, request_id, command);
             return;
         }
         let page = intent.page();
@@ -1640,6 +1694,10 @@ mod tests {
             SettingsIntent::RefreshSessions,
             SettingsIntent::Keepawake { enabled: true },
             SettingsIntent::CreateDeviceActivation,
+            SettingsIntent::GatewayLinks {
+                request_id: "denied".into(),
+                command: pioneer_protocol::gateway_links::Command::Invite,
+            },
         ] {
             assert_eq!(
                 core.settings_intent(intent).outcome(),
@@ -1660,6 +1718,15 @@ mod tests {
         );
         assert!(core.settings_runtime.lock().unwrap().queue.is_empty());
         assert!(!core.gateway_settings().loading);
+        assert_eq!(
+            core.settings_intent(SettingsIntent::GatewayLinks {
+                request_id: "unauthorized".into(),
+                command: pioneer_protocol::gateway_links::Command::List,
+            })
+            .outcome(),
+            ClientTransitionOutcome::Rejected
+        );
+        assert!(core.settings_runtime.lock().unwrap().queue.is_empty());
     }
     #[test]
     fn desktop_demand_is_reference_counted_and_last_release_cancels_poll() {

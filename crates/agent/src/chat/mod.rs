@@ -3669,6 +3669,86 @@ async fn prepare_turn_input_projection(
     .await
 }
 
+struct PendingToolDispatch {
+    round_id: String,
+    parent_operation_id: String,
+    calls: Vec<(ProviderToolCall, String, u32)>,
+    completed: BTreeMap<u32, ChatMessage>,
+}
+
+/// Keep the incomplete round away from the provider until every result is
+/// present. Only the recovery coordinator can supply a pending approval.
+fn take_pending_dispatch(
+    history: &mut Vec<RetainedProviderHistoryMessage>,
+    turn_id: &str,
+    context: &mut PermissionEvaluationContext,
+) -> Result<Option<PendingToolDispatch>, ChatTurnError> {
+    let Some(at) = history
+        .iter()
+        .position(|entry| entry.pending_approval.is_some())
+    else {
+        return Ok(None);
+    };
+    let invalid = || ChatTurnError::Blocked("invalid pending provider approval round".to_owned());
+    let pending = history[at].pending_approval.take().ok_or_else(invalid)?;
+    let original = history[at]
+        .message
+        .tool_calls
+        .as_ref()
+        .ok_or_else(invalid)?;
+    if history[at].message.role != pioneer_provider::Role::Assistant || pending.requests.is_empty()
+    {
+        return Err(invalid());
+    }
+    let mut calls = Vec::new();
+    let mut completed = BTreeMap::new();
+    let mut results = history[at + 1..].iter();
+    let parent_operation_id = pending
+        .requests
+        .values()
+        .next()
+        .ok_or_else(invalid)?
+        .parent_operation_id
+        .clone();
+    for (ordinal, call) in original.iter().enumerate() {
+        let ordinal = u32::try_from(ordinal).map_err(|_| invalid())?;
+        let item = deterministic_tool_item_id(turn_id, &pending.round_id, ordinal, &call.id);
+        if let Some(approval) = pending.requests.get(&item) {
+            if approval.key.turn_id != turn_id
+                || approval.key.tool_name != call.name
+                || approval.parent_operation_id != parent_operation_id
+            {
+                return Err(invalid());
+            }
+            calls.push((call.clone(), item, ordinal));
+        } else {
+            let result = results.next().ok_or_else(invalid)?;
+            if result.pending_approval.is_some()
+                || result.message.role != pioneer_provider::Role::Tool
+                || result.message.tool_call_id.as_deref() != Some(call.id.as_str())
+            {
+                return Err(invalid());
+            }
+            completed.insert(ordinal, result.message.clone());
+        }
+    }
+    if results.next().is_some() || calls.len() != pending.requests.len() {
+        return Err(invalid());
+    }
+    context.pending_approvals = pending
+        .requests
+        .into_iter()
+        .map(|(item, approval)| (item, approval.key))
+        .collect();
+    history.truncate(at + 1);
+    Ok(Some(PendingToolDispatch {
+        round_id: pending.round_id,
+        parent_operation_id,
+        calls,
+        completed,
+    }))
+}
+
 fn append_recovered_provider_history(
     messages: &mut Vec<ChatMessage>,
     mut retained_context: Vec<RetainedProviderHistoryMessage>,
@@ -3700,6 +3780,7 @@ fn retain_provider_history_message(
     message: &ChatMessage,
 ) {
     retained_context.push(RetainedProviderHistoryMessage {
+        pending_approval: None,
         sequence: *next_sequence,
         message: message.clone(),
     });
@@ -4514,6 +4595,25 @@ fn review_required_final_answer_block_message() -> String {
     "Attached task result review is still required. Call task_accept, task_revise, or task_cancel for each pending review candidate before providing the final answer.".to_owned()
 }
 
+async fn append_parent_input(
+    provider: Option<&Arc<dyn TaskToolProvider>>,
+    context: &TaskTurnContext,
+    seen: &mut std::collections::HashSet<String>,
+    messages: &mut Vec<ChatMessage>,
+) -> Result<bool, String> {
+    let Some(provider) = provider else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for (id, text) in provider.attached_parent_input(context.clone()).await? {
+        if seen.insert(id) {
+            messages.push(ChatMessage::user(text));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 async fn attached_task_finalization_snapshot(
     provider: Option<&Arc<dyn TaskToolProvider>>,
     workspace_id: &str,
@@ -4887,6 +4987,23 @@ fn execute_agent_provider_response<'a>(
         .await?;
         let provider_tool_calling =
             provider.model_tool_calling(model.as_str()) && !disable_tool_calling;
+        let mut permission_context = PermissionEvaluationContext::for_turn(
+            workspace_id,
+            thread_id,
+            turn_id,
+            permission_profile.clone(),
+        );
+        let mut retained_provider_history = retained_provider_history;
+        let mut pending_dispatch = take_pending_dispatch(
+            &mut retained_provider_history,
+            turn_id,
+            &mut permission_context,
+        )?;
+        if pending_dispatch.is_some() && !provider_tool_calling {
+            return Err(ChatTurnError::Blocked(
+                "pending command requires native tools".to_owned(),
+            ));
+        }
         let native_file_tool_capability = if provider_tool_calling {
             provider.native_file_tool_capability(model.as_str())
         } else {
@@ -5551,12 +5668,6 @@ fn execute_agent_provider_response<'a>(
 
         let extension_bundles = effective_tool_bundle_set.bundles().to_vec();
 
-        let permission_context = PermissionEvaluationContext::for_turn(
-            workspace_id,
-            thread_id,
-            turn_id,
-            permission_profile.clone(),
-        );
         let runtime_environment = runtime_environment.into_iter().collect::<BTreeMap<_, _>>();
         let tools = match build_tools_with_environment_and_security_snapshot(
             workdir.clone(),
@@ -5987,6 +6098,7 @@ fn execute_agent_provider_response<'a>(
             .any(|entry| is_turn_input_projection(&entry.message))
         {
             continuation_provider_history.push(RetainedProviderHistoryMessage {
+                pending_approval: None,
                 sequence: 0,
                 message: user_message.clone(),
             });
@@ -5995,15 +6107,16 @@ fn execute_agent_provider_response<'a>(
         let mut next_provider_history_sequence =
             next_retained_provider_history_sequence(&continuation_provider_history);
         append_recovered_provider_history(&mut messages, continuation_provider_history.clone());
-        if let Some(continuation) = prepare_continuation_context(
-            &initial_instruction_plan,
-            &continuation_provider_history,
-            event_tx.as_ref(),
-            workspace_id,
-            thread_id,
-            turn_id,
-        )
-        .await?
+        if pending_dispatch.is_none()
+            && let Some(continuation) = prepare_continuation_context(
+                &initial_instruction_plan,
+                &continuation_provider_history,
+                event_tx.as_ref(),
+                workspace_id,
+                thread_id,
+                turn_id,
+            )
+            .await?
         {
             retain_provider_history_message(
                 &mut continuation_provider_history,
@@ -6077,6 +6190,8 @@ fn execute_agent_provider_response<'a>(
         let mut last_provider_reasoning_id: Option<String> = None;
         let mut consecutive_rejected_no_tool_rounds = 0usize;
         let mut task_gate_query_failures = 0usize;
+        let parent_context=TaskTurnContext{workspace_id:workspace_id.to_owned(),thread_id:thread_id.to_owned(),turn_id:turn_id.to_owned()};
+        let mut observed_parent_input=std::collections::HashSet::new();
 
         loop {
             if let Some(envelope) = pending_completed.take() {
@@ -6089,6 +6204,13 @@ fn execute_agent_provider_response<'a>(
             }
             retain_agent_attachment_messages(&mut messages);
 
+            // Resume directly at the existing dispatch boundary. Never ask the
+            // model to regenerate a command or write the same assistant twice.
+            let resuming = pending_dispatch.is_some();
+            let (round_id, resolved_tool_calls, observed_attempt_parent, result_input_room, mut round_results) =
+                if let Some(dispatch) = pending_dispatch.take() {
+                    (dispatch.round_id, dispatch.calls, dispatch.parent_operation_id, None, dispatch.completed)
+                } else {
             let task_gate_snapshot = match attached_task_finalization_snapshot(
                 task_tool_provider.as_ref(),
                 workspace_id,
@@ -6136,6 +6258,12 @@ fn execute_agent_provider_response<'a>(
                     continue;
                 }
             };
+
+            if task_gate_snapshot.as_ref().is_some_and(|snapshot| !snapshot.pending.is_empty() ||
+                !snapshot.review_required.is_empty() || !snapshot.terminal.is_empty()){
+                append_parent_input(task_tool_provider.as_ref(),&parent_context,&mut observed_parent_input,&mut messages)
+                    .await.map_err(|e|(ChatTurnError::Blocked(e),current_thinking_id.clone()))?;
+            }
 
             let review_observation = task_gate_snapshot
                 .as_ref()
@@ -6926,6 +7054,18 @@ fn execute_agent_provider_response<'a>(
                     }
                 };
 
+                if final_task_gate_snapshot.as_ref().is_some_and(|snapshot|!snapshot.pending.is_empty() ||
+                    !snapshot.review_required.is_empty() || !snapshot.terminal.is_empty()) &&
+                    append_parent_input(task_tool_provider.as_ref(),&parent_context,&mut observed_parent_input,&mut messages)
+                        .await.map_err(|e|(ChatTurnError::Blocked(e),current_thinking_id.clone()))? {
+                    send_reasoning_completed(workspace_id,thread_id,turn_id,current_thinking_id.as_str(),
+                        round.reasoning.as_str(),event_tx.as_ref()).await.map_err(|e|(e,current_thinking_id.clone()))?;
+                    current_thinking_id=start_reasoning_item(workspace_id,thread_id,turn_id,event_tx.as_ref())
+                        .await.map_err(|e|(e,current_thinking_id.clone()))?;
+                    consecutive_rejected_no_tool_rounds=0;
+                    continue;
+                }
+
                 if let Some(observation) = final_task_gate_snapshot
                     .as_ref()
                     .and_then(|snapshot| render_review_required_snapshot(snapshot.review_required.as_slice()))
@@ -7403,6 +7543,8 @@ fn execute_agent_provider_response<'a>(
             messages.push(assistant_round);
 
             let observed_attempt_parent=round.observed_attempt_operation_id.clone().unwrap_or_else(||format!("turn:{turn_id}"));
+            (round_id, resolved_tool_calls, observed_attempt_parent, result_input_room, BTreeMap::new())
+            };
             let guarded_tool_calls = resolved_tool_calls
                 .into_iter()
                 .map(|(model_tool_call, item_id, ordinal)| {
@@ -7467,6 +7609,7 @@ fn execute_agent_provider_response<'a>(
                         {
                             let mut pending = pending_tool_ui.lock().await;
                             let state = pending.entry(item_id.clone()).or_default();
+                            state.started_sent = resuming;
                             state.tool_name = tool_name.clone();
                             state.arguments = arguments.clone();
                             state.recovery_policy = Some(recovery_policy.clone());
@@ -8363,13 +8506,18 @@ fn execute_agent_provider_response<'a>(
                     if result.full_source_in_item {crate::compaction::history::PendingOriginKind::ToolItem} else {crate::compaction::history::PendingOriginKind::ToolResult},
                     &result.item_id,
                 ));
+            }
+            for result in executed_results {
+                round_results.insert(result.ordinal, result.message);
+            }
+            for message in round_results.into_values() {
                 retain_provider_history_message(
                     &mut continuation_provider_history,
                     &mut next_provider_history_sequence,
-                    &result.message,
+                    &message,
                 );
+                messages.push(message);
             }
-            messages.extend(executed_results.into_iter().map(|result| result.message));
 
             if next_retry_instruction != applied_retry_instruction {
                     if let Some(text) = next_retry_instruction.as_ref() {
@@ -8384,9 +8532,11 @@ fn execute_agent_provider_response<'a>(
                     }
                     applied_retry_instruction = next_retry_instruction.clone();
                 }
-            current_thinking_id = start_reasoning_item(workspace_id, thread_id, turn_id, event_tx.as_ref())
-                .await
-                .map_err(|error| (error, current_thinking_id.clone()))?;
+            if !resuming {
+                current_thinking_id = start_reasoning_item(workspace_id, thread_id, turn_id, event_tx.as_ref())
+                    .await
+                    .map_err(|error| (error, current_thinking_id.clone()))?;
+            }
         }
     }
     .await;
@@ -8806,6 +8956,84 @@ fn estimated_attachment_part_bytes(part: &MessageContentPart) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_approval_resumes_only_the_missing_call_in_its_original_position() {
+        let mut context = pioneer_tools::PermissionEvaluationContext::for_turn(
+            "ws",
+            "thread",
+            "turn",
+            pioneer_protocol::default_turn_permission_profile_snapshot(),
+        );
+        let item = super::deterministic_tool_item_id("turn", "round", 1, "second");
+        let key = pioneer_tools::PermissionRequestKey {
+            profile_mode: context.permission_profile.mode,
+            turn_id: "turn".into(),
+            tool_name: "exec_command".into(),
+            action: pioneer_tools::PermissionActionKind::ShellCommand,
+            normalized_scope_hash: "scope".into(),
+        };
+        let calls = ["first", "second", "third"]
+            .into_iter()
+            .map(|id| pioneer_provider::ProviderToolCall {
+                id: id.into(),
+                name: "exec_command".into(),
+                arguments: "{}".into(),
+            })
+            .collect();
+        let result = |sequence, id: &str| crate::RetainedProviderHistoryMessage {
+            pending_approval: None,
+            sequence,
+            message: pioneer_provider::ChatMessage::tool_result(id, "exec_command", "done"),
+        };
+        let history = vec![
+            crate::RetainedProviderHistoryMessage {
+                sequence: 1,
+                pending_approval: Some(crate::PendingApprovalRound {
+                    round_id: "round".into(),
+                    requests: [(
+                        item.clone(),
+                        crate::PendingToolApproval {
+                            key: key.clone(),
+                            parent_operation_id: "provider:turn:original".into(),
+                        },
+                    )]
+                    .into(),
+                }),
+                message: pioneer_provider::ChatMessage::assistant_tool_calls(None::<String>, calls),
+            },
+            result(2, "first"),
+            result(4, "third"),
+        ];
+        let mut incomplete = history.clone();
+        incomplete.pop();
+        assert!(super::take_pending_dispatch(&mut incomplete, "turn", &mut context).is_err());
+        let mut changed = history.clone();
+        changed[0].pending_approval.as_mut().unwrap().round_id = "other".into();
+        assert!(super::take_pending_dispatch(&mut changed, "turn", &mut context).is_err());
+        assert!(context.pending_approvals.is_empty());
+
+        let mut history = history;
+        let dispatch = super::take_pending_dispatch(&mut history, "turn", &mut context)
+            .unwrap()
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            dispatch.completed.keys().copied().collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        assert_eq!(dispatch.parent_operation_id, "provider:turn:original");
+        assert_eq!(dispatch.calls.len(), 1);
+        assert_eq!(dispatch.calls[0].0.id, "second");
+        assert_eq!(dispatch.calls[0].1, item);
+        assert_eq!(dispatch.calls[0].2, 1);
+        assert_eq!(context.pending_approvals.get(&item), Some(&key));
+        assert!(
+            super::take_pending_dispatch(&mut history, "turn", &mut context)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn execution_window_start_retries_the_same_event_after_projection_deferral() {
         use pioneer_protocol::AgentDurableEvent;
@@ -10944,6 +11172,7 @@ mod tests {
             let fresh =
                 build_tools_with_extension_names(&["artifact_prepare", "artifact_register"]);
             let retained = vec![RetainedProviderHistoryMessage {
+                pending_approval: None,
                 sequence: 1,
                 message: published.clone(),
             }];
@@ -11013,6 +11242,7 @@ mod tests {
     #[test]
     fn disclosure_restore_is_scoped_and_legacy_snapshots_are_unknown() {
         let snapshot = |sequence, metadata| RetainedProviderHistoryMessage {
+            pending_approval: None,
             sequence,
             message: ChatMessage {
                 application_context: Some(metadata),
@@ -12029,6 +12259,7 @@ mod tests {
         let saved: ChatMessage =
             serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
         let retained = vec![RetainedProviderHistoryMessage {
+            pending_approval: None,
             sequence: 1,
             message: saved,
         }];
@@ -12057,6 +12288,7 @@ mod tests {
             Some(serde_json::json!({"kind":"system_snapshot","system":null}));
         assert!(
             super::recovered_system_snapshot(&[RetainedProviderHistoryMessage {
+                pending_approval: None,
                 sequence: 2,
                 message: malformed
             }])
@@ -12385,6 +12617,7 @@ mod tests {
                         != Some("inventory_baseline")
                 });
                 let retained = vec![RetainedProviderHistoryMessage {
+                    pending_approval: None,
                     sequence: 1,
                     message: saved.clone(),
                 }];
@@ -13016,14 +13249,17 @@ mod tests {
             &mut messages,
             vec![
                 RetainedProviderHistoryMessage {
+                    pending_approval: None,
                     sequence: 3,
                     message: ChatMessage::tool_result("call_2", "read_file", "SECOND_SENTINEL"),
                 },
                 RetainedProviderHistoryMessage {
+                    pending_approval: None,
                     sequence: 1,
                     message: assistant_round.clone(),
                 },
                 RetainedProviderHistoryMessage {
+                    pending_approval: None,
                     sequence: 2,
                     message: ChatMessage::tool_result("call_1", "read_file", "FIRST_SENTINEL"),
                 },

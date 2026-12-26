@@ -56,6 +56,7 @@ impl Fixture {
         let (respond_to, responder) = tokio::sync::oneshot::channel();
         processor
             .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
                 request_id: REQUEST.into(),
                 workspace_id: Some(workspace.clone()),
                 thread_id: Some(THREAD.into()),

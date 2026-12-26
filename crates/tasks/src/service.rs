@@ -28,6 +28,7 @@ use pioneer_crud::{
     TaskDeliveryTransition, TaskDeliveryTransitionOutcome, TaskRootAccessFilter,
 };
 use pioneer_observability::closing::{Closing, Fact, Phase};
+use pioneer_protocol::linked_tasks::AttachedObservation;
 use pioneer_protocol::{
     ArtifactBindingDirection, ArtifactBindingKind, ArtifactRole, TASK_COMPOSER_WORK_VERSION, Task,
     TaskAcceptParams, TaskAcceptResponse, TaskAgendaParams, TaskAgendaResponse, TaskAgentPrompt,
@@ -619,6 +620,16 @@ impl TaskService {
         params: RecordTaskResultReviewEventParams,
         agent_action: Option<pioneer_crud::AgentCommitInput>,
     ) -> TaskRuntimeResult<TaskResultReviewRecordResponse> {
+        self.record_review_decision(params, agent_action, None)
+            .await
+    }
+
+    async fn record_review_decision(
+        &self,
+        params: RecordTaskResultReviewEventParams,
+        agent_action: Option<pioneer_crud::AgentCommitInput>,
+        linked: Option<&crate::LinkedReview>,
+    ) -> TaskRuntimeResult<TaskResultReviewRecordResponse> {
         let mut preparation = Closing::current(Phase::ReviewPreparation);
         let created_at = params.created_at.unwrap_or_else(now_timestamp_secs);
         let candidate = self
@@ -656,8 +667,14 @@ impl TaskService {
                 .find(|run| run.id == candidate.run_id)
                 .ok_or_else(|| anyhow!("task run `{}` not found", candidate.run_id))?,
         );
-        self.validate_review_actor_contract(&response, Some(&candidate), &params.actor, false)
-            .await?;
+        self.validate_review_actor_contract(
+            &response,
+            Some(&candidate),
+            &params.actor,
+            false,
+            linked,
+        )
+        .await?;
         if params.event_kind == TaskResultReviewEventKind::SystemAuto
             && policy.is_some_and(|policy| {
                 policy.disable_timeout_acceptance && policy.require_explicit_acceptance
@@ -1045,8 +1062,14 @@ impl TaskService {
             Some(candidate.thread_id.as_str()),
             "accept",
         )?;
-        self.validate_review_actor_contract(&response, Some(&candidate), &actor, false)
-            .await?;
+        self.validate_review_actor_contract(
+            &response,
+            Some(&candidate),
+            &actor,
+            false,
+            context.linked_review.as_ref(),
+        )
+        .await?;
         if actor.reviewer_kind == TaskResultReviewerKind::User
             && let Some(user_id) = actor.reviewer_user_id.as_deref()
         {
@@ -1090,8 +1113,14 @@ impl TaskService {
             Some(candidate.thread_id.as_str()),
             "read",
         )?;
-        self.validate_review_actor_contract(&response, Some(&candidate), &actor, true)
-            .await?;
+        self.validate_review_actor_contract(
+            &response,
+            Some(&candidate),
+            &actor,
+            true,
+            context.linked_review.as_ref(),
+        )
+        .await?;
         if actor.reviewer_kind == TaskResultReviewerKind::User
             && let Some(user_id) = actor.reviewer_user_id.as_deref()
         {
@@ -1177,11 +1206,12 @@ impl TaskService {
         }
 
         let agent_action = context.agent_action_commit.clone();
+        let linked = context.linked_review.clone();
         let validated = self
             .validate_task_result_candidate_accept(context, &params)
             .await?;
         let recorded = self
-            .record_task_result_review_event_with_agent_action(
+            .record_review_decision(
                 RecordTaskResultReviewEventParams {
                     candidate_id: validated.candidate.id.clone(),
                     review_event_id: None,
@@ -1196,6 +1226,7 @@ impl TaskService {
                     created_at: Some(now_timestamp_secs()),
                 },
                 agent_action,
+                linked.as_ref(),
             )
             .await?;
 
@@ -1303,8 +1334,14 @@ impl TaskService {
             Some(candidate.thread_id.as_str()),
             "revise",
         )?;
-        self.validate_review_actor_contract(&response, Some(&candidate), &actor, false)
-            .await?;
+        self.validate_review_actor_contract(
+            &response,
+            Some(&candidate),
+            &actor,
+            false,
+            context.linked_review.as_ref(),
+        )
+        .await?;
         if actor.reviewer_kind == TaskResultReviewerKind::User
             && let Some(user_id) = actor.reviewer_user_id.as_deref()
         {
@@ -1565,8 +1602,14 @@ impl TaskService {
             Some(candidate.thread_id.as_str()),
             "revise",
         )?;
-        self.validate_review_actor_contract(&response, Some(&candidate), &actor, false)
-            .await?;
+        self.validate_review_actor_contract(
+            &response,
+            Some(&candidate),
+            &actor,
+            false,
+            context.linked_review.as_ref(),
+        )
+        .await?;
         if actor.reviewer_kind == TaskResultReviewerKind::User
             && let Some(user_id) = actor.reviewer_user_id.as_deref()
         {
@@ -1654,8 +1697,14 @@ impl TaskService {
             Some(candidate.thread_id.as_str()),
             "accept",
         )?;
-        self.validate_review_actor_contract(&response, Some(&candidate), &actor, false)
-            .await?;
+        self.validate_review_actor_contract(
+            &response,
+            Some(&candidate),
+            &actor,
+            false,
+            context.linked_review.as_ref(),
+        )
+        .await?;
         if actor.reviewer_kind == TaskResultReviewerKind::User
             && let Some(user_id) = actor.reviewer_user_id.as_deref()
         {
@@ -1876,6 +1925,7 @@ impl TaskService {
         candidate: Option<&TaskResultCandidate>,
         actor: &TaskResultReviewActor,
         reading: bool,
+        linked: Option<&crate::LinkedReview>,
     ) -> TaskRuntimeResult<()> {
         let contract = self
             .store
@@ -1886,6 +1936,37 @@ impl TaskService {
             .validate()
             .map_err(|error| anyhow!("task actor contract is invalid: {error:?}"))?;
 
+        if let Some(linked) = linked {
+            let address = &linked.address;
+            let origin = self
+                .store
+                .linked_task_origin(&response.task.id)
+                .await?
+                .context("missing review origin")?;
+            anyhow::ensure!(
+                !origin.revoked
+                    && origin.workspace_id == response.task.workspace_id
+                    && origin.request_id == address.request_id
+                    && origin.scope_id == address.scope_id
+                    && origin.grant_id == address.grant_id
+                    && origin.publication == address.publication
+                    && contract.delivery.linked_request_id.as_ref() == Some(&address.request_id)
+                    && actor.reviewer_kind == TaskResultReviewerKind::ParentAgent
+                    && matches!(&actor.reviewer, TaskResultReviewerRef::LinkedAgentExecution(snapshot) if **snapshot == linked.reviewer)
+                    && actor
+                        .reviewer_turn_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty())
+                    && actor
+                        .reviewer_thread_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty())
+                    && actor.reviewer_user_id.is_none()
+                    && actor.reviewer_agent_spec_id.is_none(),
+                "review is outside its delegation"
+            );
+            return Ok(());
+        }
         match (actor.reviewer_kind, &actor.reviewer) {
             (
                 TaskResultReviewerKind::ParentAgent,
@@ -2188,6 +2269,7 @@ impl TaskService {
         webhook_secret_ref: Option<String>,
         parent: ParentContext,
         now: i64,
+        admitted_id: Option<&str>,
     ) -> TaskRuntimeResult<PreparedTaskContract> {
         TaskTriggerCalculator::validate(&params.trigger.spec)?;
 
@@ -2197,7 +2279,9 @@ impl TaskService {
             bail!("task depth {depth} exceeds max depth {max_depth}");
         }
 
-        let task_id = generate_id(ID_LEN);
+        let task_id = admitted_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| generate_id(ID_LEN));
         let trigger_id = generate_id(ID_LEN);
         let next_fire_at = TaskTriggerCalculator::initial_next_fire_at(&params.trigger.spec, now)?;
         let lifecycle_policy = params.lifecycle_policy.clone().unwrap_or_else(|| {
@@ -2222,7 +2306,7 @@ impl TaskService {
             parent_task_id: params.parent_task_id.clone(),
             executor_kind: params.executor_kind,
             status: if is_webhook_spec(&params.trigger.spec)
-                || params.trigger.spec.subscription().is_some()
+                || params.trigger.spec.dependency().is_some()
             {
                 TaskStatus::Waiting
             } else {
@@ -2322,8 +2406,13 @@ impl TaskService {
         {
             bail!("prepared creation requires a root immediate Composer task");
         }
-        let contract =
-            self.prepare_task_contract(&params, None, ParentContext::root(), now_timestamp_secs())?;
+        let contract = self.prepare_task_contract(
+            &params,
+            None,
+            ParentContext::root(),
+            now_timestamp_secs(),
+            None,
+        )?;
         Ok(PreparedComposerTask { params, contract })
     }
 
@@ -2381,9 +2470,33 @@ impl TaskService {
             bail!("webhook tasks require the ordinary agent executor");
         }
         self.validate_review_policy_create_gate(&params)?;
+        anyhow::ensure!(
+            params
+                .delivery_policy
+                .as_ref()
+                .is_some_and(|p| p.mode == TaskDeliveryMode::LinkedGateway)
+                == context.linked_origin.is_some(),
+            "linked delivery requires a linked origin"
+        );
+        if let Some(origin) = &context.linked_origin {
+            anyhow::ensure!(
+                context.execution_admission.is_none()
+                    && params.workspace_id == origin.workspace_id
+                    && params.owner_kind == TaskOwnerKind::Workspace
+                    && params.owner_id.as_deref() == Some(params.workspace_id.as_str())
+                    && params.parent_task_id.is_none()
+                    && params.created_by_thread_id.is_none()
+                    && params.created_by_turn_id.is_none()
+                    && params.metadata.is_none()
+                    && crate::valid_linked_lifecycle(&params)
+                    && context.creator_presentation_snapshot.is_some()
+                    && context.conversation_snapshot.is_none(),
+                "invalid linked execution origin"
+            );
+        }
         match (
             params.executor_kind == TaskExecutorKind::Agent,
-            context.execution_admission.is_some(),
+            context.execution_admission.is_some() || context.linked_origin.is_some(),
         ) {
             (true, false) => {
                 bail!("agent Task requires an explicit execution authorization admission")
@@ -2425,7 +2538,21 @@ impl TaskService {
                 }
             }
         }
-        if params.trigger.spec.subscription().is_some() {
+        if let (pioneer_protocol::TaskTriggerSpec::Dependency { policy }, Some(origin)) =
+            (&params.trigger.spec, context.linked_origin.as_ref())
+        {
+            for source in &policy.depends_on_task_ids {
+                let current = self
+                    .store
+                    .linked_task_origin(source)
+                    .await?
+                    .context("inaccessible linked task dependency")?;
+                anyhow::ensure!(
+                    pioneer_crud::shared_linked_task_scope(origin, &current),
+                    "inaccessible linked task dependency"
+                );
+            }
+        } else if params.trigger.spec.dependency().is_some() {
             let admission = context
                 .execution_admission
                 .as_ref()
@@ -2448,6 +2575,15 @@ impl TaskService {
                 params.created_by_thread_id.as_deref(),
             )
             .await?;
+        let mut parent = parent;
+        if let Some(origin) = &context.linked_origin {
+            let launch: pioneer_protocol::linked_tasks::TaskLaunch =
+                serde_json::from_str(&origin.admission)?;
+            parent.depth = launch
+                .source_depth
+                .checked_add(1)
+                .context("linked task depth overflow")?;
+        }
         let PreparedTaskContract {
             task,
             trigger,
@@ -2459,6 +2595,7 @@ impl TaskService {
                 context.webhook_secret_ref.clone(),
                 parent,
                 now,
+                context.linked_origin.as_ref().map(|o| o.id.as_str()),
             )?,
         };
         let task_id = task.id.clone();
@@ -2560,11 +2697,20 @@ impl TaskService {
             }
             (None, _) => None,
         };
-        let execution_admission = context
-            .execution_admission
-            .clone()
-            .map(|seed| seed.for_task(&task, std::slice::from_ref(&trigger)))
-            .transpose()?;
+        let execution_admission = if let Some(origin) = context.linked_origin.clone() {
+            anyhow::ensure!(
+                origin.id == task.id && origin.id.len() == ID_LEN,
+                "linked task identity mismatch"
+            );
+            Some(pioneer_crud::TaskAdmission::Linked(Box::new(origin)))
+        } else {
+            context
+                .execution_admission
+                .clone()
+                .map(|seed| seed.for_task(&task, std::slice::from_ref(&trigger)))
+                .transpose()?
+                .map(pioneer_crud::TaskAdmission::Collaboration)
+        };
         let actor_contract = build_task_actor_contract(&task, agent_spec.as_ref(), &context, now)?;
         let immediate_occurrence = immediate_run
             .as_ref()
@@ -2790,7 +2936,7 @@ impl TaskService {
         workspace: &str,
         root: &str,
     ) -> TaskRuntimeResult<()> {
-        if let Some(policy) = spec.subscription() {
+        if let Some(policy) = spec.dependency() {
             let database = self.store.database_connection();
             for source in &policy.depends_on_task_ids {
                 if pioneer_crud::resolve_task_authorization_scope(
@@ -2824,9 +2970,9 @@ impl TaskService {
                 return Ok(());
             };
             let trigger = snapshot.trigger;
-            let interested = trigger.spec.subscription().is_some_and(|policy| {
+            let interested = trigger.spec.dependency().is_some_and(|policy| {
                 policy.depends_on_task_ids.contains(&source.task_id)
-                    && policy.events.contains(&source.event)
+                    && policy.source_events().contains(&source.event)
             });
             if !interested
                 || !matches!(
@@ -2908,7 +3054,7 @@ impl TaskService {
         context: TaskMutationContext,
         params: pioneer_protocol::TaskRunNowParams,
     ) -> TaskRuntimeResult<pioneer_protocol::TaskRunNowResponse> {
-        let mut action = context
+        let action = context
             .agent_action_commit
             .context("task_run_now requires a durable action identity")?;
         if let Some(existing) =
@@ -2941,9 +3087,57 @@ impl TaskService {
                 run_id: run.id,
             });
         }
-        let run_id = generate_id(ID_LEN);
+        let action_id = action.action.id.clone();
+        self.queue_manual_run(params, action_id, Some(action)).await
+    }
+
+    pub async fn run_linked_task_now(
+        &self,
+        id: &str,
+        key: String,
+    ) -> TaskRuntimeResult<pioneer_protocol::TaskRunNowResponse> {
+        let origin = self
+            .store
+            .linked_task_origin(id)
+            .await?
+            .context("missing task origin")?;
+        anyhow::ensure!(
+            !origin.revoked && key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid manual dispatch"
+        );
+        self.queue_manual_run(
+            pioneer_protocol::TaskRunNowParams { task_id: id.into() },
+            key,
+            None,
+        )
+        .await
+    }
+
+    async fn queue_manual_run(
+        &self,
+        params: pioneer_protocol::TaskRunNowParams,
+        action_id: String,
+        mut action: Option<pioneer_crud::AgentCommitInput>,
+    ) -> TaskRuntimeResult<pioneer_protocol::TaskRunNowResponse> {
+        let run_id = if action.is_some() {
+            generate_id(ID_LEN)
+        } else {
+            pioneer_crud::canonical_agent_id(
+                'R',
+                &format!("manual:{}:{}", params.task_id, action_id),
+            )
+        };
         let group_id = generate_id(ID_LEN);
         for _ in 0..32 {
+            if action.is_none()
+                && let Some(run) = self.store.get_task_run(&run_id).await?
+            {
+                anyhow::ensure!(run.task_id == params.task_id, "manual task conflict");
+                return Ok(pioneer_protocol::TaskRunNowResponse {
+                    task_id: params.task_id,
+                    run_id,
+                });
+            }
             let snapshot = self
                 .store
                 .get_task_queue_admission_snapshot(&params.task_id)
@@ -2987,7 +3181,7 @@ impl TaskService {
                 &snapshot.actor,
                 &run.id,
                 None,
-                format!("manual:{}", action.action.id),
+                format!("manual:{action_id}"),
                 snapshot.execution_generation,
                 now,
             )?;
@@ -2997,11 +3191,14 @@ impl TaskService {
                 spec.updated_at = now;
                 spec
             });
-            let mut receipt: serde_json::Value =
-                serde_json::from_str(action.receipt_response_json.as_deref().unwrap_or("{}"))?;
-            receipt["taskRunNow"] = serde_json::json!({"taskId": params.task_id, "runId": run.id});
-            action.receipt_response_json = Some(serde_json::to_string(&receipt)?);
-            action.action_response_json = action.receipt_response_json.clone();
+            if let Some(action) = action.as_mut() {
+                let mut receipt: serde_json::Value =
+                    serde_json::from_str(action.receipt_response_json.as_deref().unwrap_or("{}"))?;
+                receipt["taskRunNow"] =
+                    serde_json::json!({"taskId": params.task_id, "runId": run.id});
+                action.receipt_response_json = Some(serde_json::to_string(&receipt)?);
+                action.action_response_json = action.receipt_response_json.clone();
+            }
             let events = vec![
                 TaskEventPayload::RunCreated {
                     run: run.clone(),
@@ -3020,7 +3217,7 @@ impl TaskService {
                     &run,
                     occurrence,
                     events,
-                    Some(action.clone()),
+                    action.clone(),
                 )
                 .await?
             {
@@ -3037,13 +3234,34 @@ impl TaskService {
     pub async fn wait_tasks(
         &self,
         context: TaskWaitContext,
-        mut params: TaskWaitParams,
+        params: TaskWaitParams,
     ) -> TaskRuntimeResult<TaskWaitResponse> {
+        Ok(self
+            .wait_tasks_with_links(context, params, &[], None)
+            .await?
+            .0)
+    }
+
+    /// One plan, permit and observation deadline for all targets. The source
+    /// Gateway has already authorized each exact reference. Only committed
+    /// public observations participate here, never a second Task or remote I/O.
+    pub async fn wait_tasks_with_links(
+        &self,
+        context: TaskWaitContext,
+        mut params: TaskWaitParams,
+        links: &[pioneer_crud::LinkedTaskReference],
+        mut changes: Option<crate::TaskWaitChanges>,
+    ) -> TaskRuntimeResult<(TaskWaitResponse, Vec<AttachedObservation>)> {
+        let started = Instant::now();
         let budget = context.task_resource_budget.unwrap_or_default();
-        if params.task_ids.is_empty() && params.run_ids.is_empty() {
+        if links.is_empty() && params.task_ids.is_empty() && params.run_ids.is_empty() {
             bail!("`task_ids` or `run_ids` is required");
         }
-        let target_count = params.task_ids.len().saturating_add(params.run_ids.len());
+        let target_count = params
+            .task_ids
+            .len()
+            .saturating_add(params.run_ids.len())
+            .saturating_add(links.len());
         if target_count > budget.max_wait_targets {
             bail!(
                 "task wait has {target_count} targets; maximum is {}",
@@ -3060,28 +3278,94 @@ impl TaskService {
             params.return_pending = true;
         }
 
-        let scope = self.wait_scope_key(&context, &params).await?;
+        let scope = if let Some(first) = links.first() {
+            format!(
+                "{}:{}",
+                context.actor_id.as_deref().unwrap_or("internal"),
+                first.workspace_id
+            )
+        } else {
+            self.wait_scope_key(&context, &params).await?
+        };
         let governor = task_wait_governor(scope.as_str(), budget.max_concurrent_waits)?;
         let _wait_permit = timeout(Duration::from_secs(1), governor.acquire_owned())
             .await
             .map_err(|_| anyhow!("task wait concurrency budget is exhausted"))?
             .map_err(|_| anyhow!("task wait governor is closed"))?;
         let plan = self.build_wait_target_plan(&params).await?;
-        let initial = self.collect_wait_state_for_plan(&plan).await?;
-        if wait_condition_satisfied(&initial) {
+        let linked_ids = links.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let collect = || async {
+            let mut response = self.collect_wait_state_for_plan(&plan).await?;
+            let mut extra = Vec::with_capacity(links.len());
+            if !links.is_empty() {
+                let rows = self.store.linked_wait_references(&linked_ids).await?;
+                anyhow::ensure!(rows.len() == links.len(), "linked target disappeared");
+                for r in rows {
+                    let expected = links
+                        .iter()
+                        .find(|l| l.id == r.id)
+                        .ok_or_else(|| anyhow!("invalid wait target"))?;
+                    anyhow::ensure!(
+                        r.scope_id == expected.scope_id
+                            && r.grant_id == expected.grant_id
+                            && r.root_thread_id == expected.root_thread_id
+                            && r.workspace_id == expected.workspace_id
+                            && r.remote_task_id == expected.remote_task_id
+                            && !r.revoked,
+                        "linked target withdrawn"
+                    );
+                    if !r.attached {
+                        continue;
+                    }
+                    let item: AttachedObservation = serde_json::from_str(
+                        r.observation
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("missing linked observation"))?,
+                    )?;
+                    response.total_count += 1;
+                    let status = item.item().task.status;
+                    if matches!(item, AttachedObservation::Review(_)) {
+                        response.review_required_count += 1;
+                    } else if status.is_terminal() {
+                        response.terminal_count += 1;
+                        if status == TaskStatus::Blocked {
+                            response.blocked_count += 1;
+                        }
+                        if status == TaskStatus::Completed && !params.return_completed {
+                            continue;
+                        }
+                    } else {
+                        response.pending_count += 1;
+                        if !params.return_pending {
+                            continue;
+                        }
+                    }
+                    extra.push(item);
+                }
+            }
+            Ok::<_, anyhow::Error>((response, extra))
+        };
+        let initial = collect().await?;
+        if wait_condition_satisfied(&initial.0) {
             return Ok(initial);
         }
-        if !has_wait_targets(&plan.wait_params) {
+        if links.is_empty() && !has_wait_targets(&plan.wait_params) {
             return Ok(initial);
         }
 
         let mut subscription = self.event_bus.subscribe(TaskEventFilter {
-            task_ids: plan.wait_params.task_ids.clone(),
+            task_ids: plan
+                .wait_params
+                .task_ids
+                .iter()
+                .chain(linked_ids.iter())
+                .cloned()
+                .collect(),
             run_ids: plan.wait_params.run_ids.clone(),
             ..Default::default()
         });
-        let after_subscribe = self.collect_wait_state_for_plan(&plan).await?;
-        if wait_condition_satisfied(&after_subscribe) {
+        let after_subscribe = collect().await?;
+        if wait_condition_satisfied(&after_subscribe.0) {
             return Ok(after_subscribe);
         }
 
@@ -3103,6 +3387,7 @@ impl TaskService {
             rescan.set_missed_tick_behavior(MissedTickBehavior::Delay);
             rescan.tick().await;
             let mut activity_frontier = initial_frontier;
+            let mut last_linked = after_subscribe.1;
             let mut next_liveness_scan = Instant::now() + WAIT_LIVENESS_SCAN_INTERVAL;
             loop {
                 let mut durable_target_event = false;
@@ -3118,11 +3403,33 @@ impl TaskService {
                             }
                         }
                         _ = rescan.tick() => {}
+                        input = async {
+                            if let Some((turn,rx))=&mut changes {
+                                loop {
+                                    match rx.recv().await {
+                                        Ok((id,steered)) if &id==turn=>return steered,
+                                        Ok(_)=>continue,
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>return true,
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed)=>break,
+                                    }
+                                }
+                            }
+                            std::future::pending::<bool>().await
+                        } => {
+                            // Yield a current snapshot without cancelling a child.
+                            if input {return collect().await;}
+                        }
                     };
                 }
 
-                let response = self.collect_wait_state_for_plan(&plan).await?;
-                if durable_target_event && let Some(observer) = confirmed_activity.as_ref() {
+                let response = collect().await?;
+                let progressed = last_linked != response.1;
+                if progressed {
+                    last_linked = response.1.clone();
+                }
+                if (durable_target_event || progressed)
+                    && let Some(observer) = confirmed_activity.as_ref()
+                {
                     observer();
                 }
                 if confirmed_activity.is_some() && Instant::now() >= next_liveness_scan {
@@ -3136,19 +3443,23 @@ impl TaskService {
                     activity_frontier = next_frontier;
                     next_liveness_scan = Instant::now() + WAIT_LIVENESS_SCAN_INTERVAL;
                 }
-                if wait_condition_satisfied(&response) {
+                if wait_condition_satisfied(&response.0) {
                     return Ok(response);
                 }
             }
         };
 
         match params.timeout_ms {
-            Some(timeout_ms) => match timeout(Duration::from_millis(timeout_ms), wait_future).await
+            Some(timeout_ms) => match tokio::time::timeout_at(
+                started + Duration::from_millis(timeout_ms),
+                wait_future,
+            )
+            .await
             {
                 Ok(response) => response,
                 Err(_) => {
-                    let mut response = self.collect_wait_state_for_plan(&plan).await?;
-                    response.timed_out = true;
+                    let mut response = collect().await?;
+                    response.0.timed_out = true;
                     Ok(response)
                 }
             },
@@ -3583,7 +3894,20 @@ impl TaskService {
                 task.created_by_turn_id.is_some(),
             )
         });
+        if lifecycle.attachment == pioneer_protocol::TaskAttachmentMode::Detached {
+            if context.agent_action_commit.is_some() {
+                self.append_events_with_optional_agent_action(
+                    Vec::new(),
+                    now_timestamp_secs(),
+                    context.agent_action_commit,
+                )
+                .await?;
+            }
+            return Ok(TaskDetachResponse { task });
+        }
         lifecycle.attachment = pioneer_protocol::TaskAttachmentMode::Detached;
+        lifecycle.on_parent_cancel = TaskParentTerminalAction::KeepRunning;
+        lifecycle.on_parent_failure = TaskParentTerminalAction::KeepRunning;
         task.lifecycle_policy = Some(lifecycle);
         task.revision = task.revision.saturating_add(1);
         task.updated_at = now_timestamp_secs();
@@ -3757,13 +4081,13 @@ impl TaskService {
                 created_at: now,
                 updated_at: now,
             });
-            if let Some(policy) = trigger_input.spec.subscription() {
+            if let Some(policy) = trigger_input.spec.dependency() {
                 anyhow::ensure!(
                     !policy.depends_on_task_ids.contains(&task.id),
                     "a task cannot subscribe to itself"
                 );
             }
-            if trigger_input.spec.subscription().is_some() {
+            if trigger_input.spec.dependency().is_some() {
                 let admission = self
                     .store
                     .get_task_execution_admission(&task.id)
@@ -3805,7 +4129,7 @@ impl TaskService {
                 trigger.spec = trigger_input.spec;
                 trigger.next_fire_at = next_fire_at;
                 trigger.updated_at = now;
-                if trigger.spec.subscription().is_some() && task.status == TaskStatus::Draft {
+                if trigger.spec.dependency().is_some() && task.status == TaskStatus::Draft {
                     task.status = if trigger.next_fire_at.is_some() {
                         TaskStatus::Scheduled
                     } else {
@@ -3863,7 +4187,7 @@ impl TaskService {
             .as_ref()
             .or(current_trigger.as_ref())
             .is_some_and(|trigger| {
-                is_webhook_spec(&trigger.spec) || trigger.spec.subscription().is_some()
+                is_webhook_spec(&trigger.spec) || trigger.spec.dependency().is_some()
             });
         let mut updated_agent_spec = None;
         let task_goal_changed = changed_fields.iter().any(|field| field == "goal");
@@ -4145,7 +4469,7 @@ impl TaskService {
             candidate.map(|candidate| candidate.thread_id.as_str()),
             "update revision budget",
         )?;
-        self.validate_review_actor_contract(&response, candidate, &actor, false)
+        self.validate_review_actor_contract(&response, candidate, &actor, false, None)
             .await?;
         // Budget management carries no review decision and does not depend on
         // whether the reviewer quorum has finished for the current candidate.
@@ -4215,7 +4539,7 @@ impl TaskService {
                 )),
             );
         }
-        if params.trigger.spec.subscription().is_some() {
+        if params.trigger.spec.dependency().is_some() {
             let response = self
                 .update_task(
                     context,
@@ -4821,6 +5145,18 @@ impl TaskService {
                         .as_deref()
                         .map(crate::actor_contract::delivery_target_fingerprint)
             }
+            (TaskDeliveryMode::LinkedGateway, _) => {
+                delivery.target_thread_id.is_none()
+                    && delivery.target_user_id.is_none()
+                    && delivery.webhook_url.is_none()
+                    && self
+                        .store
+                        .linked_task_origin(&delivery.task_id)
+                        .await?
+                        .is_some_and(|o| {
+                            contract.delivery.linked_request_id.as_ref() == Some(&o.request_id)
+                        })
+            }
             (TaskDeliveryMode::None, Some(_)) => false,
             // Legacy occurrences predate frozen routing and retain the original
             // immutable actor-contract check.
@@ -4847,7 +5183,9 @@ impl TaskService {
                 TaskDeliveryMode::UserNotification => {
                     delivery.target_user_id != contract.delivery.destination_user_id
                 }
-                TaskDeliveryMode::Webhook | TaskDeliveryMode::None => true,
+                TaskDeliveryMode::LinkedGateway
+                | TaskDeliveryMode::Webhook
+                | TaskDeliveryMode::None => true,
             }
         {
             bail!("task delivery attempts to reuse a route for another destination");
@@ -5796,6 +6134,69 @@ impl TaskService {
         }))
     }
 
+    /// Stop one active occurrence without changing the trigger or other occurrences.
+    pub async fn cancel_linked_occurrence(
+        &self,
+        task_id: &str,
+        run_id: &str,
+    ) -> TaskRuntimeResult<()> {
+        let origin = self
+            .store
+            .linked_task_origin(task_id)
+            .await?
+            .context("missing task origin")?;
+        let task = self
+            .store
+            .get_task(task_id)
+            .await?
+            .context("missing task")?;
+        let run = task
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .context("unknown task run")?;
+        anyhow::ensure!(
+            !origin.revoked
+                && !task.task.status.is_terminal()
+                && run.status == TaskRunStatus::Running,
+            "inactive occurrence"
+        );
+        self.cancel_executor_run(&task.task, run, "task run stopped")
+            .await
+    }
+
+    async fn cancel_executor_run(
+        &self,
+        task: &pioneer_protocol::Task,
+        run: &TaskRun,
+        reason: &str,
+    ) -> TaskRuntimeResult<()> {
+        let executor = self
+            .executors
+            .get(run.executor_kind)
+            .await
+            .context("missing task executor")?;
+        let handle = TaskExecutionHandle::new(
+            self.store.clone(),
+            self.event_bus.clone(),
+            task.id.clone(),
+            run.id.clone(),
+        );
+        executor
+            .cancel_run(
+                TaskExecutionContext {
+                    workspace_id: task.workspace_id.clone(),
+                    task_id: task.id.clone(),
+                    execution_id: None,
+                    worker_id: format!("task-cancel-{}", generate_id(ID_LEN)),
+                },
+                &run.id,
+                reason,
+                handle,
+            )
+            .await
+    }
+
     async fn push_cancel_task_events(
         &self,
         response: &TaskGetResponse,
@@ -5826,27 +6227,7 @@ impl TaskService {
                 .await?;
                 continue;
             }
-            if let Some(executor) = self.executors.get(run.executor_kind).await {
-                let handle = TaskExecutionHandle::new(
-                    self.store.clone(),
-                    self.event_bus.clone(),
-                    response.task.id.clone(),
-                    run.id.clone(),
-                );
-                let _ = executor
-                    .cancel_run(
-                        TaskExecutionContext {
-                            workspace_id: response.task.workspace_id.clone(),
-                            task_id: response.task.id.clone(),
-                            execution_id: None,
-                            worker_id: format!("task-cancel-{}", generate_id(ID_LEN)),
-                        },
-                        run.id.as_str(),
-                        reason,
-                        handle,
-                    )
-                    .await;
-            }
+            let _ = self.cancel_executor_run(&response.task, run, reason).await;
             if let Some(current_run) = self.store.get_task_run(run.id.as_str()).await?
                 && is_terminal_run(current_run.status)
             {
@@ -6609,7 +6990,9 @@ fn validate_delivery_policy(
     policy: &pioneer_protocol::TaskDeliveryPolicy,
 ) -> TaskRuntimeResult<()> {
     match policy.mode {
-        TaskDeliveryMode::None | TaskDeliveryMode::UserNotification => {
+        TaskDeliveryMode::LinkedGateway
+        | TaskDeliveryMode::None
+        | TaskDeliveryMode::UserNotification => {
             if policy.thread_target.is_some() || policy.thread_id.is_some() {
                 bail!("non-thread delivery cannot carry a thread target");
             }
@@ -6773,7 +7156,9 @@ fn validate_review_event_for_candidate(
         (
             TaskResultReviewerKind::ParentAgent | TaskResultReviewerKind::ReviewAgent,
             TaskResultReviewerRef::AgentExecution(_),
-        ) => {}
+        )
+        | (TaskResultReviewerKind::ParentAgent, TaskResultReviewerRef::LinkedAgentExecution(_)) => {
+        }
         (TaskResultReviewerKind::User, TaskResultReviewerRef::Principal(principal))
             if review_event.reviewer_user_id.as_deref() == Some(principal.as_str()) => {}
         (
@@ -6914,15 +7299,25 @@ fn resolve_parent_or_user_review_actor(
         }
         return Ok(TaskResultReviewActor {
             reviewer_kind: TaskResultReviewerKind::ParentAgent,
-            reviewer: TaskResultReviewerRef::AgentExecution(
-                pioneer_protocol::AgentExecutionId::new(
-                    context
-                        .actor_id
-                        .clone()
-                        .ok_or_else(|| anyhow!("parent-agent review has no exact execution"))?,
-                )
-                .map_err(|_| anyhow!("parent-agent reviewer execution is invalid"))?,
-            ),
+            reviewer: match &context.linked_review {
+                Some(linked) => {
+                    anyhow::ensure!(
+                        context.actor_id.as_deref()
+                            == Some(linked.reviewer.agent_execution_id.as_str()),
+                        "different linked reviewer"
+                    );
+                    TaskResultReviewerRef::LinkedAgentExecution(Box::new(linked.reviewer.clone()))
+                }
+                None => TaskResultReviewerRef::AgentExecution(
+                    pioneer_protocol::AgentExecutionId::new(
+                        context
+                            .actor_id
+                            .clone()
+                            .ok_or_else(|| anyhow!("parent-agent review has no exact execution"))?,
+                    )
+                    .map_err(|_| anyhow!("parent-agent reviewer execution is invalid"))?,
+                ),
+            },
             reviewer_thread_id: Some(thread_id.to_owned()),
             reviewer_turn_id: Some(turn_id.to_owned()),
             reviewer_user_id: None,

@@ -646,6 +646,7 @@ pub(crate) static NORMAL_METHOD_REGISTRY: &[MethodAuthorizationEntry] = &[
         NotFound,
         Execution,
     ),
+    method_entry(TURN_STEER, AgentExecutionSteer, Turn, NotFound, Execution),
     method_entry(
         CLI_RUNTIME_TURN_STEER,
         AgentExecutionSteer,
@@ -695,6 +696,7 @@ pub(crate) static NORMAL_METHOD_REGISTRY: &[MethodAuthorizationEntry] = &[
         NotFound,
         Execution,
     ),
+    method_entry(GATEWAY_LINKS, GatewayManage, Gateway, Forbidden, Management),
     method_entry(SETTINGS_GET, GatewayManage, Gateway, Forbidden, Management),
     method_entry(
         SETTINGS_UPDATE,
@@ -1253,6 +1255,16 @@ mod tests {
     use pioneer_protocol::constants::methods;
 
     use super::*;
+
+    #[test]
+    fn linked_gateways_require_gateway_administration() {
+        let links = normal_method_entry(methods::GATEWAY_LINKS).unwrap();
+        let settings = normal_method_entry(methods::SETTINGS_UPDATE).unwrap();
+        assert_eq!(links.action, ResourceAction::GatewayManage);
+        assert_eq!(links.resolver, settings.resolver);
+        assert_eq!(links.disclosure, DisclosurePolicy::Forbidden);
+        assert_eq!(links.audit, AuthorizationAuditClass::Management);
+    }
 
     #[test]
     fn oauth_rpc_requires_installation_management_and_keeps_capability_disclosure() {

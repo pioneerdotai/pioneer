@@ -64,6 +64,7 @@ async fn committed_finalization_publishes_wakes_before_any_post_commit_reader_wa
         is_current: Set(false),
         created_at: Set(unix_to_datetime(at)),
         updated_at: Set(unix_to_datetime(at)),
+        recent_window_hours: sea_orm::NotSet,
     })
     .exec(&database)
     .await

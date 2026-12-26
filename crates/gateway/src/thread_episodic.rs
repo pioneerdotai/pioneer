@@ -4471,6 +4471,7 @@ mod tests {
             let preview = format!("Task preview {index}");
             let task_item = |status| TurnItem::Task {
                 item: TaskTurnItem {
+                    linked: None,
                     id: item_id.clone(),
                     task_id: format!("task_{index}"),
                     created_by_turn_id: None,
@@ -6876,6 +6877,7 @@ mod tests {
         let task_thread = "thread_legacy_excluded_task_without_preview";
         let task_turn = "turn_legacy_excluded_task_without_preview";
         let mut task = TaskTurnItem {
+            linked: None,
             id: "item_legacy_excluded_task_without_preview".to_owned(),
             task_id: "task_legacy_excluded_without_preview".to_owned(),
             created_by_turn_id: None,
@@ -7381,6 +7383,7 @@ mod tests {
                 is_current: Set(false),
                 created_at: Set(now),
                 updated_at: Set(now),
+                recent_window_hours: sea_orm::NotSet,
             })
             .exec(&store.database_connection())
             .await
@@ -7404,6 +7407,7 @@ mod tests {
             is_current: Set(false),
             created_at: Set(now),
             updated_at: Set(now),
+            recent_window_hours: sea_orm::NotSet,
         })
         .exec(&store.database_connection())
         .await
@@ -8570,6 +8574,7 @@ mod tests {
             is_current: Set(false),
             created_at: Set(now),
             updated_at: Set(now),
+            recent_window_hours: sea_orm::NotSet,
         })
         .exec(&store.database_connection())
         .await
@@ -10982,6 +10987,7 @@ mod tests {
             is_current: Set(false),
             created_at: Set(now),
             updated_at: Set(now),
+            recent_window_hours: sea_orm::NotSet,
         })
         .exec(&store.database_connection())
         .await
@@ -13888,6 +13894,7 @@ mod tests {
     fn source_selection_allows_visible_task_result_summary() {
         let selection = select_committed_item_source(&committed_item(TurnItem::Task {
             item: TaskTurnItem {
+                linked: None,
                 id: "task_item".to_owned(),
                 task_id: "task_1".to_owned(),
                 created_by_turn_id: None,
@@ -13934,6 +13941,7 @@ mod tests {
         assert_rejected(
             select_committed_item_source(&committed_item(TurnItem::Task {
                 item: TaskTurnItem {
+                    linked: None,
                     id: "task_item_private".to_owned(),
                     task_id: "task_1".to_owned(),
                     created_by_turn_id: None,

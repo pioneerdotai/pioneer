@@ -509,6 +509,9 @@ impl MessageProcessor {
                             )
                         });
                         let dispatch = async move {
+                            if self.dispatch_linked_view(&context, &request).await {
+                                return;
+                            }
                             let admission_span = pioneer_observability::turn_startup::current_stage(
                                 pioneer_observability::turn_startup::Stage::Admission,
                             );
@@ -528,6 +531,8 @@ impl MessageProcessor {
                                 self.dispatch_turn_start(context, request, admission)
                             } else if request.method == methods::THREAD_START {
                                 self.dispatch_thread_start(context, request, admission)
+                            } else if request.method == methods::GATEWAY_LINKS {
+                                self.dispatch_gateway_links(context, request)
                             } else if request.method == methods::SETTINGS_UPDATE {
                                 self.dispatch_settings_update(context, request)
                             } else {
@@ -3555,6 +3560,50 @@ impl MessageProcessor {
         }
     }
 
+    fn dispatch_gateway_links<'a>(
+        &'a self,
+        context: crate::request_context::RequestContext,
+        request: JsonRpcRequest,
+    ) -> MessageFuture<'a, ()> {
+        use pioneer_protocol::gateway_links::{Command, Problem, Reply};
+        message_future(async move {
+            let connection_id = context.connection_id();
+            let Ok(command) = serde_json::from_value::<Command>(request.params.unwrap_or_default())
+            else {
+                // Deserialization diagnostics may contain an invitation or address.
+                self.send_error(
+                    connection_id,
+                    JsonRpcErrorResponse::new(
+                        Some(request.id),
+                        INVALID_PARAMS_CODE,
+                        "invalid link command".to_owned(),
+                    ),
+                )
+                .await;
+                return;
+            };
+            let reply = if let Some(service) = &self.gateway_links {
+                let address = if matches!(command, Command::Invite) {
+                    self.webhook_base_url()
+                        .await
+                        .ok()
+                        .map(|(url, _)| url.as_str().to_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                self.execute_link_command(service, command, address).await
+            } else {
+                Reply::Failed {
+                    problem: Problem::Storage,
+                }
+            };
+            if let Ok(response) = JsonRpcResponse::from_result(request.id, &reply) {
+                let _ = self.send_json(connection_id, &response).await;
+            }
+        })
+    }
+
     fn dispatch_settings_update<'a>(
         &'a self,
         context: crate::request_context::RequestContext,
@@ -5833,6 +5882,20 @@ impl MessageProcessor {
                             )
                             .await;
                         }
+                    }
+                }
+                methods::TURN_STEER => {
+                    match serde_json::from_value::<pioneer_protocol::TurnSteerParams>(request.params.unwrap_or_else(empty_object_value)) {
+                        Ok(params) => {
+                            if self.steer_native_parent(params).await.is_ok() {
+                                if let Ok(reply)=JsonRpcResponse::from_result(request.id,&true){
+                                    let _=self.send_json(connection_id,&reply).await;
+                                }
+                            }else{
+                                self.send_error(connection_id,crate::authorization::AuthorizationExternalError::NotFound.response(request.id)).await;
+                            }
+                        }
+                        Err(_)=>self.send_error(connection_id,JsonRpcErrorResponse::new(Some(request.id),INVALID_PARAMS_CODE,"invalid turn clarification".to_owned())).await,
                     }
                 }
                 methods::CLI_RUNTIME_TURN_STEER => {
@@ -8648,6 +8711,7 @@ impl MessageProcessor {
     }
 
     pub async fn connection_closed(&self, connection_id: ConnectionId) {
+        self.close_linked_views(connection_id).await;
         if let Some(views) = self.view_grant_service() {
             views.invalidate_app_connection(connection_id);
         }

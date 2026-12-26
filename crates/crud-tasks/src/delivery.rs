@@ -346,7 +346,9 @@ pub fn validate_durable_delivery(row: &task_delivery::Model) -> Result<()> {
         || row.delivered_at.is_some();
     let valid = match row.status.as_str() {
         "pending" => {
-            row.next_attempt_at.is_some() && !has_receipt && row.attempt_count < row.max_attempts
+            (row.next_attempt_at.is_some() || row.mode == "linked_gateway")
+                && !has_receipt
+                && row.attempt_count < row.max_attempts
         }
         "delivering" => row.attempt_count > 0 && row.next_attempt_at.is_none() && !has_receipt,
         "cancelled" => row.next_attempt_at.is_none() && !has_receipt,
@@ -368,7 +370,7 @@ pub fn validate_durable_delivery(row: &task_delivery::Model) -> Result<()> {
                     "user_notification" => {
                         row.delivered_turn_id.is_none() && row.delivered_notification_id.is_some()
                     }
-                    "webhook" => {
+                    "linked_gateway" | "webhook" => {
                         row.delivered_turn_id.is_none() && row.delivered_notification_id.is_none()
                     }
                     _ => false,
@@ -567,7 +569,8 @@ fn validate_delivery_fields(delivery: &TaskDelivery) -> Result<()> {
 fn validate_delivery_receipt_fields(delivery: &TaskDelivery) -> Result<()> {
     match delivery.status {
         TaskDeliveryStatus::Pending => {
-            if delivery.next_attempt_at.is_none()
+            if (delivery.next_attempt_at.is_none()
+                && delivery.mode != TaskDeliveryMode::LinkedGateway)
                 || delivery.delivered_turn_id.is_some()
                 || delivery.delivered_notification_id.is_some()
                 || delivery.delivered_at.is_some()
@@ -595,7 +598,7 @@ fn validate_delivery_receipt_fields(delivery: &TaskDelivery) -> Result<()> {
                     delivery.delivered_turn_id.is_none()
                         && delivery.delivered_notification_id.is_some()
                 }
-                TaskDeliveryMode::Webhook => {
+                TaskDeliveryMode::LinkedGateway | TaskDeliveryMode::Webhook => {
                     delivery.delivered_turn_id.is_none()
                         && delivery.delivered_notification_id.is_none()
                 }
@@ -753,6 +756,9 @@ pub async fn list_due_deliveries<C: ConnectionTrait>(
         bail!("due Task delivery batch exceeds its bounded limit");
     }
     task_delivery::Entity::find()
+        // Linked receipts are driven by delivery events and reconnection.
+        // An offline destination has no timer and consumes no attempt.
+        .filter(task_delivery::Column::Mode.ne("linked_gateway"))
         .filter(task_delivery::Column::Status.eq("pending"))
         .filter(
             task_delivery::Column::NextAttemptAt
@@ -1022,6 +1028,9 @@ pub async fn next_work_deadline<C: ConnectionTrait>(
     let pending = task_delivery::Entity::find()
         .select_only()
         .column(task_delivery::Column::NextAttemptAt)
+        // Linked receipts are driven by delivery events and reconnection.
+        // An offline destination has no timer and consumes no attempt.
+        .filter(task_delivery::Column::Mode.ne("linked_gateway"))
         .filter(task_delivery::Column::Status.eq("pending"))
         .order_by_with_nulls(
             task_delivery::Column::NextAttemptAt,
@@ -1093,6 +1102,7 @@ pub async fn find_deliveries_by_ids<C: ConnectionTrait>(
 
 pub fn task_delivery_mode_to_db(mode: TaskDeliveryMode) -> &'static str {
     match mode {
+        TaskDeliveryMode::LinkedGateway => "linked_gateway",
         TaskDeliveryMode::None => "none",
         TaskDeliveryMode::Thread => "thread",
         TaskDeliveryMode::UserNotification => "user_notification",
@@ -1102,6 +1112,7 @@ pub fn task_delivery_mode_to_db(mode: TaskDeliveryMode) -> &'static str {
 
 pub fn task_delivery_mode_from_db(value: &str) -> Option<TaskDeliveryMode> {
     match value {
+        "linked_gateway" => Some(TaskDeliveryMode::LinkedGateway),
         "none" => Some(TaskDeliveryMode::None),
         "thread" => Some(TaskDeliveryMode::Thread),
         "user_notification" => Some(TaskDeliveryMode::UserNotification),

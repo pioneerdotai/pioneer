@@ -23,6 +23,7 @@ use pioneer_desktop_foundation::ClientBindingRegistrar;
 use std::{rc::Rc, sync::Arc};
 pub(crate) const SETTINGS_CONTENT_GENERAL_NODE_ID: &str = "settings:general";
 pub(crate) const SETTINGS_CONTENT_ACCOUNT_NODE_ID: &str = "settings:account";
+pub(crate) const SETTINGS_CONTENT_LINKS_NODE_ID: &str = "settings:linked-gateways";
 pub(crate) const SETTINGS_CONTENT_MEMORY_NODE_ID: &str = "settings:memory";
 pub(crate) const SETTINGS_CONTENT_SELF_IMPROVEMENT_NODE_ID: &str = "settings:self-improvement";
 #[derive(PartialEq, Eq)]
@@ -63,6 +64,7 @@ impl SettingsConfig {
 pub struct SettingsView {
     config: SettingsConfig,
     pages: Vec<Entity<SettingsScreenView>>,
+    links: Entity<crate::links::LinksPage>,
     sidebar: Entity<SettingsSidebarView>,
     route: SettingsContentView,
     workspace_id: Option<String>,
@@ -96,6 +98,7 @@ impl SettingsView {
             .map(|route| SettingsScreenView::new(config.clone(), route, None, window, cx))
             .collect();
             let sidebar = SettingsSidebarView::new(config.clone(), cx);
+            let links = crate::links::LinksPage::new(config.clone(), window, cx);
             Self {
                 route: config.client.navigation_snapshot().settings_route(),
                 workspace_id: config
@@ -105,6 +108,7 @@ impl SettingsView {
                     .map(str::to_owned),
                 config,
                 pages,
+                links,
                 sidebar,
                 active: false,
                 _binding: binding,
@@ -137,6 +141,12 @@ impl SettingsView {
         let route = self.config.client.navigation_snapshot().settings_route();
         let changed = self.route != route;
         self.route = route;
+        self.links.update(cx, |links, cx| {
+            links.set_active(
+                self.active && route == SettingsContentView::LinkedGateways,
+                cx,
+            )
+        });
         for page in &self.pages {
             page.update(cx, |page, cx| {
                 page.set_active(self.active && page.route == route, cx)
@@ -149,11 +159,15 @@ impl SettingsView {
 }
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.route == SettingsContentView::LinkedGateways {
+            return self.links.clone().into_any_element();
+        }
         self.pages
             .iter()
             .find(|page| page.read(cx).route == self.route)
             .expect("settings page exists")
             .clone()
+            .into_any_element()
     }
 }
 pub(crate) struct GatewayInput {
@@ -605,6 +619,10 @@ impl SettingsSidebarView {
             ),
         ];
         if self.allowed {
+            items.push((
+                SettingsContentView::LinkedGateways,
+                SETTINGS_CONTENT_LINKS_NODE_ID,
+            ));
             items.push((SettingsContentView::Memory, SETTINGS_CONTENT_MEMORY_NODE_ID));
             // Temporarily hide SelfImprovement until the feature is ready;
             // its route and settings page remain implemented.

@@ -327,6 +327,7 @@ async fn hermetic_member_shared_client_covers_policy_and_access_loss_without_log
             processor
                 .open_native_permission_request(
                     crate::permissions::GatewayPermissionApprovalRequest {
+                        resuming: false,
                         request_id: permission_request_id.clone(),
                         workspace_id: Some(unrelated_workspace_id.to_owned()),
                         thread_id: Some(UNRELATED_THREAD_ID.to_owned()),

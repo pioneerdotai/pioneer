@@ -52,6 +52,8 @@ pub struct Model {
     #[sea_orm(has_many)]
     pub compaction_task_outputs: HasMany<super::compaction_task_output::Entity>,
     #[sea_orm(has_one)]
+    pub linked_task_origin: HasOne<super::linked_task_origin::Entity>,
+    #[sea_orm(has_one)]
     pub task_event_fanout_cursor: HasOne<super::task_event_fanout_cursor::Entity>,
     #[sea_orm(has_one)]
     pub task_execution_admission: HasOne<super::task_execution_admission::Entity>,

@@ -403,6 +403,7 @@ async fn running_occurrence_fixture() -> (CrudStore, Thread, TaskRun) {
                 execution_route_receipt_json: None,
                 execution_route_expires_at_millis: None,
                 delivery: TaskDeliveryActorContract {
+                    linked_request_id: None,
                     enabled: false,
                     destination_thread_id: None,
                     destination_user_id: None,
@@ -747,6 +748,7 @@ async fn populate_disk_pair(store: &CrudStore) -> String {
         is_current: Set(false),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
+        recent_window_hours: sea_orm::NotSet,
     })
     .exec(&store.connection)
     .await

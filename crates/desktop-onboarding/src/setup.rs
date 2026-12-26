@@ -13,6 +13,7 @@ use pioneer_client::{
         onboarding_runtime::OnboardingIntent, runtime::GatewaySetupAction, setup_controller::*,
     },
 };
+use pioneer_desktop_foundation::gateway_code_input;
 use std::sync::Arc;
 
 pub(crate) struct GatewaySetupScreenView {
@@ -71,7 +72,7 @@ impl GatewaySetupScreenView {
                     _ => {}
                 }),
                 cx.subscribe(&activation, |view, input, event, cx| {
-                    if matches!(event, OtpEvent::Change | OtpEvent::Complete) {
+                    if matches!(event, OtpEvent::Change) {
                         view.activation_changed(input.read(cx).value().to_string());
                     }
                 }),
@@ -290,21 +291,6 @@ impl GatewaySetupScreenView {
             self.name.update(cx, |input, cx| input.focus(window, cx));
         }
     }
-    fn otp_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.value.pending {
-            return;
-        }
-        if event.keystroke.key == "enter" {
-            self.intent(GatewaySetupIntent::SubmitRemote);
-            window.prevent_default();
-            cx.stop_propagation();
-            return;
-        }
-        self.activation.update(cx, |input, cx| {
-            handle_alphanumeric_otp_key_down(input, event, window, cx)
-        });
-        self.activation_changed(self.activation.read(cx).value().to_string());
-    }
     fn confirm_delete(&self, window: &mut Window, cx: &mut Context<Self>) {
         let client = self.config.client.clone();
         let generation = self.value.owner_generation;
@@ -367,16 +353,27 @@ impl Render for GatewaySetupScreenView {
                 field()
                     .label(t!("common.activation_code").to_string())
                     .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .on_key_down(cx.listener(Self::otp_key))
-                            .child(render_activation_code(
-                                &self.activation,
-                                disabled,
-                                window,
-                                cx,
-                            )),
+                        gateway_code_input(
+                            &self.activation,
+                            t!("common.activation_code").to_string(),
+                            disabled,
+                            |value| normalize_device_activation_code_input(value).ok(),
+                            window,
+                            cx,
+                        )
+                        .on_key_down(cx.listener(
+                            |view, event: &KeyDownEvent, window, cx| {
+                                if !view.value.pending
+                                    && !view.invalidated
+                                    && !view.environment_state.0
+                                    && event.keystroke.key == "enter"
+                                {
+                                    view.intent(GatewaySetupIntent::SubmitRemote);
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                }
+                            },
+                        )),
                     ),
             );
         }
@@ -484,113 +481,6 @@ impl Render for GatewaySetupScreenView {
                 .child(form),
         )
     }
-}
-
-fn render_activation_code(
-    activation: &Entity<OtpState>,
-    disabled: bool,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement {
-    let state = activation.read(cx);
-    let focus = state.focus_handle(cx);
-    let focused = focus.is_focused(window) && !disabled;
-    let characters: Vec<_> = state.value().chars().collect();
-    let cursor_ix = characters.len().min(state.len().saturating_sub(1));
-    let group_len = state.len().div_ceil(2);
-
-    // Base owns editing and focus; flex groups and cells fill the form's width.
-    gpui_kit::base::OtpInput::new(activation)
-        .disabled(disabled)
-        .w_full()
-        .child(h_flex().w_full().gap_5().children((0..2).map(|group_ix| {
-            h_flex().flex_1().min_w_0().gap_1().children(
-                (group_ix * group_len..((group_ix + 1) * group_len).min(state.len())).map(|ix| {
-                    let cell_focused = focused && ix == cursor_ix;
-                    h_flex()
-                        .id(ix)
-                        .flex_1()
-                        .min_w_0()
-                        .h_8()
-                        .justify_center()
-                        .text_base()
-                        .border_1()
-                        .border_color(cx.theme().input)
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().input_background())
-                        .text_color(cx.theme().foreground)
-                        .font_semibold()
-                        .when(disabled, |this| {
-                            this.opacity(0.5).text_color(cx.theme().muted_foreground)
-                        })
-                        .when(cell_focused, |this| this.focus_ring_style(window, cx))
-                        .when(!disabled, |this| {
-                            let focus = focus.clone();
-                            this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                focus.focus(window, cx);
-                            })
-                        })
-                        .when_some(characters.get(ix), |this, character| {
-                            this.child(character.to_string())
-                        })
-                        .when(
-                            cell_focused
-                                && characters.get(ix).is_none()
-                                && state.cursor_visible(cx),
-                            |this| {
-                                this.child(
-                                    div()
-                                        .h_4()
-                                        .w_0()
-                                        .border_l_3()
-                                        .border_color(cx.theme().caret),
-                                )
-                            },
-                        )
-                }),
-            )
-        })))
-}
-
-fn handle_alphanumeric_otp_key_down(
-    state: &mut OtpState,
-    event: &KeyDownEvent,
-    window: &mut Window,
-    cx: &mut Context<OtpState>,
-) {
-    let keystroke = &event.keystroke;
-    if keystroke.modifiers.secondary(cx) && keystroke.key.eq_ignore_ascii_case("v") {
-        if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text())
-            && let Ok(normalized) = normalize_device_activation_code_input(value.trim())
-            && !normalized.is_empty()
-        {
-            state.set_value(normalized, window, cx);
-        }
-        window.prevent_default();
-        cx.stop_propagation();
-        return;
-    }
-    if keystroke.modifiers.control
-        || keystroke.modifiers.alt
-        || keystroke.modifiers.platform
-        || keystroke.modifiers.function
-    {
-        return;
-    }
-    let typed = keystroke
-        .key_char
-        .as_deref()
-        .unwrap_or(keystroke.key.as_str());
-    if typed.chars().count() != 1 || !typed.is_ascii() {
-        return;
-    }
-    let mut candidate = state.value().to_string();
-    candidate.push_str(typed);
-    if let Ok(normalized) = normalize_device_activation_code_input(&candidate) {
-        state.set_value(normalized, window, cx);
-    }
-    window.prevent_default();
-    cx.stop_propagation();
 }
 
 fn render_readonly_gateway_value(value: String, cx: &mut App) -> AnyElement {
@@ -1044,7 +934,14 @@ mod tests {
             address.entity_id(),
             form.read_with(cx, |form, _| form.address.entity_id())
         );
-        cx.update(|_, cx| form.update(cx, |form, _| form.activation_changed("K7M4P9Q2".into())));
+        let activation = form.read_with(cx, |form, _| form.activation.clone());
+        cx.update(|window, cx| activation.update(cx, |input, cx| input.focus(window, cx)));
+        cx.simulate_keystrokes("k 7 m 4 p 9 q l 2");
+        assert_eq!(
+            activation.read_with(cx, |input, _| input.value().to_string()),
+            "K7M4P9Q1"
+        );
+        cx.simulate_keystrokes("backspace 2");
         cx.update(|_, cx| {
             address.update(cx, |_, cx| {
                 cx.emit(InputEvent::PressEnter {

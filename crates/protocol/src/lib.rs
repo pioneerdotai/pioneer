@@ -36,6 +36,8 @@ pub use calls::*;
 mod cli_runtime;
 mod client_projection;
 mod gateway_endpoint;
+pub mod gateway_links;
+pub mod linked_tasks;
 mod webhook;
 pub use webhook::{WebhookEncoding, WebhookInput, WebhookTarget};
 mod id;
@@ -582,7 +584,7 @@ pub use turn::{
     TurnSecurityParentCapSnapshot, TurnSecurityRuleProvenance, TurnSecuritySnapshotSource,
     TurnShellPolicy, TurnSkillCapabilitySummary, TurnSkillPackCapabilitySummary,
     TurnSkillPackPresentationSummary, TurnStartParams, TurnStartResponse, TurnStartedNotification,
-    TurnStatus, TurnStatusChangedNotification, TurnTmpMode, TurnTmpPolicy,
+    TurnStatus, TurnStatusChangedNotification, TurnSteerParams, TurnTmpMode, TurnTmpPolicy,
     TurnToolLoopBudgetExceededNotification, TurnWorkOwner, UserInput, UserMessageAttachment,
     WebFetchLink, WebSearchResultItem, app_capability_key,
     build_execution_checkpoint_original_request_summary, build_execution_checkpoint_payload,

@@ -16,6 +16,9 @@ pub(crate) fn resolve_task_delivery_policy(
     context: TaskDeliveryThreadContext<'_>,
 ) -> Result<()> {
     match policy.mode {
+        TaskDeliveryMode::LinkedGateway => {
+            anyhow::bail!("Linked delivery is assigned by the receiving Gateway")
+        }
         TaskDeliveryMode::Thread => {
             let target = policy
                 .thread_target

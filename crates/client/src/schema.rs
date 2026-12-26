@@ -91,6 +91,10 @@ pub fn client_schema_documents() -> Vec<SchemaDocument> {
             crate::gateway::identity_authorization::AuthSessionsStore
         ),
         schema_doc!(
+            "gateway_links_publication.json",
+            crate::settings::links::GatewayLinksPublication
+        ),
+        schema_doc!(
             "device_activation_publication.json",
             crate::settings::device_activation::DeviceActivationPublication
         ),

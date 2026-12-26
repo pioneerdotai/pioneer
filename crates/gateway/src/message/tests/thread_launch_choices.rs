@@ -660,7 +660,7 @@ async fn delegated_root_route_survives_creator_completion_and_persisted_descenda
     let mut foreign = creator.into_active_model();
     let foreign_id = pioneer_crud::canonical_agent_id('E', "foreign-capsule");
     foreign.id = Set(foreign_id.clone());
-    foreign.home_root_thread_id = Set(route.destination_thread_id.clone());
+    foreign.home_root_thread_id = Set(Some(route.destination_thread_id.clone()));
     foreign.insert(&db).await.unwrap();
     assert!(
         pioneer_crud::list_agent_delegation_routes_for_source(
@@ -1260,7 +1260,10 @@ async fn inherited_configuration_survives_visible_thread_creation_message_and_st
         home_execution.work_graph_root_execution_id,
         facts.root_execution_id.as_str()
     );
-    assert_eq!(home_execution.home_root_thread_id, context.thread_id);
+    assert_eq!(
+        home_execution.home_root_thread_id.as_ref(),
+        Some(&context.thread_id)
+    );
     assert_eq!(
         u64::try_from(home_execution.execution_generation).unwrap(),
         facts.execution_generation + 1
@@ -3372,7 +3375,10 @@ async fn delegated_root_first_dispatch_replay_and_stop_have_an_independent_owner
             execution.work_graph_root_execution_id,
             source.root_execution_id.as_str()
         );
-        assert_eq!(execution.home_root_thread_id, params.thread_id);
+        assert_eq!(
+            execution.home_root_thread_id.as_ref(),
+            Some(&params.thread_id)
+        );
         assert!(
             processor
                 .crud_store
@@ -7528,6 +7534,572 @@ async fn terminal_detached_admission_outbox_preserves_outcome_and_acks_even_afte
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+}
+
+async fn start_linked_native_task(
+    processor: &Arc<MessageProcessor>,
+    context: &TurnToolContext,
+    pair: &str,
+    publication: &str,
+    attached: bool,
+) -> String {
+    use pioneer_gateway_links::{Catalog, Query, TaskSource};
+    use pioneer_protocol::linked_tasks::{
+        TaskAddress, TaskLaunch, TaskOperation, TaskReply, TaskRequest,
+    };
+
+    let store = &processor.crud_store;
+    let ws = &context.workspace_id;
+    store
+        .change_link_grant(pair, ws, None, None, publication)
+        .await
+        .unwrap();
+    let Catalog::Agents(agents) = processor
+        .published_catalog(
+            pair,
+            Query::Agents {
+                publication: publication.into(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected published agents")
+    };
+    let native = agents
+        .into_iter()
+        .find(|a| a.source_kind == pioneer_protocol::AgentIdentitySourceKind::NativeAgent)
+        .unwrap();
+    let mut params = test_task_create_params("", "", "", "Answer briefly", 3);
+    params.owner_kind = TaskOwnerKind::Workspace;
+    params.owner_id = None;
+    params.created_by_thread_id = None;
+    params.created_by_turn_id = None;
+    params.delivery_policy = None;
+    params.lifecycle_policy = Some(pioneer_tasks::default_lifecycle_policy_for_trigger(
+        &params.trigger.spec,
+        attached,
+    ));
+    params.launch = Some(
+        AgentToolLaunchSelection {
+            identity: pioneer_protocol::AgentToolIdentityChoice::Exact {
+                id: native.identity_id,
+            },
+            profile: AgentToolProfileChoice::Model {
+                provider_id: Some("openai".into()),
+                model_id: "gpt-5.4".into(),
+            },
+            ..Default::default()
+        }
+        .into_server_selection(),
+    );
+    let authority = processor
+        .load_turn_execution_authorization_context(&context.turn_id)
+        .await
+        .unwrap();
+    let binding = processor
+        .agent_action_binding(&context.turn_id)
+        .await
+        .unwrap();
+    let launch = {
+        let adapter = binding.adapter.lock().await;
+        TaskLaunch {
+            creator: adapter.presentation_snapshot(),
+            creator_graph_root: adapter.work_graph_root_execution_id().clone(),
+            initiator: authority.initiating_principal_id().clone(),
+            source_session: authority.initiating_session_id().clone(),
+            source_root: "C00000000000000000099".into(),
+            actions: authority.granted_action_names().to_vec(),
+            source_depth: 0,
+            context: vec![],
+            source_permissions: default_test_permission_profile(),
+            params,
+            backend: None,
+        }
+    };
+    processor.bind_context_compaction().await;
+    processor.bind_task_bridge().await;
+    processor.start_task_event_listener().await;
+    let source = crate::message::linked_tasks::Source(Arc::downgrade(processor));
+    let TaskReply::Accepted(state) = source
+        .request(
+            pair.into(),
+            TaskRequest {
+                address: TaskAddress {
+                    publication: publication.into(),
+                    grant_id: "grant".into(),
+                    scope_id: "scope".into(),
+                    request_id: "native-run".into(),
+                },
+                operation: TaskOperation::Create(Box::new(launch)),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a linked task receipt")
+    };
+    assert_eq!(state.observation.is_some(), attached);
+    if attached {
+        let address = TaskAddress {
+            publication: publication.into(),
+            grant_id: "grant".into(),
+            scope_id: "scope".into(),
+            request_id: "native-run".into(),
+        };
+        // Reconcile a lost reply before the run starts. A scope mismatch must
+        // neither leak the receipt nor close the original request.
+        let mut bad = address.clone();
+        bad.scope_id = "sibling".into();
+        assert!(
+            source
+                .request(
+                    pair.into(),
+                    TaskRequest {
+                        address: bad,
+                        operation: TaskOperation::ResolveAttached
+                    }
+                )
+                .await
+                .is_err()
+        );
+        let TaskReply::State(recovered) = source
+            .request(
+                pair.into(),
+                TaskRequest {
+                    address: address.clone(),
+                    operation: TaskOperation::ResolveAttached,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("missing admission")
+        };
+        assert_eq!(recovered.task_id, state.task_id);
+        for op in [
+            TaskOperation::Detach,
+            TaskOperation::Detach,
+            TaskOperation::CancelAttached,
+        ] {
+            let TaskReply::State(after) = source
+                .request(
+                    pair.into(),
+                    TaskRequest {
+                        address: address.clone(),
+                        operation: op,
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("missing control state")
+            };
+            assert_eq!(after.task_id, state.task_id);
+            assert_eq!(
+                after.anchor.attachment,
+                pioneer_protocol::TaskAttachmentMode::Detached
+            );
+            assert_ne!(after.anchor.status, TaskStatus::Cancelled);
+            assert!(after.observation.is_none());
+        }
+    }
+    processor
+        .task_runtime
+        .process_due_once(now_timestamp_secs())
+        .await
+        .unwrap();
+    state.task_id
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn linked_native_detach_survives_late_parent_cleanup() {
+    let (processor, context, _) = fixture().await;
+    let task = start_linked_native_task(&processor, &context, "pair", "publication", true).await;
+    assert_eq!(
+        wait_for_task_status(processor.crud_store.clone(), &task, TaskStatus::Completed).await,
+        TaskStatus::Completed
+    );
+    let saved = processor.crud_store.get_task(&task).await.unwrap().unwrap();
+    assert_eq!(saved.runs.len(), 1);
+    assert!(saved.task.created_by_turn_id.is_none() && saved.task.created_by_thread_id.is_none());
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn linked_native_task_finalizes_without_a_local_root_and_honors_revocation() {
+    use pioneer_agent::{TaskToolProvider, TaskTurnContext};
+
+    let (processor, context, _) = fixture().await;
+    let store = &processor.crud_store;
+    let pair = "native-pair";
+    let publication = "native-publication";
+    let ws = &context.workspace_id;
+    let task_id = start_linked_native_task(&processor, &context, pair, publication, false).await;
+    assert_eq!(
+        wait_for_task_status(store.clone(), &task_id, TaskStatus::Completed).await,
+        TaskStatus::Completed
+    );
+    let saved = store.get_task(&task_id).await.unwrap().unwrap();
+    let turns = store.list_task_run_turns(&saved.runs[0].id).await.unwrap();
+    let turn = TaskTurnContext {
+        workspace_id: ws.clone(),
+        thread_id: turns[0].thread_id.clone(),
+        turn_id: turns[0].turn_id.clone(),
+    };
+    let provider = crate::task_tools::GatewayTaskToolProvider::new(Arc::downgrade(&processor));
+    assert!(
+        provider
+            .materialize_task_tools(turn.clone())
+            .await
+            .unwrap()
+            .bundles
+            .is_empty()
+    );
+    let snapshot = provider
+        .attached_task_finalization_snapshot(turn.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.revision,
+        store
+            .task_finalization_revision(&turn.thread_id, &turn.turn_id)
+            .await
+            .unwrap()
+            .token
+    );
+    assert!(
+        snapshot.pending.is_empty()
+            && snapshot.review_required.is_empty()
+            && snapshot.terminal.is_empty()
+    );
+    assert!(
+        store
+            .change_link_grant(pair, ws, None, Some(publication), "unused")
+            .await
+            .unwrap()
+    );
+    assert!(
+        provider
+            .attached_task_finalization_snapshot(turn)
+            .await
+            .is_err()
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn linked_native_task_recovers_its_execution_and_stops_on_permission_cancel() {
+    use pioneer_protocol::linked_tasks::{ReplyActor, TaskOperation, TaskReply};
+    use pioneer_protocol::{TurnPermissionApprovalResolution, TurnPermissionRequestRespondParams};
+
+    let probe = Arc::new(ChoiceRuntimeProbe::default());
+    probe.hold_main.store(true, Ordering::SeqCst);
+    let (processor, context, _) = fixture_with_probe(
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        false,
+        probe.clone(),
+    )
+    .await;
+    let task_id =
+        start_linked_native_task(&processor, &context, "pair", "publication", false).await;
+    timeout(Duration::from_secs(10), probe.main_started.notified())
+        .await
+        .expect("linked provider did not start");
+    let store = &processor.crud_store;
+    let task = store.get_task(&task_id).await.unwrap().unwrap();
+    let turns = store.list_task_run_turns(&task.runs[0].id).await.unwrap();
+    let turn = &turns[0];
+
+    // A restarted gateway has the persisted execution and no in-memory binding.
+    processor
+        .unregister_agent_action_binding(&turn.turn_id)
+        .await;
+    crate::message::agent_action_tools::materialize_with_proof(
+        processor.clone(),
+        TurnToolContext {
+            workspace_id: context.workspace_id.clone(),
+            thread_id: turn.thread_id.clone(),
+            turn_id: turn.turn_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let restored = processor.agent_action_binding(&turn.turn_id).await.unwrap();
+    let facts = restored.adapter.lock().await.persistence_facts();
+    assert_eq!(
+        turn.execution_id.as_deref(),
+        Some(facts.execution_id.as_str())
+    );
+
+    let open_request = async |key: &str| {
+        let request_id = generate_test_request_id("native", key);
+        let (respond_to, response) = tokio::sync::oneshot::channel();
+        processor
+            .open_native_permission_request(crate::permissions::GatewayPermissionApprovalRequest {
+                resuming: false,
+                request_id: request_id.clone(),
+                workspace_id: Some(context.workspace_id.clone()),
+                thread_id: Some(turn.thread_id.clone()),
+                turn_id: Some(turn.turn_id.clone()),
+                tool_name: "exec_command".into(),
+                key: pioneer_tools::PermissionRequestKey {
+                    profile_mode: pioneer_protocol::TurnPermissionMode::Supervised,
+                    tool_name: "exec_command".into(),
+                    action: pioneer_tools::PermissionActionKind::ShellCommand,
+                    normalized_scope_hash: format!("linked-native-{key}"),
+                    turn_id: turn.turn_id.clone(),
+                },
+                reason: pioneer_tools::PermissionDecisionReason::PolicyRequiresApproval,
+                summary: Some("test native stop".into()),
+                details: vec![],
+                respond_to,
+            })
+            .await;
+        (request_id, response)
+    };
+    // A authorizes participants before forwarding. Race the two forwarded
+    // decisions on B and verify the durable winner is the only one dispatched.
+    let origin = processor.active_linked_origin(&task_id).await.unwrap();
+    let (race_id, decision) = open_request("race").await;
+    let reply_for = |user: &str, resolution| TaskOperation::Permission {
+        run_id: turn.run_id.clone(),
+        actor: ReplyActor {
+            principal_id: pioneer_protocol::PrincipalId::new(generate_test_request_id(
+                "user", user,
+            ))
+            .unwrap(),
+            session_id: pioneer_protocol::AuthSessionId::new(generate_test_request_id(
+                "session", user,
+            ))
+            .unwrap(),
+            request: pioneer_protocol::RequestId::new(generate_test_request_id("reply", user))
+                .unwrap(),
+        },
+        response: TurnPermissionRequestRespondParams {
+            request_id: race_id.clone(),
+            resolution,
+            secret_values: None,
+        },
+    };
+    let (allow, deny) = tokio::join!(
+        processor.linked_interaction(
+            &origin,
+            &turn.thread_id,
+            reply_for("alice", TurnPermissionApprovalResolution::AllowOnce)
+        ),
+        processor.linked_interaction(
+            &origin,
+            &turn.thread_id,
+            reply_for("bob", TurnPermissionApprovalResolution::Deny)
+        ),
+    );
+    assert_ne!(allow.is_ok(), deny.is_ok());
+    let delivered = timeout(Duration::from_secs(5), decision)
+        .await
+        .unwrap()
+        .unwrap();
+    let winner = if allow.is_ok() {
+        assert!(matches!(
+            delivered,
+            pioneer_tools::PermissionApprovalResolution::AllowOnce
+        ));
+        "alice"
+    } else {
+        assert!(matches!(
+            delivered,
+            pioneer_tools::PermissionApprovalResolution::Deny { .. }
+        ));
+        "bob"
+    };
+    let saved = store
+        .get_cli_runtime_pending_request(&race_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.delivery_attempts, 1);
+    assert_eq!(
+        saved.responding_principal_id,
+        Some(generate_test_request_id("user", winner))
+    );
+
+    let (request_id, response) = open_request("stop").await;
+    let (other_id, other_response) = open_request("other").await;
+    let (stale_id, _) = open_request("stale").await;
+    processor
+        .native_permission_pending_requests
+        .lock()
+        .await
+        .remove(&stale_id);
+    let authority = processor
+        .load_turn_execution_authorization_context(&context.turn_id)
+        .await
+        .unwrap();
+    let reply = processor
+        .linked_interaction(
+            &origin,
+            &turn.thread_id,
+            TaskOperation::Permission {
+                run_id: turn.run_id.clone(),
+                actor: ReplyActor {
+                    principal_id: authority.initiating_principal_id().clone(),
+                    session_id: authority.initiating_session_id().clone(),
+                    request: pioneer_protocol::RequestId::new(generate_test_request_id(
+                        "stop", "reply",
+                    ))
+                    .unwrap(),
+                },
+                response: TurnPermissionRequestRespondParams {
+                    request_id,
+                    resolution: TurnPermissionApprovalResolution::Cancelled,
+                    secret_values: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reply, TaskReply::Permission(_)));
+    for rx in [response, other_response] {
+        assert!(matches!(
+            timeout(Duration::from_secs(5), rx).await.unwrap().unwrap(),
+            pioneer_tools::PermissionApprovalResolution::Cancelled
+        ));
+    }
+    assert!(
+        !store
+            .get_cli_runtime_pending_request(&other_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .is_open()
+    );
+    assert_eq!(
+        store
+            .get_cli_runtime_pending_request(&stale_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        pioneer_crud::CliRuntimePendingRequestStatus::Expired
+    );
+    probe.hold_main.store(false, Ordering::SeqCst);
+    probe.release_main.notify_one();
+    assert_eq!(
+        wait_for_task_status(store.clone(), &task_id, TaskStatus::Cancelled).await,
+        TaskStatus::Cancelled
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn linked_catalog_is_scoped_revocable_and_uses_the_live_provider() {
+    use pioneer_gateway_links::{Catalog, Query};
+    use pioneer_protocol::gateway_links::Problem;
+    let (processor, context, tools) = fixture().await;
+    let ws = &context.workspace_id;
+    let pair = "test-pair";
+    let publication = "first-publication";
+    let agents = || Query::Agents {
+        publication: publication.into(),
+    };
+    let Catalog::Spaces(empty) = processor
+        .published_catalog(pair, Query::Spaces)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(empty.is_empty());
+    assert!(
+        processor
+            .crud_store
+            .change_link_grant(pair, ws, None, None, publication)
+            .await
+            .unwrap()
+    );
+    let Catalog::Spaces(spaces) = processor
+        .published_catalog(pair, Query::Spaces)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(spaces.len(), 1);
+    assert_eq!(spaces[0].id, publication);
+    assert_ne!(&spaces[0].id, ws);
+    assert_eq!(
+        processor
+            .published_catalog("other-pair", agents())
+            .await
+            .err(),
+        Some(Problem::Forbidden)
+    );
+    let Catalog::Agents(remote) = processor.published_catalog(pair, agents()).await.unwrap() else {
+        panic!()
+    };
+    let agent = remote
+        .iter()
+        .find(|a| a.source_kind == pioneer_protocol::AgentIdentitySourceKind::NativeAgent)
+        .unwrap();
+    let models = || Query::Models {
+        publication: publication.into(),
+        identity: agent.identity_id.clone(),
+    };
+    let Catalog::Models(executors) = processor.published_catalog(pair, models()).await.unwrap()
+    else {
+        panic!()
+    };
+    let executor = executors
+        .iter()
+        .find(|e| e.provider_id == "openai")
+        .unwrap();
+    let model = executor
+        .models
+        .iter()
+        .find(|m| m.id == "gpt-5.4-catalog-other")
+        .unwrap();
+    assert!(
+        model
+            .reasoning
+            .as_ref()
+            .unwrap()
+            .effort_options
+            .contains(&"high".into())
+    );
+    assert!(
+        !serde_json::to_string(&executors)
+            .unwrap()
+            .contains("fixture-secret")
+    );
+    assert!(
+        processor
+            .crud_store
+            .change_link_grant(pair, ws, None, Some(publication), "unused")
+            .await
+            .unwrap()
+    );
+    assert!(
+        processor
+            .crud_store
+            .change_link_grant(pair, ws, None, None, "second-publication")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        processor.published_catalog(pair, models()).await.err(),
+        Some(Problem::Forbidden)
+    );
+    for name in [
+        "threads_start_options",
+        "task_start_options",
+        "workflow_start_options",
+    ] {
+        assert!(
+            invoke_with_mutation(&tools, name, name, json!({"gatewayId":"unknown"}), None)
+                .await
+                .is_err()
         );
     }
 }

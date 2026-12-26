@@ -726,7 +726,7 @@ impl AgentIdentityProjection {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct AgentPresentationSnapshot {
     pub agent_identity_id: AgentIdentityId,
     pub agent_execution_id: AgentExecutionId,

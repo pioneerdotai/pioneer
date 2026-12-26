@@ -730,7 +730,7 @@ async fn a_settled_legacy_revision_gets_one_fresh_execution_under_concurrent_ret
         per_workspace: 1,
         gateway: 1,
     };
-    let mut admission = NewTaskExecutionAdmission {
+    let mut admission = task_execution_admission::NewTaskExecutionAdmission {
         task_id: task.id.clone(),
         workspace_id: task.workspace_id.clone(),
         root_thread_id: thread_id.clone(),
@@ -775,6 +775,7 @@ async fn a_settled_legacy_revision_gets_one_fresh_execution_under_concurrent_ret
 
     let registries = Registries::default();
     let wake = Arc::new(Notify::new());
+    let admission = crate::linked::TaskAdmission::Collaboration(admission);
     let failed = store
         .retry_task_revision_execution(
             &registries,

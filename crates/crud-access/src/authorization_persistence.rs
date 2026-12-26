@@ -821,6 +821,7 @@ mod tests {
             is_current: Set(true),
             created_at: Set(now),
             updated_at: Set(now),
+            recent_window_hours: sea_orm::NotSet,
         }
         .insert(&database)
         .await

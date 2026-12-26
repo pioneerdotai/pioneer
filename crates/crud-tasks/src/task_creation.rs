@@ -9,8 +9,8 @@ use crate::event_records::DeferredAppendedTaskEvent;
 use crate::event_store::TaskEventStore;
 use crate::task_actor_contract;
 use crate::task_event::PreparedTaskEvent;
-use crate::task_execution_admission::{self, NewTaskExecutionAdmission};
 use crate::task_projector::TaskOutputBinder;
+use crate::{linked::TaskAdmission, task_execution_admission};
 use anyhow::{Context, Result, bail};
 use pioneer_crud_conversations::turn_reads as turn;
 use pioneer_crud_execution::{
@@ -26,7 +26,7 @@ use sea_orm::DatabaseTransaction;
 pub struct TaskCreation {
     pub events: Vec<TaskEventPayload>,
     pub event_timestamp_secs: i64,
-    pub execution_admission: Option<NewTaskExecutionAdmission>,
+    pub execution_admission: Option<TaskAdmission>,
     pub conversation_snapshot: Option<NewTaskRunConversationSnapshot>,
     pub actor_contract: TaskActorContract,
     pub occurrence_contract: Option<TaskOccurrenceContract>,
@@ -48,7 +48,7 @@ pub struct PreparedTaskCreation {
     snapshot: Option<NewTaskRunConversationSnapshot>,
     snapshot_preflight: Option<TaskRunConversationSnapshotRecord>,
     snapshot_payload: Option<PreparedPayload>,
-    execution_admission: Option<NewTaskExecutionAdmission>,
+    execution_admission: Option<TaskAdmission>,
     actor_contract: TaskActorContract,
     occurrence_contract: Option<TaskOccurrenceContract>,
 }
@@ -209,7 +209,19 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
             }
         }
         if let Some(admission) = prepared.execution_admission {
-            task_execution_admission::insert_immutable(transaction, admission).await?;
+            match admission {
+                TaskAdmission::Collaboration(local) => {
+                    task_execution_admission::insert_immutable(transaction, local).await?;
+                }
+                TaskAdmission::Linked(origin) => {
+                    anyhow::ensure!(
+                        origin.id == prepared.actor_contract.task_id
+                            && origin.workspace_id == prepared.actor_contract.workspace_id,
+                        "invalid linked task scope"
+                    );
+                    crate::linked::admit(transaction, *origin).await?;
+                }
+            }
         }
         task_actor_contract::upsert_task_actor_contract(
             transaction,

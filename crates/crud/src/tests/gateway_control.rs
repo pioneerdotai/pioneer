@@ -121,6 +121,7 @@ async fn cancelled_sent_acquisition_commit_settles_before_owner_can_park() {
         is_current: Set(false),
         created_at: Set(now),
         updated_at: Set(now),
+        recent_window_hours: sea_orm::NotSet,
     })
     .exec(&store.connection)
     .await

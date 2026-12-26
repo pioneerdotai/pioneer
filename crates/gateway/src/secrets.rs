@@ -15,6 +15,30 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::helpers::{decode_hex, encode_hex, unix_timestamp_secs};
 
+pub(crate) struct GatewayLinkVault(pub Arc<GatewaySecrets>, pub SecretId);
+
+impl pioneer_gateway_links::Vault for GatewayLinkVault {
+    fn load(&self) -> pioneer_gateway_links::Result<Option<String>> {
+        self.0
+            .store
+            .get_string(&self.1)
+            .map_err(|_| pioneer_protocol::gateway_links::Problem::Storage)
+    }
+
+    fn save(&self, json: &str) -> pioneer_gateway_links::Result<()> {
+        let now = crate::helpers::unix_timestamp_secs()
+            .map_err(|_| pioneer_protocol::gateway_links::Problem::Storage)?;
+        self.0
+            .store
+            .put_string(
+                &self.1,
+                json,
+                SecretMeta::new(SecretKind::GatewayLinks, None, now as i64),
+            )
+            .map_err(|_| pioneer_protocol::gateway_links::Problem::Storage)
+    }
+}
+
 const WORKSPACE_PROVIDER_API_KEY_PREFIX: &str = "workspace:";
 const AUTH_KEY_INITIALIZATION_LOCK_FILE_NAME: &str = ".gateway-auth-key-init.lock";
 const RETIRED_SUPERUSER_JWT_TOKEN_SERVICE: &str = "pioneer.gateway.superuser_jwt_token";

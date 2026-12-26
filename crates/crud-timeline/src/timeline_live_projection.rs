@@ -1548,6 +1548,7 @@ mod tests {
             payload: Some(
                 serde_json::to_value(&TurnItem::Task {
                     item: TaskTurnItem {
+                        linked: None,
                         id: "task_anchor".to_owned(),
                         task_id: "task_1".to_owned(),
                         created_by_turn_id: None,

@@ -3654,7 +3654,7 @@ mod tests {
                             cursor: None,
                             limit: Some(1),
                         },
-                        Some(&pioneer_crud::TaskRootAccessFilter {
+                        Some(&pioneer_crud::TaskRootAccessFilter::Collaboration {
                             allowed_root_thread_ids: vec![WORKSPACE_THREAD_ID.to_owned()],
                         }),
                     )

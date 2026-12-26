@@ -417,6 +417,20 @@ pub fn append_task_events_in_connection_with_delivery_policy<'a, C: ConnectionTr
             } else {
                 event
             };
+            // A prepared detach can race completion or a new review. Recheck
+            // under the event stream lock before appending or projecting it.
+            if let TaskEventPayload::TaskDetached { task, .. } = event.payload() {
+                let current = task_repository::find_task_by_id(db, &task.id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("missing detach target"))?;
+                let current = task_repository::task_from_db_model(current)?;
+                anyhow::ensure!(
+                    current.revision.checked_add(1) == Some(task.revision)
+                        && !current.status.is_terminal()
+                        && current.status != pioneer_protocol::TaskStatus::WaitingReview,
+                    "task changed during detach"
+                );
+            }
             let needs_open_task = match event.payload() {
                 TaskEventPayload::RunCreated { .. }
                 | TaskEventPayload::RunRetryScheduled { .. }

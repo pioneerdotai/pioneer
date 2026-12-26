@@ -15,6 +15,7 @@ pub struct Model {
     pub is_current: bool,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
+    pub recent_window_hours: Option<i32>,
     #[sea_orm(has_many)]
     pub actor_nickname_indices: HasMany<super::actor_nickname_index::Entity>,
     #[sea_orm(has_many)]
@@ -27,6 +28,12 @@ pub struct Model {
     pub compaction_frozen_histories: HasMany<super::compaction_frozen_history::Entity>,
     #[sea_orm(has_many)]
     pub compaction_task_outputs: HasMany<super::compaction_task_output::Entity>,
+    #[sea_orm(has_many)]
+    pub link_workspace_accesses: HasMany<super::link_workspace_access::Entity>,
+    #[sea_orm(has_many)]
+    pub linked_task_origins: HasMany<super::linked_task_origin::Entity>,
+    #[sea_orm(has_many)]
+    pub linked_task_references: HasMany<super::linked_task_reference::Entity>,
     #[sea_orm(has_many)]
     pub native_agent_configs: HasMany<super::native_agent_config::Entity>,
     #[sea_orm(has_many)]

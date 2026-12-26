@@ -808,7 +808,23 @@ async fn persist_admitted_turn_start(
     if authorization_context.workspace_id() != materialization.thread.workspace_id {
         anyhow::bail!("execution authority envelope differs from materialized Turn workspace");
     }
-    if authorization_context.root_thread_id() != materialization.thread.id {
+    if let Some(task_id) = authorization_context.linked_task_id() {
+        // The executor owns this TaskRunTurn. Its initiating thread lives on the peer.
+        let binding = crud_store
+            .get_task_run_turn_by_turn(&materialization.thread.id, &materialization.turn.id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing linked Task turn binding"))?;
+        let response = agent_turn_response
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing linked Task response"))?;
+        if binding.task_id != task_id
+            || binding.execution_id.as_deref() != Some(response.execution_id.as_str())
+            || response.turn_id != binding.turn_id
+            || materialization.thread.origin_kind != pioneer_protocol::ThreadOriginKind::TaskRun
+        {
+            anyhow::bail!("linked Task turn differs from admitted execution");
+        }
+    } else if authorization_context.root_thread_id() != materialization.thread.id {
         let lineage = crud_store
             .get_task_thread_lineage(materialization.thread.id.as_str())
             .await?
@@ -5313,6 +5329,11 @@ impl MessageProcessor {
 
         // A family can expose many operations under one authorization action.
         // Never repeat the same policy lookup inside one catalog projection.
+        // The remaining tool families require a collaboration on this Gateway.
+        if matches!(authority, TurnExecutionAuthority::Durable { context, .. } if context.linked_task_id().is_some())
+        {
+            return Ok(definitions);
+        }
         let mut actions = std::collections::HashMap::new();
         for (family, spec) in [
             NativeToolFamily::Tasks,

@@ -1,0 +1,423 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Reply",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "overview"
+        },
+        "overview": {
+          "$ref": "#/$defs/Overview"
+        }
+      },
+      "required": [
+        "kind",
+        "overview"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        },
+        "expires": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "const": "invitation"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "address",
+        "expires"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "fingerprint": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "const": "fingerprint"
+        }
+      },
+      "required": [
+        "kind",
+        "fingerprint"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "preview"
+        },
+        "peer": {
+          "$ref": "#/$defs/Machine"
+        }
+      },
+      "required": [
+        "kind",
+        "peer"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "checked"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/Access"
+        },
+        "kind": {
+          "type": "string",
+          "const": "access"
+        }
+      },
+      "required": [
+        "kind",
+        "access"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "grant": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "const": "access_changed"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "failed"
+        },
+        "problem": {
+          "$ref": "#/$defs/Problem"
+        }
+      },
+      "required": [
+        "kind",
+        "problem"
+      ]
+    }
+  ],
+  "$defs": {
+    "Access": {
+      "type": "object",
+      "properties": {
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Grant"
+          }
+        },
+        "local": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Space"
+          }
+        },
+        "problem": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Problem"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remote": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Space"
+          }
+        }
+      },
+      "required": [
+        "local",
+        "remote",
+        "grants"
+      ]
+    },
+    "Grant": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "remote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace",
+        "id"
+      ]
+    },
+    "Link": {
+      "type": "object",
+      "properties": {
+        "active_route": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "created": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Problem"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_seen": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "peer": {
+          "$ref": "#/$defs/Machine"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "route_states": {
+          "description": "Transient observations in the same order as routes.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RouteState"
+          }
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Route"
+          }
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        }
+      },
+      "required": [
+        "peer",
+        "routes",
+        "created",
+        "status",
+        "paused",
+        "revision"
+      ]
+    },
+    "Machine": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "os"
+      ]
+    },
+    "Overview": {
+      "type": "object",
+      "properties": {
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Link"
+          }
+        },
+        "local": {
+          "$ref": "#/$defs/Machine"
+        },
+        "ssh_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "local",
+        "links",
+        "ssh_keys"
+      ]
+    },
+    "Problem": {
+      "type": "string",
+      "enum": [
+        "invalid_address",
+        "local_address",
+        "invalid_code",
+        "expired",
+        "duplicate",
+        "same_gateway",
+        "wrong_gateway",
+        "key_changed",
+        "unreachable",
+        "incompatible",
+        "ssh",
+        "conflict",
+        "storage",
+        "busy",
+        "revoked",
+        "paused",
+        "forbidden"
+      ]
+    },
+    "Route": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "ssh": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ssh"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "address"
+      ]
+    },
+    "RouteState": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "checking",
+        "active",
+        "unavailable"
+      ]
+    },
+    "Space": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ]
+    },
+    "Ssh": {
+      "type": "object",
+      "properties": {
+        "fingerprint": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "server": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "server",
+        "port",
+        "key",
+        "fingerprint"
+      ]
+    },
+    "Status": {
+      "type": "string",
+      "enum": [
+        "connecting",
+        "online",
+        "offline",
+        "paused",
+        "revoked"
+      ]
+    }
+  }
+}

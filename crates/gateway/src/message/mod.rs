@@ -4,6 +4,8 @@ mod agent_route_handlers;
 mod agent_runtime;
 mod apps;
 mod ask;
+mod linked_catalog;
+mod linked_tasks;
 mod turn_outputs;
 pub(crate) use apps::idle::{AppActivityHold, AppIdleSettings};
 mod artifact_finalization_diagnostics;
@@ -63,6 +65,7 @@ mod package_delivery;
 pub(crate) mod packages;
 mod patch_history_handlers;
 mod permission_handlers;
+pub(crate) use permission_handlers::undelivered_native_approval;
 mod pioneer_avatar;
 mod projection_work;
 mod provider_handlers;
@@ -658,6 +661,8 @@ pub struct MessageProcessor {
     execution_auth_fault: Arc<std::sync::Mutex<Option<notifications::ExecutionAuthFault>>>,
     artifact_stream_invalidation: Arc<StdRwLock<Option<Weak<dyn ArtifactStreamInvalidation>>>>,
     view_grant_service: Arc<StdRwLock<Option<Weak<crate::view_grants::ViewGrantService>>>>,
+    linked_views: Arc<linked_tasks::Views>,
+    pub(crate) gateway_links: Option<Arc<pioneer_gateway_links::Links>>,
     auth_service: Option<Arc<GatewayAuthService>>,
     epic5_rate_limits: Arc<crate::epic5_observability::Epic5RateLimits>,
     cli_runtime_manager: Option<Arc<CLIAgentRuntimeManager>>,
@@ -1160,6 +1165,19 @@ struct TaskEventFanoutSummary {
     pending: Option<bool>,
 }
 
+type MutationLocks = Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>;
+
+async fn mutation_mutex(gates: &MutationLocks, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = gates.lock().await;
+    locks.retain(|_, gate| gate.strong_count() != 0);
+    if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(id.into(), Arc::downgrade(&lock));
+    lock
+}
+
 impl MessageProcessor {
     pub(crate) fn computer_use_config(&self) -> pioneer_tools::ComputerUseToolsConfig {
         self.tool_loop_config.computer_use.clone()
@@ -1361,6 +1379,8 @@ impl MessageProcessor {
             execution_auth_fault: Arc::default(),
             artifact_stream_invalidation: Arc::new(StdRwLock::new(None)),
             view_grant_service: Arc::new(StdRwLock::new(None)),
+            linked_views: Default::default(),
+            gateway_links: None,
             auth_service: None,
             epic5_rate_limits: Arc::new(crate::epic5_observability::Epic5RateLimits::default()),
             cli_runtime_manager: None,
@@ -6013,6 +6033,8 @@ impl MessageProcessor {
             execution_auth_fault: Arc::default(),
             artifact_stream_invalidation: Arc::new(StdRwLock::new(None)),
             view_grant_service: Arc::new(StdRwLock::new(None)),
+            linked_views: Default::default(),
+            gateway_links: None,
             auth_service: None,
             epic5_rate_limits: Arc::new(crate::epic5_observability::Epic5RateLimits::default()),
             cli_runtime_manager: None,

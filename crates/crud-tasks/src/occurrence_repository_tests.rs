@@ -1317,6 +1317,7 @@ async fn disk_fixture(store: &TaskOccurrenceRepository) -> TaskRun {
         is_current: Set(false),
         created_at: Set(unix_to_datetime(AT)),
         updated_at: Set(unix_to_datetime(AT)),
+        recent_window_hours: sea_orm::NotSet,
     })
     .exec(&store.connection)
     .await
@@ -1949,7 +1950,8 @@ async fn attach_test_agent_execution_contract(
             parent_execution_id: None,
             parent_task_id: Some(task_id.to_owned()),
             parent_thread_id: Some(home_root_thread_id.to_owned()),
-            home_root_thread_id: home_root_thread_id.to_owned(),
+            home_root_thread_id: Some(home_root_thread_id.to_owned()),
+            linked_task_id: None,
             work_graph_root_execution_id: execution_id.to_owned(),
             requested_identity_selection_json: "{}".to_owned(),
             requested_profile_selection_json: "{}".to_owned(),

@@ -430,7 +430,10 @@ impl ToolHandler for GatewayAuthorizedArtifactToolHandler {
         crate::authorization::record_tool_decision(
             artifact_action,
             "artifact",
-            current.authorization().decision(),
+            current
+                .authorization()
+                .map_err(|_| artifact_tool_authorization_error())?
+                .decision(),
         );
 
         if invocation.tool_name == ARTIFACT_CREATE_TOOL {
@@ -452,20 +455,39 @@ impl ToolHandler for GatewayAuthorizedArtifactToolHandler {
         if invocation.tool_name == ARTIFACT_READ_TOOL {
             let artifact_id = artifact_read_id(&invocation)?;
             let action_gate = crate::authorization::AuthorizationService::new().authorize_action(
-                current.principal().kind,
-                current.principal().role_key.as_ref(),
+                current
+                    .principal()
+                    .map_err(|_| artifact_tool_authorization_error())?
+                    .kind,
+                current
+                    .principal()
+                    .map_err(|_| artifact_tool_authorization_error())?
+                    .role_key
+                    .as_ref(),
                 crate::authorization::ResourceAction::ArtifactRead,
             );
             match crate::authorization::AuthorizationResolver::new(
                 self.processor.crud_store.as_ref().clone(),
             )
             .authorize_artifact(
-                current.principal(),
+                current
+                    .principal()
+                    .map_err(|_| artifact_tool_authorization_error())?,
                 &action_gate,
                 crate::authorization::ResourceAction::ArtifactRead,
                 artifact_id.as_str(),
-                Some(current.authorization().workspace_id()),
-                Some(current.authorization().thread_id()),
+                Some(
+                    current
+                        .authorization()
+                        .map_err(|_| artifact_tool_authorization_error())?
+                        .workspace_id(),
+                ),
+                Some(
+                    current
+                        .authorization()
+                        .map_err(|_| artifact_tool_authorization_error())?
+                        .thread_id(),
+                ),
             )
             .await
             {

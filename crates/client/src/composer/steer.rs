@@ -11,7 +11,7 @@ use std::sync::{Arc, mpsc};
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ComposerSteerTarget {
     pub workspace_id: String,
-    pub runtime_id: String,
+    pub runtime_id: Option<String>,
     pub turn_id: String,
 }
 
@@ -42,7 +42,7 @@ impl Drop for ComposerSteerController {
 }
 
 impl ClientCore {
-    pub(super) fn composer_steer_target(&self, thread_id: &str) -> Option<ComposerSteerTarget> {
+    pub fn composer_steer_target(&self, thread_id: &str) -> Option<ComposerSteerTarget> {
         let capability =
             self.thread_capability_snapshot(super::store::composer_target_thread(thread_id))?;
         if capability.request != crate::threads::capabilities::ThreadCapabilityRequestState::Ready
@@ -58,10 +58,48 @@ impl ClientCore {
         }
         let source = self.thread_snapshot(super::store::composer_target_thread(thread_id))?;
         let thread = source.coordinator();
+        let turn_id = thread.conversation.in_flight_turn_id()?;
+        let runtime_id = source
+            .cli_binding()
+            .map(|binding| binding.runtime_id.clone());
+        // Task cards live in the turn's work range, including when the
+        // conversation has been resumed without its historical tool items.
+        let attached = source
+            .semantic()
+            .thread(super::store::composer_target_thread(thread_id))
+            .and_then(|timeline| timeline.work_range(turn_id))
+            .is_some_and(|range| {
+                range.items_by_id.values().any(|row| {
+                    matches!(&row.item, pioneer_protocol::TurnItem::Task { item }
+                    if item.linked.is_some()
+                        && item.attachment == pioneer_protocol::TaskAttachmentMode::Attached
+                        && !item.status.is_terminal())
+                })
+            });
+        if runtime_id.is_none() && !attached {
+            return None;
+        }
+        // A child execution can bind its CLI to a Turn without owning the
+        // conversation's persistent CLI session. Use its recorded provider,
+        // never the mutable model selected for the next message.
+        let runtime_id = runtime_id.or_else(|| {
+            crate::providers::list::runtime_id_from_cli_runtime_provider_key(
+                &thread.thread()?.model_provider,
+            )
+            .map(str::to_owned)
+        });
+        if let Some(id) = &runtime_id {
+            let providers = self.provider_runtime_snapshot(&thread.workspace_id)?;
+            if !providers.runtimes().iter().any(|row| {
+                row.runtime().runtime_id == *id && row.runtime().capabilities.supports_steer
+            }) {
+                return None;
+            }
+        }
         Some(ComposerSteerTarget {
             workspace_id: thread.workspace_id.clone(),
-            runtime_id: source.cli_binding()?.runtime_id.clone(),
-            turn_id: thread.conversation.in_flight_turn_id()?.to_owned(),
+            runtime_id,
+            turn_id: turn_id.to_owned(),
         })
     }
 
@@ -168,21 +206,37 @@ impl ClientCore {
                     let sender = core.transport_runtime().ws_command_sender();
                     drop(core);
                     let target = request.plan.steer_target.as_ref().unwrap();
-                    let params = crate::turns::steer::plan_cli_runtime_turn_steer(
-                        &target.workspace_id,
-                        &target.runtime_id,
-                        request.plan.identity.target_thread_id(),
-                        &target.turn_id,
-                        &request.plan.draft.text,
-                    );
-                    let result = params
-                        .ok_or_else(|| "invalid steer request".to_owned())
-                        .and_then(|params| {
-                            sender
-                                .cli_runtime_turn_steer(params)
-                                .map(|_| ())
-                                .map_err(|error| error.to_string())
-                        });
+                    let result = if let Some(runtime_id) = &target.runtime_id {
+                        let params = crate::turns::steer::plan_cli_runtime_turn_steer(
+                            &target.workspace_id,
+                            runtime_id,
+                            request.plan.identity.target_thread_id(),
+                            &target.turn_id,
+                            &request.plan.draft.text,
+                        );
+                        params
+                            .ok_or_else(|| "invalid steer request".to_owned())
+                            .and_then(|params| {
+                                sender
+                                    .cli_runtime_turn_steer(params)
+                                    .map(|_| ())
+                                    .map_err(|error| error.to_string())
+                            })
+                    } else {
+                        sender
+                            .turn_steer(pioneer_protocol::TurnSteerParams {
+                                workspace_id: target.workspace_id.clone(),
+                                turn_id: target.turn_id.clone(),
+                                thread_id: request.plan.identity.target_thread_id().to_owned(),
+                                message: request.plan.draft.text.clone(),
+                            })
+                            .map_err(|error| error.to_string())
+                            .and_then(|accepted| {
+                                accepted
+                                    .then_some(())
+                                    .ok_or_else(|| "clarification was not accepted".to_owned())
+                            })
+                    };
                     let Some(core) = weak.upgrade() else {
                         return;
                     };
@@ -199,16 +253,68 @@ impl ClientCore {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::{ClientMutationAuthority, ClientScope};
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::{Arc, ClientCore};
+    use crate::core::ClientMutationAuthority;
+    use crate::providers::runtime::ProviderRuntimeIntent;
     use pioneer_protocol::*;
 
-    fn fixture() -> (Arc<ClientCore>, mpsc::Receiver<SteerRequest>) {
+    /// Give the direct and FFI tests independent clients with the same active
+    /// CLI turn. Complete the runtime read before any composer intent.
+    pub fn cli_steer_core(mode: ThreadMode) -> Arc<ClientCore> {
         let core = Arc::new(ClientCore::new());
+        let resources = AuthorizationOperationalResourceProjection {
+            fingerprint: "runtime-policy".into(),
+            cli_runtimes: AuthorizationResourceSelector {
+                all: false,
+                ids: vec!["runtime".into()],
+            },
+            ..Default::default()
+        };
+        let capabilities = AuthorizationCapabilitySnapshot {
+            schema_version: AUTHORIZATION_CAPABILITY_SNAPSHOT_SCHEMA_VERSION,
+            authorization_revision: 1,
+            principal_id: PrincipalId::new("P00000000000000000001").unwrap(),
+            role_key: "member".into(),
+            role: AuthorizationRolePresentation {
+                key: "member".into(),
+                display_name: "Synthetic".into(),
+                description: String::new(),
+                built_in: false,
+            },
+            global: Default::default(),
+            workspace: Some(AuthorizationWorkspaceCapabilitySnapshot {
+                workspace_id: "ws".into(),
+                capabilities: AuthorizationWorkspaceCapabilities {
+                    can_use_cli_runtimes: true,
+                    ..Default::default()
+                },
+                operational_resources: resources.clone(),
+                execution_draft_policy: AuthorizationExecutionDraftPolicyProjection {
+                    fingerprint: "policy".into(),
+                    resources,
+                    permission_options: vec![],
+                    can_attach_artifacts: false,
+                    mcp_invocation_limits: Default::default(),
+                },
+            }),
+            thread: Some(AuthorizationThreadCapabilitySnapshot {
+                workspace_id: "ws".into(),
+                thread_id: "a".into(),
+                capabilities: AuthorizationThreadCapabilities {
+                    can_steer_agent_execution: true,
+                    ..Default::default()
+                },
+            }),
+        };
+        let (generation, connection) = core.current_auth_ticket();
+        assert_eq!(
+            core.accept_authorization_projection(generation, connection, capabilities.clone()),
+            crate::authorization::AuthorizationProjectionAcceptance::Accepted
+        );
         let thread: Thread = serde_json::from_value(serde_json::json!({
-            "workspace_id":"ws", "id":"a", "name":null, "preview":"", "mode":"Chat",
+            "workspace_id":"ws", "id":"a", "name":null, "preview":"", "mode":mode,
             "model":"model", "model_provider":"provider", "created_at":1,"updated_at":1,
             "status":"Idle", "origin_kind":"user", "sidebar_visibility":"visible", "turns":[]
         }))
@@ -235,31 +341,43 @@ mod tests {
             },
             None,
         );
-        ClientMutationAuthority { _private: () }.accept_thread_capabilities_for_test(
-            &core,
-            AuthorizationCapabilitySnapshot {
-                schema_version: AUTHORIZATION_CAPABILITY_SNAPSHOT_SCHEMA_VERSION,
-                authorization_revision: 1,
-                principal_id: PrincipalId::new("P00000000000000000001").unwrap(),
-                role_key: "member".into(),
-                role: AuthorizationRolePresentation {
-                    key: "member".into(),
-                    display_name: "Synthetic".into(),
-                    description: String::new(),
-                    built_in: false,
-                },
-                global: Default::default(),
-                workspace: None,
-                thread: Some(AuthorizationThreadCapabilitySnapshot {
-                    workspace_id: "ws".into(),
-                    thread_id: "a".into(),
-                    capabilities: AuthorizationThreadCapabilities {
-                        can_steer_agent_execution: true,
-                        ..Default::default()
-                    },
-                }),
-            },
+        ClientMutationAuthority { _private: () }
+            .accept_thread_capabilities_for_test(&core, capabilities);
+        core.provider_runtime_intent(ProviderRuntimeIntent::Refresh {
+            workspace_id: "ws".into(),
+        });
+        let request = core
+            .provider_runtime_request_for_test("ws")
+            .expect("runtime read");
+        let runtime = serde_json::from_value(serde_json::json!({
+            "runtime_id": "runtime", "kind": "codex", "display_name": "Codex",
+            "enabled": true, "status": {"state": "ready"},
+            "capabilities": RuntimeCapabilities {
+                supports_threads: true,
+                supports_steer: true,
+                ..Default::default()
+            }
+        }))
+        .unwrap();
+        core.complete_provider_runtime_for_test(
+            request,
+            Ok(CLIRuntimeListResponse {
+                revision: 1,
+                runtimes: vec![runtime],
+            }),
         );
+        core
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ClientScope;
+    use pioneer_protocol::*;
+
+    fn fixture() -> (Arc<ClientCore>, mpsc::Receiver<SteerRequest>) {
+        let core = test_support::cli_steer_core(ThreadMode::Chat);
         core.composer_intent(ComposerIntent::Open {
             thread_id: "a".into(),
             defaults: Default::default(),
@@ -287,13 +405,50 @@ mod tests {
         receiver.try_recv().unwrap()
     }
     #[test]
+    fn unsupported_or_removed_runtime_rejects_steering_without_losing_the_draft() {
+        for removed in [false, true] {
+            let (core, receiver) = fixture();
+            let input = core.composer_snapshot("a").unwrap();
+            assert!(core.composer_steer_target("a").is_some());
+            let snapshot = core.provider_runtime_snapshot("ws").unwrap();
+            let mut runtime = snapshot.runtimes()[0].runtime().clone();
+            if !removed {
+                runtime.capabilities.supports_steer = false;
+            }
+            core.observe_provider_runtime_notification(
+                &GatewayNotification::CLIRuntimeStatusChanged(
+                    CLIRuntimeStatusChangedNotification {
+                        workspace_id: "ws".into(),
+                        revision: 2,
+                        runtime,
+                        removed,
+                    },
+                ),
+            );
+            assert!(core.composer_steer_target("a").is_none());
+            assert_eq!(
+                core.composer_intent(ComposerIntent::SubmitSteer {
+                    thread_id: "a".into(),
+                    draft_id: input.draft_id(),
+                })
+                .outcome(),
+                ClientTransitionOutcome::Rejected
+            );
+            assert!(receiver.try_recv().is_err());
+            let after = core.composer_snapshot("a").unwrap();
+            assert_eq!(after.draft().text, input.draft().text);
+            assert!(after.operation().is_none());
+        }
+    }
+
+    #[test]
     fn steering_captures_execution_and_only_matching_success_clears_draft() {
         let (core, receiver) = fixture();
         let request = submit(&core, &receiver);
         let target = request.plan.steer_target.as_ref().unwrap();
         assert_eq!(
             (&target.workspace_id, &target.runtime_id, &target.turn_id),
-            (&"ws".into(), &"runtime".into(), &"turn".into())
+            (&"ws".into(), &Some("runtime".into()), &"turn".into())
         );
         assert_eq!(request.plan.draft.text, "  keep going  ");
         let pending = core.composer_snapshot("a").unwrap();

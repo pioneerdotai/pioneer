@@ -79,6 +79,7 @@ pub struct SecretKindCounts {
     pub gateway_access_jwt_signing_key: usize,
     pub gateway_auth_credential_hmac_key: usize,
     pub user_jwt_token: usize,
+    pub gateway_links: usize,
     pub gateway_remote_access_secret: usize,
     pub user_secret: usize,
     pub kividb_admin: usize,
@@ -361,6 +362,7 @@ fn count_secret_kinds(entries: &[SecretEntryMeta]) -> SecretKindCounts {
             Some(SecretKind::UserJwtToken) => {
                 counts.user_jwt_token = counts.user_jwt_token.saturating_add(1)
             }
+            Some(SecretKind::GatewayLinks) => counts.gateway_links += 1,
             Some(SecretKind::GatewayRemoteAccessSecret) => {
                 counts.gateway_remote_access_secret =
                     counts.gateway_remote_access_secret.saturating_add(1)

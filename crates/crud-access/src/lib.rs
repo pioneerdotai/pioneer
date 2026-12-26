@@ -9,6 +9,7 @@ pub mod auth_session;
 pub mod authorization_persistence;
 pub mod authorization_scope;
 pub mod identity;
+pub mod link_access;
 pub mod membership;
 pub mod task_activity;
 pub mod task_scope;

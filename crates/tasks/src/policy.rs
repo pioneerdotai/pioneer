@@ -82,6 +82,9 @@ pub struct TaskAgentAuthorizationGrantSeed {
 
 #[derive(Debug, Clone, Default)]
 pub struct TaskCreateContext {
+    /// Constructed by the authenticated peer handler only. The service binds
+    /// the generated Task ID before committing the origin with TaskCreated.
+    pub linked_origin: Option<pioneer_crud::LinkedTaskOrigin>,
     pub native_context: Option<pioneer_protocol::NativeContextBudget>,
     pub codex_model_options: Option<pioneer_protocol::CodexTurnModelOptions>,
     pub native_summary: Option<pioneer_protocol::NativeSummaryContext>,
@@ -130,8 +133,17 @@ pub struct TaskCreateContext {
     pub agent_action_commit: Option<pioneer_crud::AgentCommitInput>,
 }
 
+#[derive(Debug, Clone)]
+pub struct LinkedReview {
+    pub address: pioneer_protocol::linked_tasks::TaskAddress,
+    pub reviewer: AgentPresentationSnapshot,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TaskMutationContext {
+    /// The authenticated source Gateway has checked this exact reviewer against
+    /// the collaboration. May only be used for the corresponding incoming Task.
+    pub linked_review: Option<LinkedReview>,
     pub actor_id: Option<String>,
     pub thread_id: Option<String>,
     pub turn_id: Option<String>,
@@ -145,6 +157,7 @@ pub struct TaskMutationContext {
 impl TaskMutationContext {
     pub fn parent_agent(thread_id: impl Into<String>, turn_id: impl Into<String>) -> Self {
         Self {
+            linked_review: None,
             actor_id: None,
             thread_id: Some(thread_id.into()),
             turn_id: Some(turn_id.into()),
@@ -155,6 +168,7 @@ impl TaskMutationContext {
 
     pub fn user(actor_id: impl Into<String>) -> Self {
         Self {
+            linked_review: None,
             actor_id: Some(actor_id.into()),
             thread_id: None,
             turn_id: None,
@@ -220,6 +234,17 @@ pub fn default_lifecycle_policy(
 
 /// Future-run defaults apply to the provisionable webhook spec, not to every
 /// reserved external source. Existing kind-only callers retain their defaults.
+/// Linked tasks have a foreign creator. Do not infer attachment from the
+/// absence of local parent FKs on the execution side.
+pub fn valid_linked_lifecycle(params: &pioneer_protocol::TaskCreateParams) -> bool {
+    params.executor_kind == pioneer_protocol::TaskExecutorKind::Agent
+        && params.lifecycle_policy.as_ref().is_some_and(|policy| {
+            policy.attachment == TaskAttachmentMode::Detached
+                || (params.trigger.spec.kind() == TaskTriggerKind::Immediate
+                    && *policy == default_lifecycle_policy(TaskTriggerKind::Immediate, true))
+        })
+}
+
 pub fn default_lifecycle_policy_for_trigger(
     trigger: &pioneer_protocol::TaskTriggerSpec,
     created_by_turn: bool,

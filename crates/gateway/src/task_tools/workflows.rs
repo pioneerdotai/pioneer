@@ -148,18 +148,18 @@ impl Adapter {
             )
             .await?;
         let gate = crate::authorization::AuthorizationService::new().authorize_action(
-            current.principal().kind,
-            current.principal().role_key.as_ref(),
+            current.principal()?.kind,
+            current.principal()?.role_key.as_ref(),
             action,
         );
         let proof = crate::authorization::AuthorizationResolver::new(p.crud_store.as_ref().clone())
             .authorize_artifact(
-                current.principal(),
+                current.principal()?,
                 &gate,
                 action,
                 id,
                 Some(&self.workspace),
-                Some(current.authorization().thread_id()),
+                Some(current.authorization()?.thread_id()),
             )
             .await?;
         ensure!(

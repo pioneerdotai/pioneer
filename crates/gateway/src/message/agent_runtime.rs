@@ -1498,6 +1498,29 @@ impl MessageProcessor {
             )
             .await;
         }
+        if authority.linked_task_id().is_some() {
+            authority
+                .verify_turn_scope(store, workspace, thread, turn)
+                .await?;
+            // Source context is already part of the accepted task prompt.
+            // Only this execution's own local messages can be continued here.
+            anyhow::ensure!(
+                store
+                    .compaction_child_history_parent(workspace, thread)
+                    .await?
+                    .is_none(),
+                "linked Task has an unexpected local conversation parent"
+            );
+            return crate::compaction::frozen::capture_execution_basis_prepared(
+                store,
+                workspace,
+                thread,
+                Some(turn),
+                excluded_turn,
+                None,
+            )
+            .await;
+        }
         if let Some(seed) = task_history {
             let continuation = matches!(&seed, TaskHistorySeed::Continuation(_));
             let (run, mut prepared) = match seed {
@@ -1534,7 +1557,7 @@ impl MessageProcessor {
         let prepared = self
             .capture_authorized_task_basis_prepared(
                 store,
-                current.principal(),
+                current.principal()?,
                 workspace,
                 thread,
                 Some(turn),
@@ -2754,27 +2777,8 @@ impl MessageProcessor {
             .load_turn_execution_authorization_context(turn_id)
             .await
             .context("failed to load execution authorization for skill projection")?;
-        let revalidated = self
-            .execution_leases
-            .revalidate_for_turn(
-                self.crud_store.as_ref(),
-                &context,
-                context.workspace_id(),
-                thread_id,
-                turn_id,
-                crate::authorization::ResourceAction::SkillUse,
-                self.current_authorization_revision()
-                    .await
-                    .context("agent continuation policy generation is unavailable")?,
-            )
-            .await
-            .context("current execution authorization no longer permits skill use")?;
-        self.revalidate_collaboration_skill_bindings(
-            revalidated.principal(),
-            context.workspace_id(),
-            bindings,
-        )
-        .await?;
+        self.revalidate_execution_skill_bindings(&context, thread_id, turn_id, bindings)
+            .await?;
         let workspace_id = context.workspace_id().to_owned();
         context
             .bind_revalidated_runtime_skill_projection(workspace_id.as_str(), bindings)
@@ -2808,17 +2812,42 @@ impl MessageProcessor {
         Ok(())
     }
 
-    async fn revalidate_collaboration_skill_bindings(
+    async fn revalidate_execution_skill_bindings(
         &self,
-        principal: &crate::auth::AuthenticatedSessionPrincipal,
-        workspace_id: &str,
+        context: &crate::authorization::ExecutionAuthorizationContext,
+        thread_id: &str,
+        turn_id: &str,
         bindings: &[pioneer_protocol::TurnSkillBinding],
     ) -> Result<()> {
-        let action_gate = crate::authorization::AuthorizationService::new().authorize_action(
-            principal.kind,
-            principal.role_key.as_ref(),
-            crate::authorization::ResourceAction::SkillUse,
-        );
+        use crate::authorization::{
+            AuthorizationService, ExecutionResourceBoundary, ResourceAction,
+        };
+        let workspace_id = context.workspace_id();
+        // Committing an empty projection still requires a live execution, but uses no skill.
+        let action = if bindings.is_empty() && context.linked_task_id().is_some() {
+            context.continuation_action()
+        } else {
+            ResourceAction::SkillUse
+        };
+        let proof = self
+            .execution_leases
+            .revalidate_for_turn(
+                self.crud_store.as_ref(),
+                context,
+                workspace_id,
+                thread_id,
+                turn_id,
+                action,
+                self.current_authorization_revision()
+                    .await
+                    .context("agent continuation policy generation is unavailable")?,
+            )
+            .await
+            .context("current execution authorization no longer permits skill projection")?;
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let policy = AuthorizationService::new();
         let resolver =
             crate::authorization::AuthorizationResolver::new(self.crud_store.as_ref().clone());
         let (base_catalog, base_policy_set) = if bindings
@@ -2865,21 +2894,45 @@ impl MessageProcessor {
         let database = self.crud_store.database_connection();
 
         for binding in bindings {
-            let authorization = resolver
-                .authorize_persisted_capability(
-                    principal,
-                    &action_gate,
-                    crate::authorization::ResourceAction::SkillUse,
+            let allowed = if proof.resource_boundary() == ExecutionResourceBoundary::LinkedTask {
+                // The publication covers this workspace, never the remote user's private
+                // catalog. Only the destination's implicitly resolved base skills qualify.
+                let scope = pioneer_crud::resolve_persisted_capability_authorization_scope(
+                    &database,
+                    pioneer_crud::PersistedCapabilityScopeKind::Skill,
                     workspace_id,
-                    crate::authorization::CapabilityKind::Skill,
                     binding.skill_id.as_str(),
                 )
-                .await
-                .context("failed to resolve current workspace skill policy")?;
-            if !matches!(
-                authorization,
-                crate::authorization::ProofResolution::Authorized(_)
-            ) {
+                .await?;
+                binding.source_kind != "agent"
+                    && matches!(binding.resolved_reason.as_str(), "path_match" | "implicit")
+                    && scope.is_some_and(|s| {
+                        s.workspace_is_active
+                            && s.enabled
+                            && s.workspace_id == workspace_id
+                            && s.capability_id.as_str() == binding.skill_id.as_str()
+                    })
+                    && context.allows_runtime_skill(binding.skill_id.as_str())?
+            } else {
+                let principal = proof.principal()?;
+                let gate =
+                    policy.authorize_action(principal.kind, principal.role_key.as_ref(), action);
+                matches!(
+                    resolver
+                        .authorize_persisted_capability(
+                            principal,
+                            &gate,
+                            action,
+                            workspace_id,
+                            crate::authorization::CapabilityKind::Skill,
+                            binding.skill_id.as_str(),
+                        )
+                        .await
+                        .context("failed to resolve current workspace skill policy")?,
+                    crate::authorization::ProofResolution::Authorized(_)
+                )
+            };
+            if !allowed {
                 bail!(
                     "current workspace policy no longer permits skill `{}`",
                     binding.skill_id
@@ -2998,27 +3051,8 @@ impl MessageProcessor {
         context
             .verify_skill_projection(context.workspace_id(), bindings.as_slice())
             .context("persisted turn skill projection is stale or unbound")?;
-        let revalidated = self
-            .execution_leases
-            .revalidate_for_turn(
-                self.crud_store.as_ref(),
-                &context,
-                context.workspace_id(),
-                thread_id,
-                turn_id,
-                crate::authorization::ResourceAction::SkillUse,
-                self.current_authorization_revision()
-                    .await
-                    .context("agent continuation policy generation is unavailable")?,
-            )
-            .await
-            .context("current execution authorization no longer permits skill continuation")?;
-        self.revalidate_collaboration_skill_bindings(
-            revalidated.principal(),
-            context.workspace_id(),
-            bindings.as_slice(),
-        )
-        .await?;
+        self.revalidate_execution_skill_bindings(&context, thread_id, turn_id, bindings.as_slice())
+            .await?;
         Ok(())
     }
 
@@ -3148,10 +3182,8 @@ impl MessageProcessor {
             .await
             .context("tool permission authority is no longer current")?;
         Ok(pioneer_tools::PermissionEvaluationContext {
-            workspace_id: requested.workspace_id.clone(),
-            thread_id: requested.thread_id.clone(),
-            turn_id: requested.turn_id.clone(),
             permission_profile: revalidated.effective_permission_profile().clone(),
+            ..requested.clone()
         })
     }
 
@@ -9571,10 +9603,10 @@ impl MessageProcessor {
         timestamp: i64,
     ) -> Result<bool> {
         use pioneer_crud::CanonicalTurnEventPayload as Event;
-        let item_id = match &event {
-            Event::ItemCompleted(n) => n.item.item_id(),
-            Event::ItemUpdated(n) => n.item.item_id(),
-            Event::ItemTimeoutDetected(n) => n.item_id.as_str(),
+        let (item_id, task_anchor) = match &event {
+            Event::ItemCompleted(n) => (n.item.item_id(), matches!(n.item, TurnItem::Task { .. })),
+            Event::ItemUpdated(n) => (n.item.item_id(), matches!(n.item, TurnItem::Task { .. })),
+            Event::ItemTimeoutDetected(n) => (n.item_id.as_str(), false),
             _ => bail!("independent item lifecycle requires completion, update or timeout"),
         };
         let live = self
@@ -9584,32 +9616,43 @@ impl MessageProcessor {
                 .crud_store
                 .independent_item_uses_live_delivery(event.thread_id(), event.turn_id(), item_id)
                 .await?;
-        if live {
+        let publication = if live {
             // The unowned CRUD API preserves task/recovery authority after
             // parent Stop/replacement. Provider-owned append remains fenced.
             self.crud_store
                 .materialize_native_agent_turn_event(event, timestamp, None)
-                .await?;
-            self.kick_native_turn_event_deliveries();
+                .await
         } else {
             match event {
                 Event::ItemCompleted(n) => {
                     self.crud_store
                         .materialize_item_completed(n, timestamp)
-                        .await?
+                        .await
                 }
                 Event::ItemUpdated(n) => {
-                    self.crud_store
-                        .materialize_item_updated(n, timestamp)
-                        .await?
+                    self.crud_store.materialize_item_updated(n, timestamp).await
                 }
                 Event::ItemTimeoutDetected(n) => {
                     self.crud_store
                         .materialize_item_timeout_detected(n, timestamp)
-                        .await?
+                        .await
                 }
                 _ => unreachable!(),
             }
+        };
+        // The task card has already been appended. A pending predecessor
+        // defers projection, not the Task mutation. Preserve the original
+        // notification path: only live events have a delivery worker.
+        if let Err(error) = publication
+            && !(task_anchor
+                && error
+                    .downcast_ref::<pioneer_crud::TurnEventProjectionAfterAppendError>()
+                    .is_some_and(|projection| projection.is_pending()))
+        {
+            return Err(error);
+        }
+        if live {
+            self.kick_native_turn_event_deliveries();
         }
         Ok(live)
     }
@@ -10709,6 +10752,7 @@ impl MessageProcessor {
             .iter()
             .filter_map(|target| target.parent_task_id.clone())
             .collect::<std::collections::BTreeSet<_>>();
+        self.cancel_linked_children(thread_id, &turn.id).await?;
         // A Task becomes durably visible before its child AgentExecution is
         // admitted. Include Tasks created by this exact Turn so cancellation
         // also closes that legitimate pre-admission window instead of leaving
@@ -12866,6 +12910,60 @@ impl MessageProcessor {
         .await
     }
 
+    pub(super) async fn steer_native_parent(
+        &self,
+        params: pioneer_protocol::TurnSteerParams,
+    ) -> Result<()> {
+        let pioneer_protocol::TurnSteerParams {
+            workspace_id,
+            thread_id,
+            turn_id,
+            message,
+        } = params;
+        anyhow::ensure!(
+            !message.trim().is_empty() && message.len() <= 65536,
+            "invalid clarification"
+        );
+        let (workspace, turn) = self
+            .crud_store
+            .get_turn(&thread_id, &turn_id)
+            .await?
+            .context("missing parent")?;
+        anyhow::ensure!(
+            workspace == workspace_id
+                && turn.status == TurnStatus::InProgress
+                && self
+                    .crud_store
+                    .get_cli_runtime_turn_binding_control(&turn_id)
+                    .await?
+                    .is_none(),
+            "not an active native parent"
+        );
+        self.guard_execution_progress(&turn_id).await?;
+        let links = self
+            .crud_store
+            .linked_attached_for_turn(&thread_id, &turn_id)
+            .await?;
+        anyhow::ensure!(
+            links.iter().any(|r| !r.revoked
+                && r.workspace_id == workspace_id
+                && r.anchor
+                    .as_deref()
+                    .and_then(|a| serde_json::from_str::<pioneer_protocol::TaskTurnItem>(a).ok())
+                    .is_some_and(|a| !a.status.is_terminal())),
+            "no attached work"
+        );
+        let item = TurnItem::UserMessage {
+            id: format!("steer_{}", super::generate_id(20)),
+            text: message,
+            attachments: Vec::new(),
+        };
+        self.persist_user_message(&workspace_id, &thread_id, &turn_id, item, true)
+            .await?;
+        self.wake_linked_waits(&turn_id, true);
+        Ok(())
+    }
+
     pub(super) async fn emit_user_message_item_lifecycle_with_live_delivery(
         &self,
         workspace_id: &str,
@@ -12970,6 +13068,18 @@ impl MessageProcessor {
             attachments,
         };
 
+        self.persist_user_message(workspace_id, thread_id, turn_id, item, publish_live)
+            .await
+    }
+
+    async fn persist_user_message(
+        &self,
+        workspace_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        item: TurnItem,
+        publish_live: bool,
+    ) -> Result<()> {
         let started = pioneer_protocol::ItemStartedNotification {
             workspace_id: workspace_id.to_owned(),
             thread_id: thread_id.to_owned(),

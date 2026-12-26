@@ -227,7 +227,9 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
                 [record.id.clone().into(), 0x7069_6f6e_7573_6701_i64.into()],
             ))
             .await?;
-            let mut workspace = pioneer_entity::workspace::Entity::find_by_id(&record.workspace_id);
+            let mut workspace = pioneer_entity::workspace::Entity::find_by_id(&record.workspace_id)
+                .select_only()
+                .column(pioneer_entity::workspace::Column::Id);
             let mut owner = thread::Entity::find_by_id(&record.owner_id)
                 .select_only()
                 .column(thread::Column::WorkspaceId);
@@ -238,7 +240,7 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
                 owner = owner.lock(LockType::KeyShare);
             }
             ensure!(
-                workspace.one(&tx).await?.is_some(),
+                workspace.into_tuple::<String>().one(&tx).await?.is_some(),
                 "usage workspace missing"
             );
             if let Some(workspace_id) = owner.into_tuple::<String>().one(&tx).await? {

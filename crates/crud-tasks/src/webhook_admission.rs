@@ -145,10 +145,11 @@ pub async fn admission_still_current(
         return Ok(false);
     };
     if current_task.revision != expected_task.revision
-        || !matches!(
-            current_task.status.as_str(),
-            "waiting" | "scheduled" | "queued" | "running" | "waiting_review"
-        )
+        || !(manual && current_task.status == "draft"
+            || matches!(
+                current_task.status.as_str(),
+                "waiting" | "scheduled" | "queued" | "running" | "waiting_review"
+            ))
         || task::finish_requested(db, &expected_task.id).await?
     {
         return Ok(false);

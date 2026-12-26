@@ -99,6 +99,7 @@ pub mod methods {
     pub const CLI_RUNTIME_THREAD_BINDING_GET: &str = "cli_runtime/thread_binding/get";
     pub const CLI_RUNTIME_THREAD_FORK: &str = "cli_runtime/thread/fork";
     pub const CLI_RUNTIME_THREAD_COMPACT: &str = "cli_runtime/thread/compact";
+    pub const TURN_STEER: &str = "turn/steer";
     pub const CLI_RUNTIME_TURN_STEER: &str = "cli_runtime/turn/steer";
     pub const CLI_RUNTIME_REVIEW_START: &str = "cli_runtime/review/start";
     pub const CLI_RUNTIME_LOGIN_START: &str = "cli_runtime/login/start";
@@ -106,6 +107,7 @@ pub mod methods {
     pub const CLI_RUNTIME_PROXY_SET: &str = "cli_runtime/proxy/set";
     pub const CLI_RUNTIME_PROXY_DELETE: &str = "cli_runtime/proxy/delete";
     pub const CLI_RUNTIME_REQUEST_RESPOND: &str = "cli_runtime/request/respond";
+    pub const GATEWAY_LINKS: &str = "gateway/links";
     pub const SETTINGS_GET: &str = "settings/get";
     pub const SETTINGS_UPDATE: &str = "settings/update";
     pub const PLUGINS_PREVIEW: &str = "plugins/preview";
@@ -307,6 +309,7 @@ pub mod methods {
         CLI_RUNTIME_THREAD_BINDING_GET,
         CLI_RUNTIME_THREAD_FORK,
         CLI_RUNTIME_THREAD_COMPACT,
+        TURN_STEER,
         CLI_RUNTIME_TURN_STEER,
         CLI_RUNTIME_REVIEW_START,
         CLI_RUNTIME_LOGIN_START,
@@ -314,6 +317,7 @@ pub mod methods {
         CLI_RUNTIME_PROXY_SET,
         CLI_RUNTIME_PROXY_DELETE,
         CLI_RUNTIME_REQUEST_RESPOND,
+        GATEWAY_LINKS,
         SETTINGS_GET,
         SETTINGS_UPDATE,
         PLUGINS_PREVIEW,

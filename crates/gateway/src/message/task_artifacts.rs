@@ -134,11 +134,14 @@ pub(super) async fn render_parent_artifact_refs(
     workspace_id: &str,
     parent: &TaskParentRuntimeContext,
 ) -> Result<Option<String>> {
+    let Some(thread) = parent.parent_thread_id.as_deref() else {
+        return Ok(None);
+    };
     let page = processor
         .artifact_service
         .list_thread_artifacts(
             workspace_id,
-            parent.parent_thread_id.as_str(),
+            thread,
             ArtifactListFilter {
                 limit: Some(20),
                 ..ArtifactListFilter::default()

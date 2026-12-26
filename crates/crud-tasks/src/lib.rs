@@ -14,6 +14,7 @@ pub mod event_fanout;
 pub mod event_log;
 pub mod event_reads;
 pub mod event_records;
+pub mod linked;
 pub mod occurrence_reconcile;
 pub mod occurrence_repository;
 pub mod occurrence_scan;

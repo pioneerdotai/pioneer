@@ -23,6 +23,12 @@ If a review revision loses its MCP session before execution starts, inspect
 `automaticRetryPending` is true. When `requiresIntervention` is true, follow
 [Retry a blocked revision](references/tool-schemas.md#retry-a-blocked-revision).
 
+## Run on a linked Gateway
+
+For work on another machine, follow the linkedGateways entries in `task_start_options`. Pass the selected gatewayId to see published workspaces, then gatewayId and publicationId to see the agents. Use both IDs and the chosen identityId in `task_identity_models_list`. Use the exact published provider and model. If several workspaces match the request, ask which one to use.
+
+Supply gatewayId and publicationId alongside launch in `task_create`. Immediate linked subagents are attached to the current turn by default. Follow the subagent instructions for task_wait and review. Set background=true only for independent work. Scheduled jobs use the same triggers as local jobs. Omit deliveryPolicy and targetOptionId. Use the returned taskId with `task_get`, `task_cancel` or `task_run_now`. Detached results return to the conversation automatically. Use task_detach to release an active child and preserve its progress. Confirm the returned attachment before finishing. Leave files and artifacts on the executing machine.
+
 ## Product Model
 
 Think in three surfaces:
@@ -34,6 +40,8 @@ Think in three surfaces:
 Do not confuse "the task produced a result" with "the user saw the result in this thread." Execution and delivery are separate.
 
 Return the run result in the execution thread and let the configured delivery policy publish it. Do not use `thread_message_send` or `threads_turn_start` for inter-agent coordination or to announce or duplicate a task result. For attached children, use the result and review flow in `system:pioneer/subagents`.
+
+For a run without conversation history, set `contextPolicy` to `{"mode":"empty","includeParentSummary":false,"includeArtifacts":false}`. For inherited history, use `"mode":"inherit_parent"` with the same two flags. For the latest turns use `"mode":"last_n_turns"` and set `maxTurns`. Omit empty `inputText`.
 
 ## Quick Start
 

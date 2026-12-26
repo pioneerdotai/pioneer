@@ -22,8 +22,8 @@ pub struct Model {
     pub parent_task_id: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub parent_thread_id: Option<String>,
-    #[sea_orm(column_type = "Text")]
-    pub home_root_thread_id: String,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub home_root_thread_id: Option<String>,
     #[sea_orm(column_type = "Text")]
     pub work_graph_root_execution_id: String,
     #[sea_orm(column_type = "Text")]
@@ -44,6 +44,8 @@ pub struct Model {
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
     pub finished_at: Option<DateTimeWithTimeZone>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub linked_task_id: Option<String>,
     #[sea_orm(has_many)]
     pub agent_actions: HasMany<super::agent_action::Entity>,
     #[sea_orm(has_many)]
@@ -74,6 +76,14 @@ pub struct Model {
     pub agent_turn_response_executions: HasMany<super::agent_turn_response_execution::Entity>,
     #[sea_orm(has_one)]
     pub agent_work_resource_scope: HasOne<super::agent_work_resource_scope::Entity>,
+    #[sea_orm(
+        belongs_to,
+        from = "linked_task_id",
+        to = "id",
+        on_update = "NoAction",
+        on_delete = "NoAction"
+    )]
+    pub linked_task_origin: BelongsTo<Option<super::linked_task_origin::Entity>>,
     #[sea_orm(
         belongs_to,
         from = "workspace_id",

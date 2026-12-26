@@ -105,6 +105,7 @@ impl PatchContext<'_> {
             name.to_owned(),
         );
         let context = PermissionEvaluationContext {
+            pending_approvals: Default::default(),
             workspace_id: Some(self.scope.workspace.clone()),
             thread_id: Some(self.origin.thread.clone()),
             turn_id: Some(self.turn.to_owned()),

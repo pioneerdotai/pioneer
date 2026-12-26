@@ -514,7 +514,11 @@ async fn revalidate_agent_execution_for_commit(
     }
     if input.actor_identity_id != execution.agent_identity_id
         || input.expected_execution_generation != execution.execution_generation
-        || input.source_scope_id != execution.home_root_thread_id
+        || Some(&input.source_scope_id)
+            != execution
+                .home_root_thread_id
+                .as_ref()
+                .or(execution.linked_task_id.as_ref())
     {
         bail!("committing AgentExecution is stale or has a different identity");
     }
@@ -879,7 +883,8 @@ pub async fn revalidate_agent_route_for_commit(
         bail!("Agent route no longer permits the committed disclosure class");
     }
     if route.source_workspace_id.as_deref() != Some(execution.workspace_id.as_str())
-        || route.source_capsule_id.as_deref() != Some(execution.home_root_thread_id.as_str())
+        || execution.home_root_thread_id.is_none()
+        || route.source_capsule_id != execution.home_root_thread_id
     {
         bail!("Agent route source capsule differs from the committing execution");
     }

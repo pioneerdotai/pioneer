@@ -1,6 +1,7 @@
 use crate::screen::{
     SETTINGS_CONTENT_ACCOUNT_NODE_ID, SETTINGS_CONTENT_GENERAL_NODE_ID,
-    SETTINGS_CONTENT_MEMORY_NODE_ID, SETTINGS_CONTENT_SELF_IMPROVEMENT_NODE_ID,
+    SETTINGS_CONTENT_LINKS_NODE_ID, SETTINGS_CONTENT_MEMORY_NODE_ID,
+    SETTINGS_CONTENT_SELF_IMPROVEMENT_NODE_ID,
 };
 use crate::screen::{SettingsContentView, SettingsSidebarView};
 use gpui_kit::component::{button::*, list::ListItem, theme::ActiveTheme, tree::tree, *};
@@ -94,6 +95,9 @@ fn parse_settings_sidebar_node_key(value: &str) -> SettingsSidebarNodeKey {
     if value == SETTINGS_CONTENT_ACCOUNT_NODE_ID {
         return SettingsSidebarNodeKey::Content(SettingsContentView::Account);
     }
+    if value == SETTINGS_CONTENT_LINKS_NODE_ID {
+        return SettingsSidebarNodeKey::Content(SettingsContentView::LinkedGateways);
+    }
     if value == SETTINGS_CONTENT_MEMORY_NODE_ID {
         return SettingsSidebarNodeKey::Content(SettingsContentView::Memory);
     }
@@ -108,6 +112,7 @@ fn settings_sidebar_content_label(content_view: SettingsContentView) -> String {
     match content_view {
         SettingsContentView::General => t!("settings.sidebar.general").to_string(),
         SettingsContentView::Account => t!("settings.sidebar.account").to_string(),
+        SettingsContentView::LinkedGateways => t!("links.title").to_string(),
         SettingsContentView::Memory => t!("settings.sidebar.memory").to_string(),
         SettingsContentView::SelfImprovement => t!("settings.sidebar.self_improvement").to_string(),
     }

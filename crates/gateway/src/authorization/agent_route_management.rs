@@ -217,14 +217,20 @@ impl AgentRouteManagementService {
             .require_thread_action(
                 context,
                 ResourceAction::AgentRouteCreate,
-                source_execution.home_root_thread_id.as_str(),
+                source_execution
+                    .home_root_thread_id
+                    .as_deref()
+                    .context("Agent route requires a local collaboration")?,
                 Some(source_execution.workspace_id.as_str()),
             )
             .await?;
         self.require_thread_action(
             context,
             ResourceAction::AgentSourceExport,
-            source_execution.home_root_thread_id.as_str(),
+            source_execution
+                .home_root_thread_id
+                .as_deref()
+                .context("Agent route requires a local collaboration")?,
             Some(source_execution.workspace_id.as_str()),
         )
         .await?;
@@ -353,7 +359,10 @@ impl AgentRouteManagementService {
         self.require_thread_action(
             context,
             ResourceAction::AgentRouteCreate,
-            source_execution.home_root_thread_id.as_str(),
+            source_execution
+                .home_root_thread_id
+                .as_deref()
+                .context("Agent route requires a local collaboration")?,
             Some(source_execution.workspace_id.as_str()),
         )
         .await?;
@@ -440,7 +449,10 @@ impl AgentRouteManagementService {
         self.require_thread_action(
             context,
             ResourceAction::AgentRouteRevoke,
-            source_execution.home_root_thread_id.as_str(),
+            source_execution
+                .home_root_thread_id
+                .as_deref()
+                .context("Agent route requires a local collaboration")?,
             route.source_workspace_id.as_deref(),
         )
         .await?;

@@ -597,15 +597,21 @@ impl GatewayTurnMcpInvoker {
             )
         })?;
 
+        let principal = revalidated.principal().map_err(|_| {
+            invocation_error(
+                TurnMcpInvocationErrorCode::PermissionDenied,
+                "no collaboration authority for MCP",
+            )
+        })?;
         if binding.server_installation_id != FIRST_PARTY_FILE_SERVER_ID && native_family.is_none() {
             let action_gate = AuthorizationService::new().authorize_action(
-                revalidated.principal().kind,
-                revalidated.principal().role_key.as_ref(),
+                principal.kind,
+                principal.role_key.as_ref(),
                 ResourceAction::McpUse,
             );
             let capability = AuthorizationResolver::new(self.crud_store.as_ref().clone())
                 .authorize_persisted_capability(
-                    revalidated.principal(),
+                    principal,
                     &action_gate,
                     ResourceAction::McpUse,
                     invocation.workspace_id.as_str(),
@@ -630,10 +636,7 @@ impl GatewayTurnMcpInvoker {
                 )
             })?;
         let collaborator_limits = AuthorizationService::new()
-            .mcp_invocation_resource_limits(
-                revalidated.principal().kind,
-                revalidated.principal().role_key.as_ref(),
-            )
+            .mcp_invocation_resource_limits(principal.kind, principal.role_key.as_ref())
             .ok_or_else(|| {
                 invocation_error(
                     TurnMcpInvocationErrorCode::PermissionDenied,

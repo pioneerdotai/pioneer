@@ -11,6 +11,12 @@
       ],
       "default": null
     },
+    "gatewayId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "identityId": {
       "$ref": "#/$defs/AgentIdentityId"
     },
@@ -20,6 +26,12 @@
       "default": 100,
       "maximum": 100,
       "minimum": 1
+    },
+    "publicationId": {
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "additionalProperties": false,

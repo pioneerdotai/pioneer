@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TurnSteerParams",
+  "description": "Text-only clarification addressed to a specific live parent execution.",
+  "type": "object",
+  "properties": {
+    "message": {
+      "type": "string"
+    },
+    "thread_id": {
+      "type": "string"
+    },
+    "turn_id": {
+      "type": "string"
+    },
+    "workspace_id": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "workspace_id",
+    "thread_id",
+    "turn_id",
+    "message"
+  ]
+}

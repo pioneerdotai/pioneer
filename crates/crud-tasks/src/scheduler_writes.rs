@@ -45,7 +45,7 @@ pub struct TaskSubscriptionRunGuard<'a> {
 pub struct TaskSubscriptionRunAuthority<'a> {
     pub source: &'a pioneer_protocol::TaskSubscriptionSource,
     pub workspace_id: &'a str,
-    pub root_thread_id: &'a str,
+    pub root_thread_id: Option<&'a str>,
     pub read_revision: TaskReadAuthorityRevision,
     pub authorized: bool,
 }

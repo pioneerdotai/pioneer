@@ -15,6 +15,14 @@ struct PioneerAssets;
 gpui_kit::assets::icon_assets!(
     AppPanelAssets,
     [
+        ArrowLeftRight,
+        ClipboardPaste,
+        GripVertical,
+        Laptop,
+        Link2,
+        Server,
+        Terminal,
+        WifiOff,
         Ellipsis,
         Maximize2,
         Minimize2,

@@ -1299,7 +1299,10 @@ pub(crate) async fn validate_prepared_owner<C: ConnectionTrait>(
     let i = &prepared.input;
     ensure!(
         workspace::Entity::find_by_id(&i.workspace_id)
+            .select_only()
+            .column(workspace::Column::Id)
             .lock(sea_orm::sea_query::LockType::KeyShare)
+            .into_tuple::<String>()
             .one(db)
             .await?
             .is_some(),
