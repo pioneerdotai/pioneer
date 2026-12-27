@@ -137,6 +137,7 @@ pub fn provider_list_refresh_matches_connection(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderModelSelectorProviderKind {
+    Published,
     ApiProvider {
         provider: String,
     },
@@ -156,6 +157,8 @@ pub struct ProviderModelSelectorProvider {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProviderModelSelectorState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    published: Vec<(String, String)>,
     providers: Vec<ProviderSummary>,
     cli_runtimes: Vec<RuntimeSummary>,
     models: Vec<ProviderModelInfo>,
@@ -318,6 +321,7 @@ impl ProviderModelSelectorState {
         mode: ProviderModelSelectorMode,
     ) -> Self {
         Self {
+            published: Vec::new(),
             providers: Vec::new(),
             cli_runtimes: Vec::new(),
             models: Vec::new(),
@@ -339,7 +343,22 @@ impl ProviderModelSelectorState {
         &self.providers
     }
 
+    pub(crate) fn set_published_providers(&mut self, rows: Vec<(String, String)>) {
+        self.published = rows;
+    }
+
     pub fn provider_rows(&self) -> Vec<ProviderModelSelectorProvider> {
+        if !self.published.is_empty() {
+            return self
+                .published
+                .iter()
+                .map(|(id, label)| ProviderModelSelectorProvider {
+                    id: id.clone(),
+                    label: label.clone(),
+                    kind: ProviderModelSelectorProviderKind::Published,
+                })
+                .collect();
+        }
         let mut rows = self
             .providers
             .iter()

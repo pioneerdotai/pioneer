@@ -7606,8 +7606,9 @@ async fn start_linked_native_task(
     let launch = {
         let adapter = binding.adapter.lock().await;
         TaskLaunch {
-            creator: adapter.presentation_snapshot(),
-            creator_graph_root: adapter.work_graph_root_execution_id().clone(),
+            creator: Some(adapter.presentation_snapshot()),
+            composer: None,
+            creator_graph_root: Some(adapter.work_graph_root_execution_id().clone()),
             initiator: authority.initiating_principal_id().clone(),
             source_session: authority.initiating_session_id().clone(),
             source_root: "C00000000000000000099".into(),
@@ -8102,4 +8103,107 @@ async fn linked_catalog_is_scoped_revocable_and_uses_the_live_provider() {
                 .is_err()
         );
     }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn linked_foreground_admission_is_fenced_and_replay_is_exact() {
+    let (processor, context, _tools) = fixture().await;
+    let store = &processor.crud_store;
+    let workspace = &context.workspace_id;
+    let pair = "composer-peer";
+    let publication = "composer-publication";
+    assert!(
+        store
+            .change_link_grant(pair, workspace, None, None, publication)
+            .await
+            .unwrap()
+    );
+    let binding = |id: &str| pioneer_crud::LinkedTurnBinding {
+        turn_id: id.into(),
+        thread_id: "child".into(),
+        workspace_id: workspace.clone(),
+        pairing: pair.into(),
+        publication: publication.into(),
+        grant_id: "consuming-grant".into(),
+        request_id: "request".into(),
+        scope_id: "scope".into(),
+        fingerprint: "a".repeat(64),
+        admission: "opaque input".into(),
+        history_owner: false,
+        executor: true,
+        consumer: false,
+        revoked: false,
+        settled: false,
+        run_id: None,
+    };
+
+    let closed = binding("late");
+    assert!(
+        store
+            .close_unseen_linked_turn(pair, workspace, publication, &closed.turn_id)
+            .await
+            .unwrap()
+    );
+    assert!(store.reserve_linked_turn(closed).await.is_err());
+    assert!(store.linked_turn_binding("late").await.unwrap().is_none());
+
+    let accepted = binding("accepted");
+    let (left, right) = tokio::join!(
+        store.reserve_linked_turn(accepted.clone()),
+        store.reserve_linked_turn(accepted.clone())
+    );
+    assert_eq!(left.unwrap(), accepted);
+    assert_eq!(right.unwrap(), accepted);
+    assert!(
+        !store
+            .close_unseen_linked_turn(pair, workspace, publication, &accepted.turn_id)
+            .await
+            .unwrap()
+    );
+    for changed in [
+        pioneer_crud::LinkedTurnBinding {
+            fingerprint: "b".repeat(64),
+            ..accepted.clone()
+        },
+        pioneer_crud::LinkedTurnBinding {
+            scope_id: "other".into(),
+            ..accepted.clone()
+        },
+        pioneer_crud::LinkedTurnBinding {
+            thread_id: "other".into(),
+            ..accepted.clone()
+        },
+    ] {
+        assert!(store.reserve_linked_turn(changed).await.is_err());
+    }
+    assert_eq!(
+        store.unsettled_linked_turns(pair, "").await.unwrap(),
+        vec![accepted.clone()]
+    );
+    store.settle_linked_turn(&accepted, false).await.unwrap();
+    assert!(
+        store
+            .unsettled_linked_turns(pair, "")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let replay = store.reserve_linked_turn(accepted).await.unwrap();
+    assert!(replay.settled);
+    assert_eq!(replay.admission, "{}");
+
+    let racing = binding("concurrent");
+    let (created, closed) = tokio::join!(
+        store.reserve_linked_turn(racing.clone()),
+        store.close_unseen_linked_turn(pair, workspace, publication, &racing.turn_id),
+    );
+    assert_ne!(created.is_ok(), closed.unwrap());
+    assert_eq!(
+        created.is_ok(),
+        store
+            .linked_turn_binding("concurrent")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

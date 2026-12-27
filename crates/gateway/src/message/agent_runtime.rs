@@ -1488,7 +1488,10 @@ impl MessageProcessor {
                 self.current_authorization_revision().await?,
             )
             .await?;
-        if reuse_runtime && let Some(snapshot) = store.get_turn_runtime_snapshot(turn).await? {
+        if reuse_runtime
+            && !authority.is_linked()
+            && let Some(snapshot) = store.get_turn_runtime_snapshot(turn).await?
+        {
             anyhow::ensure!(
                 snapshot.workspace_id == workspace && snapshot.thread_id == thread,
                 "accepted runtime destination changed"
@@ -1498,20 +1501,11 @@ impl MessageProcessor {
             )
             .await;
         }
-        if authority.linked_task_id().is_some() {
+        if authority.linked_foreground().is_some() {
             authority
                 .verify_turn_scope(store, workspace, thread, turn)
                 .await?;
-            // Source context is already part of the accepted task prompt.
-            // Only this execution's own local messages can be continued here.
-            anyhow::ensure!(
-                store
-                    .compaction_child_history_parent(workspace, thread)
-                    .await?
-                    .is_none(),
-                "linked Task has an unexpected local conversation parent"
-            );
-            return crate::compaction::frozen::capture_execution_basis_prepared(
+            let mut history = crate::compaction::frozen::capture_execution_basis_prepared(
                 store,
                 workspace,
                 thread,
@@ -1519,7 +1513,66 @@ impl MessageProcessor {
                 excluded_turn,
                 None,
             )
-            .await;
+            .await?;
+            let binding = store
+                .linked_turn_binding(turn)
+                .await?
+                .context("missing foreground admission")?;
+            if !binding.history_owner {
+                let launch: pioneer_protocol::linked_tasks::ForegroundLaunch =
+                    serde_json::from_str(&binding.admission)?;
+                history.linked_context =
+                    super::task_agent_executor::linked_delivery_context(launch.context)?;
+                // The execution shadow is reused for this child. Only the
+                // owner decides which earlier turns are still visible.
+                history.messages.retain(|message| {
+                    message
+                        .provenance
+                        .as_ref()
+                        .and_then(crate::compaction::frozen::accepted_provenance_source_turn)
+                        .as_deref()
+                        == Some(turn)
+                });
+                history
+                    .freeze_cli_projection(store, workspace, thread, turn)
+                    .await?;
+            }
+            return Ok(history);
+        }
+        if let Some(task_id) = authority.linked_task_id() {
+            authority
+                .verify_turn_scope(store, workspace, thread, turn)
+                .await?;
+            // A delegated Agent prompt already includes the selected context.
+            // A direct Composer launch preserves the original user message and
+            // supplies the authorized source history separately.
+            anyhow::ensure!(
+                store
+                    .compaction_child_history_parent(workspace, thread)
+                    .await?
+                    .is_none(),
+                "linked Task has an unexpected local conversation parent"
+            );
+            let mut history = crate::compaction::frozen::capture_execution_basis_prepared(
+                store,
+                workspace,
+                thread,
+                Some(turn),
+                excluded_turn,
+                None,
+            )
+            .await?;
+            let origin = store
+                .linked_task_origin(task_id)
+                .await?
+                .context("missing linked task source")?;
+            let launch: pioneer_protocol::linked_tasks::TaskLaunch =
+                serde_json::from_str(&origin.admission)?;
+            if launch.composer.is_some() {
+                history.linked_context =
+                    super::task_agent_executor::linked_delivery_context(launch.context)?;
+            }
+            return Ok(history);
         }
         if let Some(seed) = task_history {
             let continuation = matches!(&seed, TaskHistorySeed::Continuation(_));
@@ -2824,7 +2877,7 @@ impl MessageProcessor {
         };
         let workspace_id = context.workspace_id();
         // Committing an empty projection still requires a live execution, but uses no skill.
-        let action = if bindings.is_empty() && context.linked_task_id().is_some() {
+        let action = if bindings.is_empty() && context.is_linked() {
             context.continuation_action()
         } else {
             ResourceAction::SkillUse
@@ -9603,15 +9656,22 @@ impl MessageProcessor {
         timestamp: i64,
     ) -> Result<bool> {
         use pioneer_crud::CanonicalTurnEventPayload as Event;
-        let (item_id, task_anchor) = match &event {
-            Event::ItemCompleted(n) => (n.item.item_id(), matches!(n.item, TurnItem::Task { .. })),
-            Event::ItemUpdated(n) => (n.item.item_id(), matches!(n.item, TurnItem::Task { .. })),
-            Event::ItemTimeoutDetected(n) => (n.item_id.as_str(), false),
+        let (item_id, item) = match &event {
+            Event::ItemCompleted(n) => (n.item.item_id(), Some(&n.item)),
+            Event::ItemUpdated(n) => (n.item.item_id(), Some(&n.item)),
+            Event::ItemTimeoutDetected(n) => (n.item_id.as_str(), None),
             _ => bail!("independent item lifecycle requires completion, update or timeout"),
         };
-        let live = self
-            .foreground_starts
-            .pending(event.thread_id(), event.turn_id())
+        let task_anchor = matches!(item, Some(TurnItem::Task { .. }));
+        // A direct linked launch has no local foreground executor to own
+        // publication. Its first card and later revisions must use canonical
+        // LIVE delivery so replay publishes only after the projection commits.
+        let linked_composer =
+            matches!(item, Some(TurnItem::Task { item }) if item.is_linked_composer_task());
+        let live = linked_composer
+            || self
+                .foreground_starts
+                .pending(event.thread_id(), event.turn_id())
             || self
                 .crud_store
                 .independent_item_uses_live_delivery(event.thread_id(), event.turn_id(), item_id)

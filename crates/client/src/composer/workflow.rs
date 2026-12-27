@@ -369,7 +369,7 @@ fn composer_send_timeout<F: ClientFileSystem + ?Sized>(
     plan: &ComposerOperationPlan,
     file_system: &F,
 ) -> std::time::Duration {
-    let mut timeout = crate::rpc::RPC_REQUEST_TIMEOUT.saturating_mul(5);
+    let mut timeout = crate::rpc::COMPOSER_ADMISSION_TIMEOUT;
     for attachment in &plan.draft.domain.attachments {
         if matches!(
             attachment.upload_state,
@@ -597,7 +597,25 @@ impl ClientCore {
             .ok_or_else(|| anyhow::anyhow!("Composer send cancelled"))?;
         let thread_id = Some(operation.target_thread_id().to_owned());
         let text = plan.draft.text;
-        let domain = plan.draft.domain;
+        let mut domain = plan.draft.domain;
+        if let Some(destination) = &plan.destination {
+            anyhow::ensure!(
+                domain.selected_mode.uses_text_model()
+                    && app_context.is_none()
+                    && domain.attachments.is_empty()
+                    && domain.capabilities.is_empty()
+                    && domain.skill_selections.is_empty()
+                    && domain.selected_mentions.is_empty()
+                    && !domain.has_workflow_target(),
+                "Only conversation text can be sent to another gateway"
+            );
+            domain.selected_model = Some(destination.model.clone());
+            domain.selected_provider = Some(destination.provider.clone());
+            domain.selected_reasoning_effort = destination.effort.clone();
+            domain.selected_context_window = None;
+            domain.selected_service_mode = None;
+            domain.selected_context_authority = None;
+        }
         // Resolve the destination from the captured draft before selecting a
         // provider, constructing a TurnStart, or publishing optimistic history.
         // An expired or missing target must never fall back to a normal send.
@@ -834,7 +852,7 @@ impl ClientCore {
             )?
         };
         let is_message = selection.selected_mode == ThreadMode::Message;
-        let execution_target = if is_message {
+        let execution_target = if is_message || plan.destination.is_some() {
             SelectedExecutionTarget {
                 execution_backend: None,
             }
@@ -952,6 +970,10 @@ impl ClientCore {
         sender: T,
         app_context: Option<AppContextSend>,
     ) -> anyhow::Result<crate::timeline::semantic::SemanticTimelineCachePatch> {
+        let destination = self
+            .composer_operation_plan(&identity)
+            .ok_or_else(|| anyhow::anyhow!("Composer send cancelled"))?
+            .destination;
         let patch = self
             .commit_composer_send(&identity, &workspace_id, &reduction)
             .ok_or_else(|| anyhow::anyhow!("Composer send cancelled or already submitted"))?;
@@ -970,6 +992,8 @@ impl ClientCore {
                 let admission = weak
                     .upgrade()
                     .and_then(|core| core.surface_draft_admission(identity.target_thread_id()));
+                let linked =
+                    destination.is_some() || identity.target_thread_id().starts_with("linked/");
                 let _admission = admission
                     .as_ref()
                     .map(|admission| admission.lock().expect("surface draft admission poisoned"));
@@ -987,26 +1011,39 @@ impl ClientCore {
                     let params = crate::turns::start::turn_start_params_from_plan(
                         reduction.turn_start_params_plan,
                     );
-                    if let Some(app_context) = app_context {
-                        let observed = ObservedSend {
-                            transport: &sender,
-                            claimed: Default::default(),
-                        };
-                        let result = ws_commands::turn_start(&observed, params);
-                        let result = result.and_then(|response| {
-                            anyhow::ensure!(
-                                response.turn.id == turn_id,
-                                "Mismatched turn acknowledgement"
-                            );
-                            Ok(response)
-                        });
-                        match &result {
-                            Ok(_) => app_context.accepted(),
-                            Err(error) => {
-                                let error = crate::rpc::json_rpc_response_error(error);
-                                let not_committed = !observed
-                                    .claimed
-                                    .load(std::sync::atomic::Ordering::Acquire)
+                    let observed = ObservedSend {
+                        transport: &sender,
+                        claimed: Default::default(),
+                    };
+                    let result = if let Some(destination) = destination {
+                        ws_commands::linked_composer_start(
+                            &observed,
+                            pioneer_protocol::linked_tasks::LinkedComposerStart {
+                                turn: params,
+                                target: destination.target,
+                                identity: destination.identity,
+                            },
+                        )
+                    } else {
+                        ws_commands::turn_start(&observed, params)
+                    };
+                    let result = result.and_then(|response| {
+                        anyhow::ensure!(
+                            response.turn.id == turn_id,
+                            "Mismatched turn acknowledgement"
+                        );
+                        Ok(response)
+                    });
+                    match &result {
+                        Ok(_) => {
+                            if let Some(context) = app_context {
+                                context.accepted();
+                            }
+                        }
+                        Err(error) => {
+                            let error = crate::rpc::json_rpc_response_error(error);
+                            let not_committed =
+                                !observed.claimed.load(std::sync::atomic::Ordering::Acquire)
                                     || error
                                         .and_then(crate::rpc::JsonRpcResponseError::machine_code)
                                         .is_some_and(|code| {
@@ -1016,31 +1053,36 @@ impl ClientCore {
                                                     | "turn_start_not_committed"
                                             )
                                         });
-                                if !not_committed {
-                                    // Exact read outlives the composer and uses the same request
-                                    // connection. A missing row after a lost reply is inconclusive.
-                                    let evidence = weak.upgrade().and_then(|core| {
-                                        core.app_context_turn_receipt(
-                                            &workspace_id,
-                                            identity.target_thread_id(),
-                                            &turn_id,
-                                            attempt_epoch,
-                                        )
-                                    });
-                                    match evidence {
-                                        Some(response) => {
-                                            app_context.accepted();
-                                            return Ok(response);
+                            if !not_committed
+                                && (linked || app_context.is_some() || error.is_none())
+                            {
+                                // Exact read outlives the composer and uses the same request
+                                // connection. A missing row after a lost reply is inconclusive.
+                                let evidence = weak.upgrade().and_then(|core| {
+                                    core.composer_turn_receipt(
+                                        &workspace_id,
+                                        identity.target_thread_id(),
+                                        &turn_id,
+                                        attempt_epoch,
+                                    )
+                                });
+                                match evidence {
+                                    Some(response) => {
+                                        if let Some(context) = app_context {
+                                            context.accepted();
                                         }
-                                        _ => app_context.unconfirmed(turn_id),
+                                        return Ok(response);
+                                    }
+                                    None => {
+                                        if let Some(context) = app_context {
+                                            context.unconfirmed(turn_id);
+                                        }
                                     }
                                 }
                             }
                         }
-                        result
-                    } else {
-                        ws_commands::turn_start(&sender, params)
                     }
+                    result
                 })();
                 let Some(core) = weak.upgrade() else {
                     return;
@@ -1070,6 +1112,11 @@ impl ClientCore {
                             }
                         },
                     );
+                    // The peer can commit before the initial acknowledgement
+                    // or while the first send is promoting a runtime draft.
+                    if accepted && linked {
+                        core.refresh_thread_timeline(identity.target_thread_id());
+                    }
                 }
                 core.retire_composer_send_budget(&identity);
             });

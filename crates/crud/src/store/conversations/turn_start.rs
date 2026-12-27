@@ -911,3 +911,99 @@ impl CrudStore {
         .map(|_| ())
     }
 }
+
+impl CrudStore {
+    /// History is local but another Gateway owns the execution lease.
+    pub async fn start_linked_projection(
+        &self,
+        thread: &Thread,
+        sandbox_mode: SandboxMode,
+        turn: &Turn,
+        input: &[UserInput],
+        audit: pioneer_protocol::TurnPermissionAuditEvent,
+    ) -> Result<()> {
+        let binding = self
+            .linked_turn_binding(&turn.id)
+            .await?
+            .context("missing linked Turn")?;
+        if !binding.history_owner
+            || binding.executor
+            || binding.thread_id != thread.id
+            || binding.workspace_id != thread.workspace_id
+            || binding.revoked
+            || binding.settled
+        {
+            bail!("invalid projection scope");
+        }
+        let actor = turn
+            .author
+            .as_ref()
+            .context("missing linked author")?
+            .actor
+            .clone();
+        let started = TurnEventPayload::TurnStarted(TurnStartedEventPayload {
+            thread: thread.clone(),
+            sandbox_mode,
+            turn: turn.clone(),
+            input: input.to_vec(),
+            actor: Some(actor),
+            reasoning_effort: None,
+            work_owner: TurnWorkOwner::Turn,
+        });
+        self.materialize_turn_events_atomically(
+            vec![started, TurnEventPayload::TurnPermissionAudit(audit)],
+            thread.updated_at,
+        )
+        .await
+    }
+
+    pub async fn finish_linked_projection(
+        &self,
+        binding: &crate::LinkedTurnBinding,
+        turn: Turn,
+        items: Vec<TurnItem>,
+    ) -> Result<()> {
+        use pioneer_protocol::{
+            ItemCompletedNotification, TurnCompletedNotification, TurnFailedNotification,
+        };
+        if !binding.history_owner
+            || binding.executor
+            || binding.turn_id != turn.id
+            || binding.revoked
+            || binding.settled
+        {
+            bail!("invalid linked projection");
+        }
+        let thread_id = binding.thread_id.clone();
+        let workspace_id = binding.workspace_id.clone();
+        let mut events = Vec::new();
+        for item in items {
+            if !matches!(&item, TurnItem::AgentMessage { .. }) {
+                bail!("unexpected linked result")
+            }
+            events.push(TurnEventPayload::ItemCompleted(ItemCompletedNotification {
+                workspace_id: workspace_id.clone(),
+                thread_id: thread_id.clone(),
+                turn_id: turn.id.clone(),
+                item,
+            }));
+        }
+        events.push(match turn.status {
+            TurnStatus::Failed => TurnEventPayload::TurnFailed(TurnFailedNotification {
+                workspace_id,
+                thread_id,
+                turn,
+            }),
+            TurnStatus::Completed | TurnStatus::Interrupted => {
+                TurnEventPayload::TurnCompleted(TurnCompletedNotification {
+                    workspace_id,
+                    thread_id,
+                    turn,
+                })
+            }
+            _ => bail!("expected a terminal linked Turn"),
+        });
+        self.materialize_turn_events_atomically(events, chrono::Utc::now().timestamp())
+            .await
+    }
+}

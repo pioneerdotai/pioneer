@@ -2930,6 +2930,11 @@ fn live_item_placement(
 ) -> LiveItemPlacement {
     match item {
         TurnItem::UserMessage { .. } => LiveItemPlacement::TopLevelUser,
+        // Linked runs have no local occurrence turn. Their card lives on
+        // the admission itself, including every revision after completion.
+        TurnItem::Task { item } if item.is_linked_composer_task() => {
+            LiveItemPlacement::DetachedTaskRun
+        }
         _ if thread.admission_turn_ids.contains(turn_id) => LiveItemPlacement::Hidden,
         TurnItem::Task { item }
             if item.attachment == TaskAttachmentMode::Detached
@@ -5398,6 +5403,48 @@ mod tests {
         assert!(source_user_index < task_index);
         assert!(task_index < user_index);
         assert!(user_index < result_index);
+    }
+
+    #[test]
+    fn linked_card_receives_live_revisions_after_parent_admission_completes() {
+        let mut state = SemanticTimelineState::default();
+        let mut turn = detached_task_turn("task_turn");
+        turn.work_owner = pioneer_protocol::TurnWorkOwner::DetachedTask;
+        turn.turn_kind = Default::default();
+        turn.origin = Default::default();
+        turn.status = TurnStatus::Completed;
+        apply_conversation_event_to_semantic_timeline(
+            &mut state,
+            "workspace_a",
+            &ConversationEvent::TurnCompleted {
+                thread_id: "thread_a".into(),
+                turn,
+            },
+            1000,
+        );
+        for status in [TaskStatus::Running, TaskStatus::Completed] {
+            let mut card = task_turn_item(TaskAttachmentMode::Detached, status);
+            let TurnItem::Task { item } = &mut card else {
+                unreachable!()
+            };
+            item.created_by_turn_id = Some("task_turn".into());
+            item.linked = Some(pioneer_protocol::linked_tasks::LinkedTaskView {
+                reference_id: item.task_id.clone(),
+                gateway_name: "B".into(),
+                run_id: item.run_id.clone(),
+            });
+            apply_conversation_event_to_semantic_timeline(
+                &mut state,
+                "workspace_a",
+                &ConversationEvent::ItemUpdated {
+                    thread_id: "thread_a".into(),
+                    turn_id: "task_turn".into(),
+                    item: card,
+                },
+                2000,
+            );
+            assert_eq!(detached_task_status(&state), Some(status));
+        }
     }
 
     #[test]

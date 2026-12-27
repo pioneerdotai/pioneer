@@ -58,6 +58,7 @@ pub struct Peer {
     pub compatible: bool,
     pub tasks: bool,
     pub attached: u8,
+    pub composer: bool,
 }
 
 pub(super) struct Call {
@@ -320,8 +321,10 @@ impl Links {
                     revision: r.link.revision.clone(),
                     status,
                     tasks: live.is_some_and(|p| !p.tasks.is_empty()),
+                    composer: live
+                        .is_some_and(|p| p.tasks.values().any(|(_, composer, _)| *composer)),
                     attached: live
-                        .and_then(|p| p.tasks.values().map(|(v, _)| *v).max())
+                        .and_then(|p| p.tasks.values().map(|(v, _, _)| *v).max())
                         .unwrap_or(0),
                     compatible: live.is_some_and(|p| !p.catalogs.is_empty()),
                 }

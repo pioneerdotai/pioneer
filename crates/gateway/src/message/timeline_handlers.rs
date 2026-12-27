@@ -3358,16 +3358,35 @@ impl MessageProcessor {
         );
         let thread_id = binding.thread_id;
         let workspace_id = o.workspace_id.clone();
+        let mut continuation = None;
         if let Some(id) = turn {
-            let link = self
+            if let Some(link) = self
                 .crud_store
                 .get_task_run_turn_by_turn(&thread_id, id)
                 .await?
-                .context("unknown turn")?;
-            anyhow::ensure!(
-                link.task_id == o.id && link.run_id == binding.run_id,
-                "turn outside delegation"
-            );
+            {
+                anyhow::ensure!(
+                    link.task_id == o.id && link.run_id == binding.run_id,
+                    "turn outside delegation"
+                );
+            } else {
+                let b = self
+                    .crud_store
+                    .linked_turn_binding(id)
+                    .await?
+                    .context("unknown turn")?;
+                anyhow::ensure!(
+                    b.run_id.as_deref() == Some(run.as_str())
+                        && b.thread_id == thread_id
+                        && b.workspace_id == workspace_id
+                        && b.pairing == o.pairing
+                        && b.request_id == o.request_id
+                        && b.history_owner
+                        && !b.revoked,
+                    "wrong continuation"
+                );
+                continuation = Some(b);
+            }
         }
         let projection_version = SEMANTIC_TIMELINE_PROJECTION_VERSION;
         match op {
@@ -3387,8 +3406,12 @@ impl MessageProcessor {
             }
             Op::ReadTurn { ref turn_id, .. } | Op::StopTurn { ref turn_id, .. } => {
                 if matches!(op, Op::StopTurn { .. }) {
-                    self.stop_linked_run(o, &binding.run_id, &thread_id, turn_id)
-                        .await?;
+                    if let Some(b) = continuation {
+                        self.stop_foreground(&b).await?
+                    } else {
+                        self.stop_linked_run(o, &binding.run_id, &thread_id, turn_id)
+                            .await?
+                    }
                 }
                 let (_, turn) = self
                     .crud_store

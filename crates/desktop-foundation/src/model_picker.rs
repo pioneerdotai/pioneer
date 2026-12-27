@@ -472,16 +472,144 @@ struct Choice<T = ModelPickerChange> {
 }
 
 #[derive(Clone)]
-struct ChoicePopover {
+pub struct ChoicePopover {
     id: &'static str,
+    keyboard: Option<(FocusHandle, Rc<Cell<Option<usize>>>)>,
     width: Rc<Cell<f32>>,
     scroll: ScrollHandle,
 }
 
+pub struct PickerOption<T> {
+    pub label: String,
+    pub detail: Option<String>,
+    pub online: Option<bool>,
+    pub selected: bool,
+    pub action: Option<T>,
+}
+
 impl ChoicePopover {
-    fn new(id: &'static str) -> Self {
+    pub fn with_keyboard(mut self, cx: &mut App) -> Self {
+        self.keyboard = Some((cx.focus_handle(), Rc::new(Cell::new(None))));
+        self
+    }
+
+    pub fn options<T: Clone + 'static>(
+        &self,
+        label: String,
+        loading: bool,
+        rows: Vec<PickerOption<T>>,
+        on_change: impl Fn(T, &mut App) + 'static,
+    ) -> Div {
+        let change: OnChange<T> = Rc::new(on_change);
+        let scroll = self.scroll.clone();
+        let id = self.id;
+        let keyboard = self.keyboard.clone();
+        let rows = Rc::new(rows);
+        self.render(label, loading, move |_, cx| {
+            let colors = RowColors::new(cx);
+            let popover = cx.entity();
+            let selected = rows.iter().position(|row| row.selected);
+            let current = keyboard
+                .as_ref()
+                .and_then(|(_, index)| index.get())
+                .filter(|i| rows.get(*i).is_some_and(|row| row.action.is_some()))
+                .or(selected);
+            v_flex()
+                .id(SharedString::from(format!("options-{id}")))
+                .when_some(keyboard.clone(), |list, (focus, index)| {
+                    let rows = rows.clone();
+                    let change = change.clone();
+                    let popover = popover.clone();
+                    let scroll = scroll.clone();
+                    list.track_focus(&focus)
+                        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                            let key = event.keystroke.key.as_str();
+                            if !matches!(key, "down" | "up" | "enter" | "escape") {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            match key {
+                                "escape" => {
+                                    popover.update(cx, |state, cx| state.dismiss(window, cx))
+                                }
+                                "enter" => {
+                                    if let Some(action) = current
+                                        .and_then(|i| rows.get(i))
+                                        .and_then(|r| r.action.clone())
+                                    {
+                                        change(action, cx);
+                                        popover.update(cx, |state, cx| state.dismiss(window, cx));
+                                    }
+                                }
+                                _ => {
+                                    let len = rows.len();
+                                    let next = (0..len)
+                                        .map(|offset| {
+                                            if key == "down" {
+                                                (current.map_or(0, |i| i + 1) + offset) % len
+                                            } else {
+                                                (current.unwrap_or(len) + len - 1 - offset) % len
+                                            }
+                                        })
+                                        .find(|i| rows[*i].action.is_some());
+                                    if let Some(i) = next {
+                                        index.set(Some(i));
+                                        scroll.scroll_to_item(i);
+                                    }
+                                }
+                            }
+                            window.refresh();
+                        })
+                })
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .p_2()
+                .children(rows.iter().enumerate().map(|(i, row)| {
+                    option_row(
+                        format!("{id}-{i}"),
+                        current == Some(i),
+                        row.action.clone(),
+                        change.clone(),
+                        popover.clone(),
+                        colors,
+                    )
+                    .rounded_lg()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .when_some(row.online, |r, online| {
+                                r.child(div().size(px(8.)).rounded_full().bg(if online {
+                                    cx.theme().success
+                                } else {
+                                    cx.theme().yellow
+                                }))
+                            })
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_ellipsis()
+                                            .child(row.label.clone()),
+                                    )
+                                    .when_some(row.detail.clone(), |r, d| {
+                                        r.child(
+                                            div().text_xs().opacity(0.7).text_ellipsis().child(d),
+                                        )
+                                    }),
+                            ),
+                    )
+                }))
+                .into_any_element()
+        })
+    }
+    pub fn new(id: &'static str) -> Self {
         Self {
             id,
+            keyboard: None,
             width: Rc::new(Cell::new(FALLBACK_WIDTH)),
             scroll: ScrollHandle::new(),
         }
@@ -528,6 +656,11 @@ impl ChoicePopover {
             .relative()
             .child(
                 Popover::new(SharedString::from(format!("picker-{}", self.id)))
+                    .when_some(self.keyboard.clone(), |popup, (focus, index)| {
+                        popup
+                            .track_focus(&focus)
+                            .on_open_change(move |_, _, _| index.set(None))
+                    })
                     .trigger_style(StyleRefinement::default().w_full())
                     .anchor(Anchor::TopLeft)
                     .p_0()

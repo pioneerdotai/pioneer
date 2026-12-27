@@ -925,6 +925,29 @@ where
     )
 }
 
+pub fn linked_composer_start<TTransport: JsonRpcRequestTransport + ?Sized>(
+    transport: &TTransport,
+    start: pioneer_protocol::linked_tasks::LinkedComposerStart,
+) -> Result<TurnStartResponse> {
+    require_non_empty_field(
+        &start.turn.thread_id,
+        "thread_id",
+        methods::TURN_START_LINKED,
+    )?;
+    require_non_empty_field(&start.turn.turn_id, "turn_id", methods::TURN_START_LINKED)?;
+    let result: TurnStartResponse = send_json_rpc_request_typed(
+        transport,
+        methods::TURN_START_LINKED,
+        &start,
+        crate::rpc::COMPOSER_ADMISSION_TIMEOUT,
+    )?;
+    anyhow::ensure!(
+        result.turn.id == start.turn.turn_id,
+        "Mismatched linked turn acknowledgement"
+    );
+    Ok(result)
+}
+
 pub fn turn_start<TTransport>(
     transport: &TTransport,
     params: TurnStartParams,
@@ -955,8 +978,12 @@ where
         _ => pioneer_observability::turn_startup::Runtime::Native,
     };
     pioneer_observability::turn_startup::set_runtime(&params.turn_id, runtime);
-    let result =
-        send_json_rpc_request_typed(transport, methods::TURN_START, &params, RPC_REQUEST_TIMEOUT);
+    let timeout = if params.thread_id.starts_with("linked/") {
+        crate::rpc::COMPOSER_ADMISSION_TIMEOUT
+    } else {
+        RPC_REQUEST_TIMEOUT
+    };
+    let result = send_json_rpc_request_typed(transport, methods::TURN_START, &params, timeout);
     if result.is_err() {
         pioneer_observability::turn_startup::finish(
             &params.turn_id,

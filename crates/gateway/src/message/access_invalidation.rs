@@ -235,6 +235,12 @@ impl MessageProcessor {
                     )
                     .await;
                 record_subscription_evictions(evicted_subscriptions.len());
+                self.evict_linked_views(
+                    connection_id,
+                    signal.workspace_id.as_str(),
+                    eviction_thread_id,
+                )
+                .await;
                 self.artifact_uploads
                     .abort_connection_scope(
                         connection_id,

@@ -103,6 +103,7 @@ pub use super::link_workspace_access::Entity as LinkWorkspaceAccess;
 pub use super::linked_task_closed_request::Entity as LinkedTaskClosedRequest;
 pub use super::linked_task_origin::Entity as LinkedTaskOrigin;
 pub use super::linked_task_reference::Entity as LinkedTaskReference;
+pub use super::linked_turn::Entity as LinkedTurn;
 pub use super::mcp_audit_event::Entity as McpAuditEvent;
 pub use super::mcp_server_catalog_snapshot::Entity as McpServerCatalogSnapshot;
 pub use super::mcp_server_installation::Entity as McpServerInstallation;

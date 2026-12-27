@@ -1299,6 +1299,7 @@ async fn refresh_native_history(
         frozen_hold,
         descriptor,
         messages: mut history,
+        linked_context,
         accepted_scopes: allowed,
         source_epochs,
         expected_checkpoint,
@@ -1393,6 +1394,9 @@ async fn refresh_native_history(
             }
             history.push(message);
         }
+    }
+    if let Some(reference) = linked_context {
+        history.insert(0, reference);
     }
     request.messages = history;
     let projection = PreparedProjection {

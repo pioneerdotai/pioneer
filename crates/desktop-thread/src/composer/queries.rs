@@ -164,7 +164,12 @@ impl ComposerView {
     }
     pub(super) fn ask_runtime_unavailable(&self) -> bool {
         let domain = self.composer_domain();
-        if domain.selected_mode != pioneer_client::timeline::types::ThreadMode::Chat {
+        if self
+            .composer_input
+            .as_ref()
+            .is_some_and(|d| d.targets.saved.is_some())
+            || domain.selected_mode != pioneer_client::timeline::types::ThreadMode::Chat
+        {
             return false;
         }
         let Some(id) = domain

@@ -107,7 +107,7 @@ impl ExecutionLeaseRegistry {
         if execution_id.trim().is_empty() || execution_id != execution_id.trim() {
             bail!("execution lease requires an exact execution id");
         }
-        if context.linked_task_id().is_some() {
+        if context.is_linked() {
             return self
                 .linked_guard(
                     store,
@@ -210,7 +210,11 @@ impl ExecutionLeaseRegistry {
         current_policy_generation: u64,
     ) -> Result<ExecutionLeaseGuard> {
         if !self.leases.read().await.contains_key(execution_id)
-            && store.linked_task_turn(execution_id).await?.is_some()
+            && (store.linked_task_turn(execution_id).await?.is_some()
+                || store
+                    .linked_turn_binding(execution_id)
+                    .await?
+                    .is_some_and(|b| b.executor))
         {
             let context = ExecutionAuthorizationContext::load_for_turn(store, execution_id).await?;
             return self
@@ -354,7 +358,7 @@ impl ExecutionLeaseRegistry {
         action: ResourceAction,
         current_policy_generation: u64,
     ) -> Result<RevalidatedExecutionAuthorization> {
-        if context.linked_task_id().is_some() {
+        if context.is_linked() {
             context
                 .verify_turn_scope(store, workspace_id, thread_id, turn_id)
                 .await?;
@@ -393,7 +397,7 @@ impl ExecutionLeaseRegistry {
         action: ResourceAction,
         current_policy_generation: u64,
     ) -> Result<RevalidatedExecutionAuthorization> {
-        if context.linked_task_id().is_some() {
+        if context.is_linked() {
             return context
                 .revalidate_linked(store, action, current_policy_generation)
                 .await;

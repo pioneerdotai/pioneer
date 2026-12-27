@@ -5,6 +5,8 @@ mod agent_runtime;
 mod apps;
 mod ask;
 mod linked_catalog;
+mod linked_composer;
+mod linked_foreground;
 mod linked_tasks;
 mod turn_outputs;
 pub(crate) use apps::idle::{AppActivityHold, AppIdleSettings};

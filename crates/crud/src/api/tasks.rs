@@ -19,6 +19,7 @@ pub use crate::store::tasks::terminal::{
 pub use crate::store::tasks::webhook::TaskWebhookAdmissionSnapshot;
 pub use pioneer_crud_tasks::linked::{
     Origin as LinkedTaskOrigin, Reference as LinkedTaskReference, TaskAdmission,
+    TurnBinding as LinkedTurnBinding,
 };
 
 pub use pioneer_crud_tasks::agent_execution_binding::{

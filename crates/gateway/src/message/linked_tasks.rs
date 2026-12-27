@@ -42,7 +42,14 @@ impl TaskSource for Source {
                     .downcast_ref::<AdmissionStage>()
                     .map(|s| s.0)
                     .unwrap_or("operation");
-                tracing::warn!(stage, "linked request rejected");
+                tracing::warn!(
+                    stage,
+                    reason = err
+                        .downcast_ref::<&'static str>()
+                        .copied()
+                        .unwrap_or("unclassified"),
+                    "linked request rejected"
+                );
                 Problem::Forbidden
             })
         })
@@ -91,7 +98,7 @@ impl TaskSource for Source {
     }
 }
 
-trait Address {
+pub(super) trait Address {
     fn address(&self) -> TaskAddress;
 }
 macro_rules! address {
@@ -110,6 +117,12 @@ macro_rules! address {
 }
 address!(Origin);
 address!(Reference);
+address!(pioneer_crud::LinkedTurnBinding);
+
+pub(super) enum InteractionSource<'a> {
+    Run(&'a Origin, &'a str),
+    Turn(&'a str),
+}
 
 impl MessageProcessor {
     pub(crate) fn linked_task_changes(&self, turn: &str) -> pioneer_tasks::TaskWaitChanges {
@@ -231,6 +244,9 @@ impl MessageProcessor {
         }
         let store = &self.crud_store;
         match operation {
+            TaskOperation::Foreground(op) => {
+                return self.handle_foreground(&pairing, address, *op).await;
+            }
             TaskOperation::Create(launch) => {
                 return self.accept_linked_task(&pairing, address, *launch).await;
             }
@@ -589,6 +605,8 @@ impl MessageProcessor {
             );
             return Ok(TaskReply::Accepted(Box::new(self.linked_state(&o).await?)));
         }
+        ensure!(launch.valid_source(), "invalid linked task creator");
+        let execution_depth = launch.execution_depth().context("invalid source depth")?;
         let params = &mut launch.params;
         ensure!(
             params.executor_kind == TaskExecutorKind::Agent
@@ -613,7 +631,7 @@ impl MessageProcessor {
                 && spec.max_depth <= 10,
             "invalid delegation depth"
         );
-        spec.depth = launch.source_depth + 1;
+        spec.depth = execution_depth;
         let selection = params
             .launch
             .as_ref()
@@ -713,9 +731,11 @@ impl MessageProcessor {
             };
         let context = pioneer_tasks::TaskCreateContext {
             webhook_secret_ref,
-            actor_id: Some(launch.creator.agent_execution_id.to_string()),
-            creator_presentation_snapshot: Some(launch.creator),
-            creator_work_graph_root_execution_id: Some(launch.creator_graph_root.to_string()),
+            actor_id: Some(launch.creator_id()),
+            creator_presentation_snapshot: launch.creator,
+            creator_work_graph_root_execution_id: launch
+                .creator_graph_root
+                .map(|id| id.to_string()),
             linked_origin: Some(origin),
             resolved_launch_identity: Some(identity),
             resolved_launch_profile: Some(profile),
@@ -1210,6 +1230,7 @@ impl MessageProcessor {
     }
 
     pub(super) async fn withdraw_tasks(&self, pair: &str, grant: Option<&str>) -> Result<()> {
+        self.withdraw_foreground(pair, grant).await?;
         let mut after = String::new();
         loop {
             let page = self.crud_store.linked_task_origins(pair, &after).await?;
@@ -1254,6 +1275,7 @@ impl MessageProcessor {
     }
 
     async fn resume_linked_tasks(&self, pair: &str) -> Result<()> {
+        self.resume_foreground(pair).await?;
         let mut after = String::new();
         loop {
             let page = self.crud_store.linked_task_references(pair, &after).await?;
@@ -1270,7 +1292,9 @@ impl MessageProcessor {
                 } else {
                     if r.parent_cancel_pending {
                         let _ = self.finish_linked_cleanup(&r).await;
-                    } else if r.attached && r.remote_task_id.is_none() {
+                    } else if (r.attached || r.request_id.starts_with("composer-"))
+                        && r.remote_task_id.is_none()
+                    {
                         if let Ok(_guard) = self.linked_dispatch_lock(&r.id).await.try_lock_owned()
                         {
                             let _ = self.resolve_linked_creation(&r).await;
@@ -1286,7 +1310,7 @@ impl MessageProcessor {
                         .iter()
                         .filter_map(|((_, thread), c)| {
                             let (id, run) = route(thread)?;
-                            (id == r.id).then(|| (c.clone(), run.to_owned()))
+                            (id == r.id).then(|| (c.context.clone(), run.to_owned()))
                         })
                         .collect::<Vec<_>>();
                     for (c, run_id) in readers {
@@ -1658,6 +1682,13 @@ impl MessageProcessor {
     }
 }
 
+#[derive(Clone)]
+struct LinkedReader {
+    context: RequestContext,
+    workspace: String,
+    root: String,
+}
+
 #[derive(Default)]
 pub(super) struct Views {
     reconnected: tokio::sync::Notify,
@@ -1668,7 +1699,7 @@ pub(super) struct Views {
     // One active send per task, retaining only whether another snapshot or result is due.
     sending: tokio::sync::Mutex<std::collections::HashMap<String, Option<bool>>>,
     // These are subscriptions only. Neither side caches timeline rows.
-    readers: tokio::sync::Mutex<std::collections::HashMap<(ConnectionId, String), RequestContext>>,
+    readers: tokio::sync::Mutex<std::collections::HashMap<(ConnectionId, String), LinkedReader>>,
     runs: tokio::sync::Mutex<std::collections::HashMap<String, (String, TaskAddress, String)>>,
 }
 
@@ -1695,6 +1726,7 @@ impl MessageProcessor {
     }
 
     pub(super) async fn forward_linked_turn(&self, thread: &str, id: &str) {
+        self.publish_foreground_update(thread, id).await;
         if self.linked_views.runs.lock().await.contains_key(thread)
             && let Ok(Some((_, mut turn))) = self.crud_store.get_turn(thread, id).await
         {
@@ -1726,7 +1758,7 @@ impl MessageProcessor {
         });
     }
 
-    async fn refresh_linked_capabilities(&self, pair: &str) {
+    pub(super) async fn refresh_linked_capabilities(&self, pair: &str) {
         let Some(generation) = self
             .current_authorization_revision()
             .await
@@ -1735,8 +1767,29 @@ impl MessageProcessor {
         else {
             return;
         };
+        // The local parent also owns a target picker. Invalidate its catalogue
+        // without disclosing the peer or any of its workspaces. The new query
+        // checks publication and caller permissions before returning choices.
+        for (workspace_id, thread_id, subscribers) in
+            self.thread_manager.composer_subscriptions().await
+        {
+            let changed = AuthorizationProjectionChangedNotification {
+                policy_generation: generation,
+                change: AuthorizationChangeKind::ResourceSelector,
+                affected: AuthorizationChangeScope::Thread {
+                    thread_id,
+                    workspace_id,
+                },
+            };
+            self.send_notification_to_connections(
+                events::AUTHORIZATION_PROJECTION_CHANGED,
+                &changed,
+                subscribers,
+            )
+            .await;
+        }
         let readers = self.linked_views.readers.lock().await.clone();
-        for ((conn, thread), c) in readers {
+        for ((conn, thread), LinkedReader { context: c, .. }) in readers {
             let Some((id, _)) = route(&thread) else {
                 continue;
             };
@@ -1773,7 +1826,7 @@ impl MessageProcessor {
         c: &RequestContext,
         id: &str,
         workspace: Option<&str>,
-    ) -> Result<(String, bool)> {
+    ) -> Result<(String, bool, bool)> {
         let r = self
             .crud_store
             .linked_task_reference(id)
@@ -1783,15 +1836,18 @@ impl MessageProcessor {
         self.authorize_linked_view(c, &r, ResourceAction::AgentExecutionObserve)
             .await?;
         let links = self.gateway_links.as_ref().context("no linked gateway")?;
-        let online = links
-            .peers()
-            .await
+        let peers = links.peers().await;
+        let peer = peers
             .iter()
-            .any(|p| p.pairing == r.pairing && p.tasks);
-        Ok((r.root_thread_id, online))
+            .find(|p| p.pairing == r.pairing && p.tasks && p.compatible);
+        Ok((
+            r.root_thread_id,
+            peer.is_some(),
+            peer.is_some_and(|p| p.composer),
+        ))
     }
 
-    async fn authorize_linked_view(
+    pub(super) async fn authorize_linked_view(
         &self,
         c: &RequestContext,
         r: &Reference,
@@ -1834,7 +1890,7 @@ impl MessageProcessor {
             .await
             .iter()
             .filter(|((_, t), _)| t == &thread)
-            .map(|(_, c)| c.clone())
+            .map(|(_, c)| c.context.clone())
             .collect::<Vec<_>>();
         let mut ids = Vec::new();
         for c in readers {
@@ -1950,6 +2006,45 @@ impl MessageProcessor {
         Ok(())
     }
 
+    // Virtual run threads are not owned by ThreadManager. Their access follows
+    // the same root used by authorize_linked_view, including nested tasks.
+    pub(super) async fn evict_linked_views(
+        &self,
+        id: ConnectionId,
+        workspace: &str,
+        root: Option<&str>,
+    ) {
+        let removed = {
+            let mut readers = self.linked_views.readers.lock().await;
+            let mut removed = Vec::new();
+            readers.retain(|(connection, thread), reader| {
+                if *connection == id
+                    && reader.workspace == workspace
+                    && root.is_none_or(|root| root == reader.root)
+                {
+                    removed.push(thread.clone());
+                    return false;
+                }
+                true
+            });
+            removed
+        };
+        for thread_id in &removed {
+            self.send_notification_to_connections(
+                events::THREAD_CLOSED,
+                &ThreadClosedNotification {
+                    workspace_id: workspace.to_owned(),
+                    thread_id: thread_id.clone(),
+                },
+                vec![id],
+            )
+            .await;
+        }
+        for thread in removed {
+            self.release_linked_observation(&thread).await;
+        }
+    }
+
     pub(super) async fn close_linked_views(&self, id: ConnectionId) {
         let keys = self
             .linked_views
@@ -1966,12 +2061,30 @@ impl MessageProcessor {
     }
 
     async fn unsubscribe_linked_view(&self, key: (ConnectionId, String)) {
-        let mut readers = self.linked_views.readers.lock().await;
-        if readers.remove(&key).is_none() || readers.keys().any(|(_, t)| t == &key.1) {
+        if self
+            .linked_views
+            .readers
+            .lock()
+            .await
+            .remove(&key)
+            .is_some()
+        {
+            self.release_linked_observation(&key.1).await;
+        }
+    }
+
+    async fn release_linked_observation(&self, thread: &str) {
+        if self
+            .linked_views
+            .readers
+            .lock()
+            .await
+            .keys()
+            .any(|(_, t)| t == thread)
+        {
             return;
         }
-        drop(readers);
-        let Some((id, run)) = route(&key.1) else {
+        let Some((id, run)) = route(thread) else {
             return;
         };
         if let Ok(Some(r)) = self.crud_store.linked_task_reference(id).await {
@@ -2004,7 +2117,7 @@ impl MessageProcessor {
         ) && let Some(key) = p
             .get("request_id")
             .and_then(|v| v.as_str())
-            .filter(|s| s.starts_with("linked/"))
+            .filter(|s| s.starts_with("linked/") || s.starts_with("linked-turn/"))
         {
             match self.answer_linked_interaction(c, request, key).await {
                 Ok(reply) => {
@@ -2031,6 +2144,20 @@ impl MessageProcessor {
             return false;
         };
         let response = self.linked_view_response(c, request, thread, id, run).await;
+        if let Err(error) = &response
+            && matches!(
+                request.method.as_str(),
+                methods::TURN_START | methods::TURN_START_LINKED
+            )
+        {
+            tracing::warn!(
+                reason = error
+                    .downcast_ref::<&'static str>()
+                    .copied()
+                    .unwrap_or("unclassified"),
+                "linked continuation rejected"
+            );
+        }
         match response {
             Ok(data) => {
                 let _ = self.send_json(c.connection_id(), &data).await;
@@ -2072,6 +2199,24 @@ impl MessageProcessor {
             .linked_task_reference(id)
             .await?
             .context("missing reference")?;
+        if matches!(
+            request.method.as_str(),
+            methods::TURN_START | methods::TURN_START_LINKED
+        ) {
+            let response = self
+                .continue_linked_view(c, &r, thread, run, request.method.as_str(), p)
+                .await?;
+            return Ok(JsonRpcResponse::from_result(rid, &response)?);
+        }
+        if request.method == methods::COMPOSER_TARGETS {
+            self.authorize_linked_view(c, &r, ResourceAction::AgentTurnStart)
+                .await?;
+            let data = self
+                .composer_targets(c, &r.workspace_id, serde_json::from_value(p)?)
+                .await
+                .map_err(|_| anyhow::anyhow!("unavailable composer targets"))?;
+            return Ok(JsonRpcResponse::from_result(rid, &data)?);
+        }
         let action = if request.method == methods::TURN_CANCEL {
             ResourceAction::AgentExecutionCancel
         } else {
@@ -2125,11 +2270,14 @@ impl MessageProcessor {
         };
         let opening = matches!(op, Op::Observe { .. });
         if opening {
-            self.linked_views
-                .readers
-                .lock()
-                .await
-                .insert(key.clone(), c.clone());
+            self.linked_views.readers.lock().await.insert(
+                key.clone(),
+                LinkedReader {
+                    context: c.clone(),
+                    workspace: r.workspace_id.clone(),
+                    root: r.root_thread_id.clone(),
+                },
+            );
         }
         let reply = match self.forward_linked_task(&r, op).await {
             Ok(reply) => reply,
@@ -2140,7 +2288,13 @@ impl MessageProcessor {
                 return Err(e);
             }
         };
-        self.authorize_linked_view(c, &r, action).await?;
+        // Access can change between admission and the peer's open response.
+        if let Err(error) = self.authorize_linked_view(c, &r, action).await {
+            if opening {
+                self.unsubscribe_linked_view(key).await;
+            }
+            return Err(error);
+        }
         let workspace_id = r.workspace_id.clone();
         let thread_id = thread.to_owned();
         match reply {
@@ -2266,6 +2420,107 @@ impl<'a> ReplyScope<'a> {
 }
 
 impl MessageProcessor {
+    async fn owns_linked_interaction(
+        &self,
+        o: &Origin,
+        thread: &str,
+        turn: &str,
+        run: &str,
+    ) -> Result<bool> {
+        if let Some(t) = self
+            .crud_store
+            .get_task_run_turn_by_turn(thread, turn)
+            .await?
+        {
+            return Ok(t.task_id == o.id
+                && t.run_id == run
+                && t.status == TaskRunTurnStatus::InProgress);
+        }
+        Ok(self
+            .crud_store
+            .linked_turn_binding(turn)
+            .await?
+            .is_some_and(|b| {
+                b.history_owner
+                    && b.executor
+                    && !b.revoked
+                    && !b.settled
+                    && b.thread_id == thread
+                    && b.run_id.as_deref() == Some(run)
+                    && b.pairing == o.pairing
+                    && b.address() == o.address()
+            }))
+    }
+    pub(super) async fn linked_pending(
+        &self,
+        workspace: &str,
+        thread: &str,
+        source: InteractionSource<'_>,
+    ) -> Result<TaskReply> {
+        let mut native = vec![];
+        let mut cli = vec![];
+        let mut after = None;
+        loop {
+            let rows = self
+                .crud_store
+                .list_cli_runtime_pending_requests(
+                    pioneer_crud::CliRuntimePendingRequestListFilter {
+                        workspace_id: Some(workspace.to_owned()),
+                        thread_id: Some(thread.to_owned()),
+                        open_only: true,
+                        after,
+                        limit: Some(pioneer_crud::CLI_RUNTIME_PENDING_REQUEST_PAGE_MAX),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            after = rows
+                .last()
+                .map(|row| (row.created_at, row.request_id.clone()));
+            for row in rows {
+                let Some(turn) = row.turn_id.as_deref() else {
+                    continue;
+                };
+                let allowed = match &source {
+                    InteractionSource::Run(origin, run) => {
+                        self.owns_linked_interaction(origin, thread, turn, run)
+                            .await?
+                    }
+                    InteractionSource::Turn(exact_turn) => turn == *exact_turn,
+                };
+                if !allowed {
+                    continue;
+                }
+                if let Some(request) =
+                    super::permission_handlers::durable_native_permission_request(&row)
+                {
+                    // The delivery queue also contains accepted responses.
+                    // Only an unanswered request belongs in the UI.
+                    if row.status == pioneer_crud::CliRuntimePendingRequestStatus::Pending {
+                        native.push(TurnPermissionRequestOpenedNotification { request });
+                    }
+                } else if row.authorization_binding.is_some()
+                    && row.runtime_id != constants::runtime_ids::WORKFLOW
+                {
+                    let request = super::cli_runtime::cli_runtime_pending_request_from_record(&row);
+                    cli.push(CLIRuntimeRequestOpenedNotification {
+                        request,
+                        workspace_id: row.workspace_id,
+                        runtime_id: row.runtime_id,
+                        request_id: row.request_id,
+                        thread_id: Some(thread.into()),
+                        turn_id: row.turn_id,
+                        item_id: row.native_item_id,
+                        visible_thread_ids: vec![],
+                    });
+                }
+            }
+        }
+        Ok(TaskReply::Pending { native, cli })
+    }
     pub(super) async fn linked_interaction(
         &self,
         o: &Origin,
@@ -2275,72 +2530,9 @@ impl MessageProcessor {
         use TaskOperation as Op;
         let (run, actor, id) = match &op {
             Op::Pending { run_id } => {
-                let mut native = vec![];
-                let mut cli = vec![];
-                let mut after = None;
-                loop {
-                    let rows = self
-                        .crud_store
-                        .list_cli_runtime_pending_requests(
-                            pioneer_crud::CliRuntimePendingRequestListFilter {
-                                workspace_id: Some(o.workspace_id.clone()),
-                                thread_id: Some(thread.to_owned()),
-                                open_only: true,
-                                after,
-                                limit: Some(pioneer_crud::CLI_RUNTIME_PENDING_REQUEST_PAGE_MAX),
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
-                    if rows.is_empty() {
-                        break;
-                    }
-                    after = rows
-                        .last()
-                        .map(|row| (row.created_at, row.request_id.clone()));
-                    for row in rows {
-                        let Some(turn) = row.turn_id.as_deref() else {
-                            continue;
-                        };
-                        if !self
-                            .crud_store
-                            .get_task_run_turn_by_turn(thread, turn)
-                            .await?
-                            .is_some_and(|t| {
-                                t.task_id == o.id
-                                    && &t.run_id == run_id
-                                    && t.status == TaskRunTurnStatus::InProgress
-                            })
-                        {
-                            continue;
-                        }
-                        if let Some(request) =
-                            super::permission_handlers::durable_native_permission_request(&row)
-                        {
-                            // The delivery queue also contains accepted responses.
-                            // Only an unanswered request belongs in the UI.
-                            if row.status == pioneer_crud::CliRuntimePendingRequestStatus::Pending {
-                                native.push(TurnPermissionRequestOpenedNotification { request });
-                            }
-                        } else if row.authorization_binding.is_some()
-                            && row.runtime_id != constants::runtime_ids::WORKFLOW
-                        {
-                            let request =
-                                super::cli_runtime::cli_runtime_pending_request_from_record(&row);
-                            cli.push(CLIRuntimeRequestOpenedNotification {
-                                request,
-                                workspace_id: row.workspace_id,
-                                runtime_id: row.runtime_id,
-                                request_id: row.request_id,
-                                thread_id: Some(thread.into()),
-                                turn_id: row.turn_id,
-                                item_id: row.native_item_id,
-                                visible_thread_ids: vec![],
-                            });
-                        }
-                    }
-                }
-                return Ok(TaskReply::Pending { native, cli });
+                return self
+                    .linked_pending(&o.workspace_id, thread, InteractionSource::Run(o, run_id))
+                    .await;
             }
             Op::Permission {
                 run_id,
@@ -2364,14 +2556,8 @@ impl MessageProcessor {
             row.workspace_id == o.workspace_id
                 && row.thread_id == thread
                 && self
-                    .crud_store
-                    .get_task_run_turn_by_turn(thread, turn_id)
-                    .await?
-                    .is_some_and(|t| {
-                        t.task_id == o.id
-                            && &t.run_id == run
-                            && t.status == TaskRunTurnStatus::InProgress
-                    }),
+                    .owns_linked_interaction(o, thread, turn_id, run)
+                    .await?,
             "different task action"
         );
         let actor = actor.clone();
@@ -2396,7 +2582,11 @@ impl MessageProcessor {
                     reply.resolution,
                     TurnPermissionApprovalResolution::Cancelled
                 ) {
-                    self.stop_linked_run(o, &run, thread, turn_id).await?;
+                    if let Some(b) = self.crud_store.linked_turn_binding(turn_id).await? {
+                        self.stop_foreground(&b).await?;
+                    } else {
+                        self.stop_linked_run(o, &run, thread, turn_id).await?;
+                    }
                 }
                 Ok(TaskReply::Permission(Box::new(reply)))
             }
@@ -2407,7 +2597,11 @@ impl MessageProcessor {
                     .await
                     .map_err(|_| anyhow::anyhow!("runtime approval rejected"))?;
                 if matches!(reply.resolution, CLIRuntimeRequestResolution::Cancelled) {
-                    self.stop_linked_run(o, &run, thread, turn_id).await?;
+                    if let Some(b) = self.crud_store.linked_turn_binding(turn_id).await? {
+                        self.stop_foreground(&b).await?;
+                    } else {
+                        self.stop_linked_run(o, &run, thread, turn_id).await?;
+                    }
                 }
                 Ok(TaskReply::CliPermission(Box::new(reply)))
             }
@@ -2421,6 +2615,11 @@ impl MessageProcessor {
         request: &JsonRpcRequest,
         key: &str,
     ) -> Result<JsonRpcResponse> {
+        if let Some(route) = key.strip_prefix("linked-turn/") {
+            return self
+                .answer_foreground_interaction(c, request, route, key)
+                .await;
+        }
         let mut parts = key.splitn(4, '/');
         let (Some("linked"), Some(id), Some(run), Some(original)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -2512,6 +2711,23 @@ impl MessageProcessor {
         if self.gateway_links.is_none() {
             return Ok(());
         }
+        if let Some(turn) = self
+            .thread_manager
+            .thread_get(thread)
+            .await
+            .and_then(|t| t.turns.into_iter().last())
+            && turn.status == TurnStatus::InProgress
+            && let Some(binding) = self.crud_store.linked_turn_binding(&turn.id).await?
+            && binding.thread_id == thread
+            && binding.workspace_id == workspace
+            && binding.history_owner
+            && binding.consumer
+            && !binding.executor
+            && !binding.revoked
+            && !binding.settled
+        {
+            self.refresh_foreground_projection(&binding).await;
+        }
         let mut after = String::new();
         loop {
             let page = self
@@ -2589,14 +2805,44 @@ impl MessageProcessor {
         let Some(links) = self.gateway_links.clone() else {
             return false;
         };
-        let Ok(Some(binding)) = self
+        let (origin, run_id) = if let Ok(Some(binding)) = self
             .crud_store
             .get_task_run_turn_by_turn(thread, turn)
             .await
-        else {
-            return false;
-        };
-        let Ok(Some(origin)) = self.crud_store.linked_task_origin(&binding.task_id).await else {
+        {
+            let Ok(Some(origin)) = self.crud_store.linked_task_origin(&binding.task_id).await
+            else {
+                return false;
+            };
+            (origin, binding.run_id)
+        } else if let Ok(Some(binding)) = self.crud_store.linked_turn_binding(turn).await {
+            if !binding.executor
+                || binding.thread_id != thread
+                || binding.settled
+                || binding.revoked
+            {
+                return true;
+            }
+            if !binding.history_owner {
+                return self
+                    .forward_foreground_interaction(&binding, method, data)
+                    .await;
+            }
+            let Some(run) = binding.run_id.clone() else {
+                return true;
+            };
+            let Ok(Some(origin)) = self
+                .crud_store
+                .incoming_linked_task(&binding.pairing, &binding.request_id)
+                .await
+            else {
+                return true;
+            };
+            if origin.address() != binding.address() {
+                return true;
+            }
+            (origin, run)
+        } else {
             return false;
         };
         if origin.revoked {
@@ -2623,7 +2869,7 @@ impl MessageProcessor {
             return true;
         };
         let operation = TaskOperation::Update {
-            run_id: binding.run_id,
+            run_id,
             update: Box::new(update),
         };
         let _ = links

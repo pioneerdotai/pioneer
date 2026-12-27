@@ -184,6 +184,33 @@ impl AgentActionRuntimeBinding {
         let authority = processor
             .load_turn_execution_authorization_context(turn_id)
             .await?;
+        if let Some((thread, expected)) = authority.linked_foreground() {
+            // The peer granted execution of one Turn, never enumeration of
+            // the executor's own collaborations or creation of local threads.
+            let response = pioneer_crud::load_agent_turn_response(&database, turn_id)
+                .await?
+                .context("missing linked foreground response")?;
+            anyhow::ensure!(
+                expected == turn_id
+                    && response.execution_id == execution.id
+                    && execution.home_root_thread_id.as_deref() == Some(thread)
+                    && execution.parent_task_id.is_none()
+                    && execution.linked_task_id.is_none(),
+                "launch catalog belongs to a different linked Turn"
+            );
+            authority
+                .verify_turn_scope(
+                    &processor.crud_store,
+                    &execution.workspace_id,
+                    thread,
+                    turn_id,
+                )
+                .await?;
+            self.capabilities.clear();
+            self.options.target_options.clear();
+            self.options.thread_creation_options.clear();
+            return Ok(());
+        }
         if let Some(task_id) = authority.linked_task_id() {
             // A delegated execution has a local work graph but no local
             // collaboration from which to enumerate targets or start agents.
@@ -2728,7 +2755,30 @@ pub(crate) async fn prepare_root_agent_execution_admission(
             .access_class
         }
     };
-    if context.thread_id == home_root_thread_id {
+    if authority.linked_foreground().is_some() {
+        // A linked foreground turn has no local collaboration root. Its exact
+        // executor binding scopes this response to the existing TaskRun or its
+        // hidden execution copy. Internal threads alone confer no authority.
+        if runtime_draft_access.is_some()
+            || context.thread_id != home_root_thread_id
+            || thread.sidebar_visibility != pioneer_protocol::ThreadSidebarVisibility::Hidden
+            || !matches!(
+                thread.origin_kind,
+                pioneer_protocol::ThreadOriginKind::TaskRun
+                    | pioneer_protocol::ThreadOriginKind::System
+            )
+        {
+            anyhow::bail!("linked Agent admission differs from its execution thread");
+        }
+        authority
+            .verify_turn_scope(
+                &processor.crud_store,
+                &context.workspace_id,
+                &context.thread_id,
+                &context.turn_id,
+            )
+            .await?;
+    } else if context.thread_id == home_root_thread_id {
         if current_access_class == pioneer_crud::PersistedThreadAccessClass::Internal
             || (runtime_draft_access.is_none()
                 && processor

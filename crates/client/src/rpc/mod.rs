@@ -15,3 +15,8 @@ pub use request::{
 };
 
 pub(crate) use request::{BudgetedTransport, RequestBudget};
+
+/// Linked admission includes catalog validation and a round trip to the
+/// execution Gateway. It may consume the shared Composer budget, never extend it.
+pub(crate) const COMPOSER_ADMISSION_TIMEOUT: std::time::Duration =
+    RPC_REQUEST_TIMEOUT.saturating_mul(5);

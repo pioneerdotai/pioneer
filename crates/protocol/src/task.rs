@@ -4277,6 +4277,17 @@ pub struct TaskTurnItem {
     pub updated_at: i64,
 }
 
+impl TaskTurnItem {
+    /// A direct human launch is the only linked root. Agent delegation always
+    /// increments depth, so its cards remain in the delegating turn's Work.
+    pub fn is_linked_composer_task(&self) -> bool {
+        self.linked.is_some()
+            && self.depth == 0
+            && self.attachment == TaskAttachmentMode::Detached
+            && self.trigger_kind == TaskTriggerKind::Immediate
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

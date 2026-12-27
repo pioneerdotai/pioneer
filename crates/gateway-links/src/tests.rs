@@ -626,11 +626,13 @@ fn catalog_capability_is_optional_for_v1_peers() {
     let Frame::Identify(peer) = serde_json::from_value(v1).unwrap() else {
         panic!()
     };
+    assert!(!peer.composer);
     assert_eq!(peer.attached, 0);
     assert_eq!(peer.catalog, 0);
     assert!(!peer.catalog_pages);
     let frame = serde_json::to_value(Frame::Identify(wire::LinkIdentity {
         attached: 0,
+        composer: true,
         machine: old.clone(),
         catalog: 1,
         catalog_pages: true,

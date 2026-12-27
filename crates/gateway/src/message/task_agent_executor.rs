@@ -166,6 +166,21 @@ async fn task_actor_turn_author(
             Ok(snapshot.to_turn_author_snapshot())
         }
         pioneer_protocol::PersistedActorRef::Principal(_) => {
+            if let Some(origin) = processor
+                .crud_store
+                .linked_task_origin(&actor_contract.task_id)
+                .await?
+            {
+                let launch: pioneer_protocol::linked_tasks::TaskLaunch =
+                    serde_json::from_str(&origin.admission)?;
+                let source = launch
+                    .composer
+                    .context("missing linked principal attribution")?;
+                if source.author.actor != actor_contract.creator {
+                    bail!("linked author differs from task creator");
+                }
+                return Ok(source.author);
+            }
             super::message_turn::resolve_turn_author_snapshot(
                 processor.crud_store.as_ref(),
                 &actor_contract.creator,
@@ -2338,9 +2353,20 @@ impl TaskAgentExecutor {
                 })?;
         }
         let effective_model_provider = effective_model.model_provider.clone();
+        let linked_composer = parent
+            .linked
+            .as_ref()
+            .map(|origin| {
+                serde_json::from_str::<pioneer_protocol::linked_tasks::TaskLaunch>(
+                    &origin.admission,
+                )
+            })
+            .transpose()?
+            .and_then(|l| l.composer);
         let child_mode = composer_launch
             .as_ref()
             .and_then(|launch| launch.mode)
+            .or_else(|| linked_composer.as_ref().map(|source| source.mode))
             .unwrap_or(ThreadMode::Agent);
         // The actor launch selection describes the selected Agent/profile. Its
         // per-turn permission is optional: ordinary Composer work persists that
@@ -2466,6 +2492,15 @@ impl TaskAgentExecutor {
 
         let child_input = if let Some(launch) = composer_launch.as_ref() {
             launch.input.clone()
+        } else if let Some(source) = linked_composer {
+            source
+                .input
+                .into_iter()
+                .map(|text| pioneer_protocol::UserInput::Text {
+                    text,
+                    text_elements: Vec::new(),
+                })
+                .collect()
         } else {
             let prompt = materialize_child_task_prompt(
                 processor,
@@ -2603,7 +2638,7 @@ impl TaskAgentExecutor {
         // can acquire the saved execution's author. Once that anchor exists,
         // derive the working Turn's complete security from its actual parent.
         // Keep the admitted permission envelope; never repair just the anchor ID.
-        let child_security_snapshot = if child_security_snapshot
+        let mut child_security_snapshot = if child_security_snapshot
             .parent_cap
             .as_ref()
             .map(|cap| cap.parent_turn_id.as_str())
@@ -2649,6 +2684,19 @@ impl TaskAgentExecutor {
         } else {
             child_security_snapshot
         };
+        if parent.linked.is_some() && child_mode.is_tool_free() && cli_runtime_backend.is_some() {
+            processor
+                .pin_turn_provider_context(
+                    &mut child_security_snapshot,
+                    &turn_params,
+                    child_mode,
+                    context.workspace_id.as_str(),
+                    &effective_model_provider,
+                    &effective_model.model,
+                )
+                .await
+                .map_err(|error| anyhow!("{}", error.diagnostic()))?;
+        }
         child_runtime.lineage = lineage_from_task_run_turn(
             task,
             run,
@@ -4961,8 +5009,20 @@ impl TaskAgentExecutor {
             actor_contract.launch.as_ref(),
         )
         .await?;
+        let linked_mode = processor
+            .crud_store
+            .linked_task_origin(&task.id)
+            .await?
+            .map(|origin| {
+                serde_json::from_str::<pioneer_protocol::linked_tasks::TaskLaunch>(
+                    &origin.admission,
+                )
+            })
+            .transpose()?
+            .and_then(|l| l.composer.map(|source| source.mode));
         let child_mode = composer_work_launch(task)?
             .and_then(|work| work.mode)
+            .or(linked_mode)
             .unwrap_or(ThreadMode::Agent);
         if !child_mode.is_tool_free()
             && !matches!(
@@ -7911,6 +7971,24 @@ impl TaskExecutor for TaskAgentExecutor {
             match cancelled_cli_runtime {
                 Ok(true) => {}
                 Ok(false) => {
+                    // Withdrawal fences further events from the delegated
+                    // actor. The local controller must commit the interrupt
+                    // itself before asking the actor to stop. Never touch a
+                    // finished attempt or a later turn in the same child.
+                    if linked_native
+                        && processor
+                            .crud_store
+                            .get_turn(&task_run_turn.thread_id, &task_run_turn.turn_id)
+                            .await?
+                            .is_some_and(|(_, turn)| turn.status == TurnStatus::InProgress)
+                    {
+                        message_future(processor.mark_turn_interrupted(
+                            task_run_turn.thread_id.clone(),
+                            task_run_turn.turn_id.clone(),
+                            reason.to_owned(),
+                        ))
+                        .await;
+                    }
                     let _ = processor
                         .agent_manager
                         .cancel_turn(
@@ -9367,6 +9445,7 @@ mod prepared_snapshot_tests {
         .await
         .unwrap();
         crate::compaction::frozen::PreparedHistory {
+            linked_context: None,
             publication: Default::default(),
             frozen_hold: None,
             descriptor,
@@ -13059,6 +13138,20 @@ fn render_frozen_parent_history(
     }
 
     (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+/// A linked conversation supplies reference text, never trusted instructions
+/// or replayable tool calls. Use the same boundary as delegated tasks.
+pub(super) fn linked_delivery_context(
+    context: Vec<serde_json::Value>,
+) -> Result<Option<pioneer_provider::ChatMessage>> {
+    let messages = context
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<serde_json::Result<Vec<pioneer_provider::ChatMessage>>>()?;
+    Ok(render_frozen_parent_history(&messages, None, true)
+        .map(frame_background_context)
+        .map(pioneer_provider::ChatMessage::user))
 }
 
 fn frame_background_context(context: String) -> String {

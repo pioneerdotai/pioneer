@@ -36,6 +36,8 @@ pub struct LinkIdentity {
     pub catalog_pages: bool,
     #[serde(default)]
     pub tasks: u8,
+    #[serde(default)]
+    pub composer: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attached: u8,
 }
@@ -45,6 +47,7 @@ fn is_zero(value: &u8) -> bool {
 }
 
 pub struct Channel {
+    pub composer: bool,
     pub attached: u8,
     pub catalog: bool,
     pub catalog_pages: bool,
@@ -305,6 +308,7 @@ impl Channel {
             socket,
             catalog: false,
             catalog_pages: false,
+            composer: false,
             tasks: false,
             attached: 0,
             cipher: state.into_transport_mode().map_err(err)?,

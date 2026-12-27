@@ -1619,7 +1619,7 @@ impl ThreadManager {
         author: pioneer_protocol::TurnAuthorSnapshot,
         mentions: Vec<pioneer_protocol::TurnMention>,
     ) -> Result<CompletedMessageTurnStartOutcome> {
-        self.prepare_completed_message_turn_for_actor(Some(connection_id), params, author, mentions)
+        self.prepare_instant_turn(Some(connection_id), params, author, mentions, None)
             .await
     }
 
@@ -1632,16 +1632,29 @@ impl ThreadManager {
         params: &TurnStartParams,
         author: pioneer_protocol::TurnAuthorSnapshot,
     ) -> Result<CompletedMessageTurnStartOutcome> {
-        self.prepare_completed_message_turn_for_actor(None, params, author, Vec::new())
+        self.prepare_instant_turn(None, params, author, Vec::new(), None)
             .await
     }
 
-    async fn prepare_completed_message_turn_for_actor(
+    pub(crate) async fn prepare_linked_composer_turn(
+        &self,
+        connection_id: ConnectionId,
+        params: &TurnStartParams,
+        author: pioneer_protocol::TurnAuthorSnapshot,
+        mentions: Vec<pioneer_protocol::TurnMention>,
+        profile: pioneer_protocol::TurnPermissionProfileSnapshot,
+    ) -> Result<CompletedMessageTurnStartOutcome> {
+        self.prepare_instant_turn(Some(connection_id), params, author, mentions, Some(profile))
+            .await
+    }
+
+    async fn prepare_instant_turn(
         &self,
         connection_id: Option<ConnectionId>,
         params: &TurnStartParams,
         author: pioneer_protocol::TurnAuthorSnapshot,
         mentions: Vec<pioneer_protocol::TurnMention>,
+        linked_profile: Option<pioneer_protocol::TurnPermissionProfileSnapshot>,
     ) -> Result<CompletedMessageTurnStartOutcome> {
         let thread_id = params.thread_id.trim();
         if thread_id.is_empty() {
@@ -1666,18 +1679,27 @@ impl ThreadManager {
             bail!("turn `{turn_id}` already exists in thread `{thread_id}`");
         }
         let effective_mode = params.mode.unwrap_or(entry.thread.mode);
-        if effective_mode != ThreadMode::Message {
-            bail!("completed-on-start transition requires Message mode");
-        }
-
-        let permission_profile = pioneer_protocol::resolve_turn_permission_profile(None);
+        let (work_owner, permission_profile) = match linked_profile {
+            Some(profile)
+                if effective_mode.uses_text_model()
+                    && entry.thread.origin_kind.composer_execution_mode()
+                        == pioneer_protocol::ThreadComposerExecutionMode::DetachedTask =>
+            {
+                (pioneer_protocol::TurnWorkOwner::DetachedTask, profile)
+            }
+            None if effective_mode == ThreadMode::Message => (
+                pioneer_protocol::TurnWorkOwner::Turn,
+                pioneer_protocol::resolve_turn_permission_profile(None),
+            ),
+            _ => bail!("invalid completed-on-start transition"),
+        };
         let started_turn = Turn {
-            work_owner: Default::default(),
+            work_owner,
             id: turn_id.to_owned(),
             status: TurnStatus::InProgress,
             turn_kind: Default::default(),
             origin: Default::default(),
-            mode: ThreadMode::Message,
+            mode: effective_mode,
             author: Some(author),
             reply_to_turn_id: params.reply_to_turn_id.clone(),
             mentions,
@@ -2047,6 +2069,23 @@ impl ThreadManager {
             .subscription_incarnations
             .get(&connection)
             .cloned()
+    }
+
+    /// Snapshot subscriptions without holding the registry lock during delivery.
+    pub(crate) async fn composer_subscriptions(&self) -> Vec<(String, String, Vec<ConnectionId>)> {
+        let state = self.state.read().await;
+        state
+            .threads
+            .values()
+            .filter(|entry| !entry.subscribers.is_empty())
+            .map(|entry| {
+                (
+                    entry.thread.workspace_id.clone(),
+                    entry.thread.id.clone(),
+                    entry.subscribers.keys().copied().collect(),
+                )
+            })
+            .collect()
     }
 
     pub async fn subscribed_connection_ids(&self, thread_id: &str) -> Vec<ConnectionId> {

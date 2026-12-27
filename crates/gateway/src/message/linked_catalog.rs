@@ -131,6 +131,7 @@ impl MessageProcessor {
                             .await
                             .map_err(|_| Problem::Storage)?;
                     }
+                    self.refresh_linked_capabilities(&peer.pairing).await;
                     Ok(Reply::AccessChanged {
                         grant: grant.is_none().then_some(id),
                     })
@@ -397,5 +398,207 @@ impl MessageProcessor {
         }
         links.peer(&peer.revision).await?;
         Ok(value)
+    }
+}
+
+impl MessageProcessor {
+    pub(super) async fn reply_composer_targets(
+        &self,
+        c: &super::RequestContext,
+        request: super::JsonRpcRequest,
+        workspace: &str,
+    ) {
+        let result = match serde_json::from_value(request.params.unwrap_or_default()) {
+            Ok(params) => self.composer_targets(c, workspace, params).await,
+            Err(_) => Err(Problem::Forbidden),
+        };
+        match result {
+            Ok(data) => {
+                if let Ok(reply) = super::JsonRpcResponse::from_result(request.id, &data) {
+                    let _ = self.send_json(c.connection_id(), &reply).await;
+                }
+            }
+            Err(_) => {
+                self.send_error(
+                    c.connection_id(),
+                    crate::authorization::AuthorizationExternalError::NotFound.response(request.id),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Discovery never grants execution. Both the grant and the selected model
+    /// are checked again at admission, independently of the picker cache.
+    pub(super) async fn composer_targets(
+        &self,
+        c: &super::RequestContext,
+        local: &str,
+        query: pioneer_protocol::linked_tasks::ComposerTargetsParams,
+    ) -> Result<pioneer_protocol::linked_tasks::ComposerTargets> {
+        use crate::authorization::{ActionGateDecision, AuthorizationService};
+        use pioneer_protocol::linked_tasks::{ComposerExecutor, ComposerGateway, ComposerTargets};
+        let mut output = ComposerTargets::default();
+        let Some(links) = &self.gateway_links else {
+            return Ok(output);
+        };
+        let peers = links.peers().await;
+        if peers.is_empty() {
+            return Ok(output);
+        }
+        let visible = self
+            .crud_store
+            .consuming_pairs(local)
+            .await
+            .map_err(|_| Problem::Storage)?;
+        let view = if let Some((key, _)) = super::linked_tasks::route(&query.thread_id) {
+            let r = self
+                .crud_store
+                .linked_task_reference(key)
+                .await
+                .map_err(|_| Problem::Storage)?
+                .filter(|r| !r.revoked && r.workspace_id == local)
+                .ok_or(Problem::Forbidden)?;
+            self.authorize_linked_view(c, &r, ResourceAction::AgentTurnStart)
+                .await
+                .map_err(|_| Problem::Forbidden)?;
+            Some(r)
+        } else {
+            None
+        };
+        let visible = visible
+            .into_iter()
+            .filter(|pair| view.as_ref().is_none_or(|r| &r.pairing == pair))
+            .collect::<std::collections::HashSet<_>>();
+        output.gateways = peers
+            .iter()
+            .filter(|p| visible.contains(&p.pairing))
+            .map(|p| ComposerGateway {
+                machine: p.machine.clone(),
+                status: p.status,
+                supported: p.status == Status::Online && p.composer && p.compatible && p.tasks,
+            })
+            .collect();
+        let Some(id) = query.gateway_id else {
+            return Ok(output);
+        };
+        let peer = peers
+            .into_iter()
+            .find(|p| {
+                p.machine.id == id
+                    && visible.contains(&p.pairing)
+                    && p.status == Status::Online
+                    && p.composer
+                    && p.compatible
+                    && p.tasks
+            })
+            .ok_or(Problem::Forbidden)?;
+        let grants = self.grants(&peer.pairing, Some(local)).await?;
+        let spaces = publications(links, &peer).await?;
+        output.workspaces = spaces
+            .into_iter()
+            .filter(|s| {
+                view.as_ref().is_none_or(|r| r.publication == s.id)
+                    && grants.iter().any(|g| g.remote.as_ref() == Some(&s.id))
+            })
+            .collect();
+        if let Some(publication) = query.publication_id {
+            if !output.workspaces.iter().any(|s| s.id == publication) {
+                return Err(Problem::Forbidden);
+            }
+            let Catalog::Agents(agents) = links
+                .read_catalog(
+                    &peer,
+                    Query::Agents {
+                        publication: publication.clone(),
+                    },
+                )
+                .await?
+            else {
+                return Err(Problem::Incompatible);
+            };
+            let policy = AuthorizationService::new();
+            let kind = c.principal().kind;
+            let role = c.role_key();
+            for agent in agents {
+                let cli = match agent.source_kind {
+                    AgentIdentitySourceKind::NativeAgent => false,
+                    AgentIdentitySourceKind::CliRuntimeInstance => true,
+                    AgentIdentitySourceKind::Ephemeral => continue,
+                };
+                let action = if cli {
+                    ResourceAction::CliRuntimeUse
+                } else {
+                    ResourceAction::ProviderUse
+                };
+                if matches!(
+                    policy.authorize_action(kind, role, action),
+                    ActionGateDecision::Deny { .. }
+                ) {
+                    continue;
+                }
+                let Catalog::Models(models) = links
+                    .read_catalog(
+                        &peer,
+                        Query::Models {
+                            publication: publication.clone(),
+                            identity: agent.identity_id.clone(),
+                        },
+                    )
+                    .await?
+                else {
+                    return Err(Problem::Incompatible);
+                };
+                for mut executor in models {
+                    if executor.unavailable_reason.is_some()
+                        || executor.backend
+                            != if cli {
+                                AgentToolBackendKind::Cli
+                            } else {
+                                AgentToolBackendKind::Api
+                            }
+                    {
+                        continue;
+                    }
+                    let provider = &executor.provider_id;
+                    if cli {
+                        let Some(runtime) = provider.strip_prefix("cli_runtime:") else {
+                            continue;
+                        };
+                        if !policy.cli_runtime_allowed(kind, role, runtime) {
+                            continue;
+                        }
+                        executor
+                            .models
+                            .retain(|m| policy.cli_model_allowed(kind, role, runtime, &m.id));
+                    } else {
+                        if !policy.provider_allowed(kind, role, provider) {
+                            continue;
+                        }
+                        executor
+                            .models
+                            .retain(|m| policy.provider_model_allowed(kind, role, provider, &m.id));
+                    }
+                    if executor.models.is_empty() {
+                        continue;
+                    }
+                    executor.default_model_id = None;
+                    output.executors.push(ComposerExecutor {
+                        identity: agent.identity_id.clone(),
+                        name: agent.display_name.clone(),
+                        executor,
+                    });
+                }
+            }
+        }
+        let after = self.grants(&peer.pairing, Some(local)).await?;
+        if grants
+            .iter()
+            .any(|g| g.remote.is_some() && !after.contains(g))
+        {
+            return Err(Problem::Forbidden);
+        }
+        links.peer(&peer.revision).await?;
+        Ok(output)
     }
 }

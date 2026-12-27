@@ -1,0 +1,519 @@
+//! A draft-local execution destination. No transport, active workspace, or
+//! provider preference is changed by browsing or saving a destination.
+use super::{
+    model_selection::ModelSelectorSelection,
+    state_machine::ComposerDomainState,
+    store::{DraftId, composer_target_thread},
+};
+use crate::core::{ClientCore, ClientTransition};
+use pioneer_protocol::{
+    AgentIdentityId, constants::methods, gateway_links::Space, linked_tasks::*,
+};
+
+#[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TargetAction {
+    Refresh,
+    Open,
+    Gateway { gateway_id: Option<String> },
+    Workspace { publication_id: String },
+    Save,
+    Cancel,
+}
+#[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct Destination {
+    pub target: LinkedTaskTarget,
+    pub identity: AgentIdentityId,
+    pub provider: String,
+    pub model: String,
+    pub label: String,
+    pub effort: Option<String>,
+}
+#[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SavedTarget {
+    pub gateway_name: String,
+    pub workspace_name: String,
+    pub pair: LinkedTaskTarget,
+    pub executors: Vec<ComposerExecutor>,
+    pub destination: Option<Destination>,
+}
+#[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct TargetState {
+    pub active_name: String,
+    pub active_address: String,
+    pub active_workspace: String,
+    pub gateways: Vec<ComposerGateway>,
+    pub saved: Option<SavedTarget>,
+    pub editing: bool,
+    pub gateway: Option<String>,
+    pub workspace: Option<String>,
+    pub spaces: Vec<Space>,
+    pub executors: Vec<ComposerExecutor>,
+    pub loading: bool,
+    pub failed: bool,
+    pub generation: u64,
+}
+pub(super) fn provider_key(e: &ComposerExecutor) -> String {
+    format!("{}/{}", e.identity, e.executor.provider_id)
+}
+impl TargetState {
+    pub fn can_save(&self) -> bool {
+        self.editing
+            && !self.loading
+            && !self.failed
+            && (self.gateway.is_none() || (self.workspace.is_some() && !self.executors.is_empty()))
+    }
+    pub(super) fn reset(&mut self) {
+        *self = Self {
+            active_name: std::mem::take(&mut self.active_name),
+            active_address: std::mem::take(&mut self.active_address),
+            active_workspace: std::mem::take(&mut self.active_workspace),
+            gateways: std::mem::take(&mut self.gateways),
+            generation: self.generation.wrapping_add(1),
+            ..Default::default()
+        };
+    }
+    pub(super) fn invalidate(&mut self) {
+        self.gateways.clear();
+        self.cancel();
+        if let Some(saved) = &mut self.saved {
+            saved.executors.clear();
+            saved.destination = None;
+        }
+    }
+    fn cancel(&mut self) {
+        let saved = self.saved.take();
+        self.reset();
+        self.saved = saved;
+    }
+    pub fn ready(&self, d: &ComposerDomainState) -> bool {
+        self.saved
+            .as_ref()
+            .and_then(|s| s.destination.as_ref())
+            .is_some()
+            && d.selected_mode.uses_text_model()
+            && d.attachments.is_empty()
+            && d.capabilities.is_empty()
+            && d.skill_selections.is_empty()
+            && d.selected_mentions.is_empty()
+            && !d.has_workflow_target()
+    }
+    pub(super) fn apply_model(&mut self, selection: ModelSelectorSelection) -> bool {
+        let Some(saved) = &mut self.saved else {
+            return false;
+        };
+        let Some(executor) = saved
+            .executors
+            .iter()
+            .find(|e| Some(provider_key(e)) == selection.provider)
+        else {
+            return false;
+        };
+        let Some(model) = executor
+            .executor
+            .models
+            .iter()
+            .find(|m| Some(&m.id) == selection.model.as_ref())
+        else {
+            return false;
+        };
+        saved.destination = Some(Destination {
+            target: saved.pair.clone(),
+            identity: executor.identity.clone(),
+            provider: executor.executor.provider_id.clone(),
+            model: model.id.clone(),
+            label: model.display_name.clone(),
+            effort: selection.selected_reasoning_effort,
+        });
+        true
+    }
+    fn save(&mut self, d: &ComposerDomainState) -> bool {
+        if !self.can_save() {
+            return false;
+        }
+        if let Some(id) = &self.gateway {
+            let Some(gateway) = self
+                .gateways
+                .iter()
+                .find(|g| g.machine.id == *id && g.supported)
+            else {
+                return false;
+            };
+            let Some(space) = self
+                .spaces
+                .iter()
+                .find(|s| Some(&s.id) == self.workspace.as_ref())
+            else {
+                return false;
+            };
+            let pair = LinkedTaskTarget {
+                gateway_id: id.clone(),
+                publication_id: space.id.clone(),
+            };
+            let previous = self
+                .saved
+                .as_ref()
+                .filter(|s| s.pair == pair)
+                .and_then(|s| s.destination.as_ref());
+            let provider = previous
+                .map(|v| &v.provider)
+                .or(d.selected_provider.as_ref());
+            let model = previous.map(|v| &v.model).or(d.selected_model.as_ref());
+            let effort = previous
+                .map(|v| &v.effort)
+                .unwrap_or(&d.selected_reasoning_effort);
+            let mut matches = self
+                .executors
+                .iter()
+                .filter(|e| {
+                    Some(&e.executor.provider_id) == provider
+                        && previous.is_none_or(|v| v.identity == e.identity)
+                })
+                .flat_map(|e| e.executor.models.iter().map(move |m| (e, m)))
+                .filter(|(_, m)| {
+                    Some(&m.id) == model
+                        && effort.as_ref().is_none_or(|effort| {
+                            m.reasoning
+                                .as_ref()
+                                .is_some_and(|r| r.effort_options.contains(effort))
+                        })
+                });
+            let destination = matches
+                .next()
+                .filter(|_| matches.next().is_none())
+                .map(|(e, m)| Destination {
+                    target: pair.clone(),
+                    identity: e.identity.clone(),
+                    provider: e.executor.provider_id.clone(),
+                    model: m.id.clone(),
+                    label: m.display_name.clone(),
+                    effort: effort.clone(),
+                });
+            self.saved = Some(SavedTarget {
+                gateway_name: gateway.machine.name.clone(),
+                workspace_name: space.name.clone(),
+                pair,
+                executors: std::mem::take(&mut self.executors),
+                destination,
+            });
+        } else {
+            self.saved = None;
+        }
+        self.cancel();
+        true
+    }
+}
+#[derive(Clone)]
+pub(super) struct TargetWork {
+    thread: String,
+    draft: DraftId,
+    generation: u64,
+    auth: (u64, Option<u64>),
+    params: ComposerTargetsParams,
+}
+impl ClientCore {
+    pub(crate) fn refresh_composer_targets(&self, thread: Option<&str>) {
+        let active = {
+            let store = self.composer_store.lock().expect("composer store poisoned");
+            store
+                .drafts
+                .iter()
+                .filter(|(key, d)| {
+                    !store.suspended.contains(*key)
+                        && !d.targets.editing
+                        && thread.is_none_or(|id| composer_target_thread(key) == id)
+                })
+                .map(|(key, d)| (key.clone(), d.draft_id()))
+                .collect::<Vec<_>>()
+        };
+        for (key, draft) in active {
+            self.choose_composer_target(&key, draft, TargetAction::Refresh);
+        }
+    }
+
+    pub(super) fn choose_composer_target(
+        &self,
+        thread: &str,
+        draft: DraftId,
+        action: TargetAction,
+    ) -> ClientTransition {
+        let auth = self.current_auth_ticket();
+        let endpoint = self.active_gateway_endpoint();
+        let workspace = self
+            .thread_coordinator_snapshot(composer_target_thread(thread))
+            .and_then(|c| {
+                self.workspace_catalog()
+                    .workspaces()
+                    .iter()
+                    .find(|w| w.id == c.workspace_id)
+                    .map(|w| w.name.clone())
+            });
+        let mut store = self.composer_store.lock().expect("composer store poisoned");
+        let Some(current) = store
+            .drafts
+            .get(thread)
+            .filter(|p| p.draft_id() == draft)
+            .cloned()
+        else {
+            return self.reject_intent();
+        };
+        if self.is_stopped()
+            || store.suspended.contains(thread)
+            || current.operation().is_some_and(|o| o.pending())
+            || store.model_pickers.get(thread).is_some_and(|p| !p.closed)
+        {
+            return self.reject_intent();
+        }
+        let mut next = (*current).clone();
+        let t = &mut next.targets;
+        if let Some(endpoint) = endpoint {
+            t.active_name = endpoint.name;
+            t.active_address = endpoint.gateway_base_url.as_str().to_owned();
+        }
+        if let Some(name) = workspace {
+            t.active_workspace = name;
+        }
+        let query = match action {
+            TargetAction::Refresh if !t.editing => true,
+            TargetAction::Open => {
+                t.cancel();
+                t.editing = true;
+                t.gateway = t.saved.as_ref().map(|s| s.pair.gateway_id.clone());
+                t.workspace = t.saved.as_ref().map(|s| s.pair.publication_id.clone());
+                true
+            }
+            TargetAction::Gateway { gateway_id } if t.editing => {
+                if let Some(id) = &gateway_id
+                    && !t
+                        .gateways
+                        .iter()
+                        .any(|g| g.machine.id == *id && g.supported)
+                {
+                    return self.reject_intent();
+                }
+                t.gateway = gateway_id;
+                t.workspace = None;
+                t.spaces.clear();
+                t.executors.clear();
+                t.gateway.is_some()
+            }
+            TargetAction::Workspace { publication_id }
+                if t.editing && t.spaces.iter().any(|s| s.id == publication_id) =>
+            {
+                t.workspace = Some(publication_id);
+                t.executors.clear();
+                true
+            }
+            TargetAction::Cancel => {
+                t.cancel();
+                false
+            }
+            TargetAction::Save if t.save(current.domain()) => false,
+            _ => return self.reject_intent(),
+        };
+        t.generation = t.generation.wrapping_add(1);
+        t.failed = false;
+        t.loading = query;
+        let work = TargetWork {
+            thread: thread.into(),
+            draft,
+            generation: t.generation,
+            auth,
+            params: ComposerTargetsParams {
+                thread_id: composer_target_thread(thread).into(),
+                gateway_id: t.gateway.clone(),
+                publication_id: t.workspace.clone(),
+            },
+        };
+        let transition = self.publish_composer_model_display(&mut store, next);
+        drop(store);
+        if query && !self.enqueue_target(work.clone()) {
+            self.finish_target(work, None)
+        }
+        transition
+    }
+    pub(super) fn load_target(&self, work: TargetWork) {
+        if self.current_auth_ticket() != work.auth
+            || self.composer_snapshot(&work.thread).is_none_or(|d| {
+                d.draft_id() != work.draft || d.targets.generation != work.generation
+            })
+        {
+            return;
+        }
+        let sender = self.transport_runtime().ws_command_sender();
+        let result = sender.current_gateway_http_access().ok().and_then(|a| {
+            crate::rpc::send_json_rpc_request_typed(
+                &sender.requests_for_connection(a.generation),
+                methods::COMPOSER_TARGETS,
+                &work.params,
+                std::time::Duration::from_secs(15),
+            )
+            .ok()
+        });
+        self.finish_target(work, result);
+    }
+    fn finish_target(&self, work: TargetWork, result: Option<ComposerTargets>) {
+        if self.is_stopped() || self.current_auth_ticket() != work.auth {
+            return;
+        }
+        let mut store = self.composer_store.lock().expect("composer store poisoned");
+        let Some(current) = store
+            .drafts
+            .get(&work.thread)
+            .filter(|p| {
+                p.draft_id() == work.draft
+                    && p.targets.generation == work.generation
+                    && p.targets.loading
+            })
+            .cloned()
+        else {
+            return;
+        };
+        let mut next = (*current).clone();
+        let t = &mut next.targets;
+        t.loading = false;
+        let mut follow = None;
+        if let Some(data) = result {
+            if !t.editing
+                && let Some(saved) = &mut t.saved
+                && !data
+                    .gateways
+                    .iter()
+                    .any(|g| g.machine.id == saved.pair.gateway_id && g.supported)
+            {
+                saved.executors.clear();
+                saved.destination = None;
+            }
+            t.gateways = data.gateways;
+            t.spaces = data.workspaces;
+            t.executors = data.executors;
+            if t.gateway.is_some() && t.workspace.is_none() && t.spaces.len() == 1 {
+                follow = Some(t.spaces[0].id.clone());
+            }
+            t.failed = t.workspace.is_some() && t.executors.is_empty();
+        } else {
+            t.failed = true;
+        }
+        self.publish_composer_model_display(&mut store, next);
+        drop(store);
+        if let Some(publication_id) = follow {
+            self.choose_composer_target(
+                &work.thread,
+                work.draft,
+                TargetAction::Workspace { publication_id },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pioneer_protocol::{
+        AgentToolBackendKind, AgentToolExecutorModels, AgentToolModelOption,
+        gateway_links::{Machine, Status},
+    };
+
+    fn editing() -> TargetState {
+        TargetState {
+            active_name: "source".into(),
+            active_workspace: "source-workspace".into(),
+            editing: true,
+            gateways: vec![ComposerGateway {
+                machine: Machine {
+                    id: "remote".into(),
+                    name: "remote".into(),
+                    os: "macOS".into(),
+                },
+                status: Status::Online,
+                supported: true,
+            }],
+            gateway: Some("remote".into()),
+            workspace: Some("publication".into()),
+            spaces: vec![Space {
+                id: "publication".into(),
+                name: "published".into(),
+            }],
+            executors: vec![ComposerExecutor {
+                identity: AgentIdentityId::new("A0000000000000000000A").unwrap(),
+                name: "agent".into(),
+                executor: AgentToolExecutorModels {
+                    provider_id: "api".into(),
+                    display_name: "API".into(),
+                    backend: AgentToolBackendKind::Api,
+                    models: vec![AgentToolModelOption {
+                        id: "model".into(),
+                        display_name: "Model".into(),
+                        reasoning: None,
+                    }],
+                    default_model_id: None,
+                    unavailable_reason: None,
+                },
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn destination_is_bound_to_one_draft_and_preserves_the_active_gateway() {
+        let mut target = editing();
+        let d = ComposerDomainState {
+            selected_provider: Some("api".into()),
+            selected_model: Some("model".into()),
+            ..Default::default()
+        };
+        assert!(target.save(&d));
+        let saved = target.saved.clone().unwrap();
+        assert_eq!(
+            saved.destination.as_ref().unwrap().target.publication_id,
+            "publication"
+        );
+        target.editing = true;
+        target.cancel();
+        assert_eq!(target.saved.as_ref(), Some(&saved));
+        target.reset();
+        assert!(target.saved.is_none());
+        assert_eq!(target.active_name, "source");
+        assert_eq!(target.active_workspace, "source-workspace");
+        assert_eq!(d.selected_model.as_deref(), Some("model"));
+    }
+
+    #[test]
+    fn unknown_effort_and_ambiguous_identity_require_an_explicit_remote_choice() {
+        let mut d = ComposerDomainState {
+            selected_provider: Some("api".into()),
+            selected_model: Some("model".into()),
+            selected_reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let mut target = editing();
+        assert!(target.save(&d));
+        assert!(target.saved.unwrap().destination.is_none());
+        d.selected_reasoning_effort = None;
+        let mut target = editing();
+        let mut duplicate = target.executors[0].clone();
+        duplicate.identity = AgentIdentityId::new("A0000000000000000000B").unwrap();
+        target.executors.push(duplicate);
+        assert!(target.save(&d));
+        assert!(target.saved.unwrap().destination.is_none());
+    }
+
+    #[test]
+    fn incomplete_or_retired_catalog_never_turns_into_a_local_send() {
+        let mut target = editing();
+        target.workspace = None;
+        assert!(!target.can_save());
+        target.workspace = Some("withdrawn".into());
+        assert!(!target.save(&ComposerDomainState::default()));
+        let mut target = editing();
+        assert!(target.save(&ComposerDomainState::default()));
+        target.invalidate();
+        assert!(target.saved.is_some());
+        assert!(!target.ready(&ComposerDomainState::default()));
+        assert!(target.gateways.is_empty());
+    }
+}

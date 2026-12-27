@@ -944,6 +944,9 @@ pub(crate) async fn acquire_history_json(
 }
 
 pub(crate) struct PreparedHistory {
+    /// Reference text from the peer's immutable admission. It has no local
+    /// source IDs and must never enter this Gateway's checkpoint manifest.
+    pub(crate) linked_context: Option<ChatMessage>,
     pub(crate) publication: pioneer_crud::compaction::HistoryPublication,
     pub(crate) frozen_hold: Option<pioneer_crud::FrozenReadHold>,
     pub(crate) descriptor: FrozenHistoryRef,
@@ -1559,6 +1562,7 @@ pub(crate) async fn prepare_runtime_history_for_execution(
         )
         .await?;
     let mut prepared = PreparedHistory {
+        linked_context: None,
         publication: Default::default(),
         frozen_hold,
         descriptor: serde_json::from_str(&snapshot.history_json)?,
@@ -4272,6 +4276,7 @@ async fn capture_with_imports_prepared_using_renderer(
             };
             if let Some(frozen_hold) = frozen_hold {
                 return Ok(PreparedHistory {
+                    linked_context: None,
                     publication: Default::default(),
                     frozen_hold: Some(frozen_hold),
                     descriptor,
@@ -4375,6 +4380,7 @@ async fn capture_with_imports_prepared_using_renderer(
                 .compaction_finish_frozen_history_held(workspace, owner_thread, &descriptor)
                 .await?;
             Ok(PreparedHistory {
+                linked_context: None,
                 publication: Default::default(),
                 frozen_hold: Some(frozen_hold),
                 descriptor,
@@ -5049,7 +5055,7 @@ fn accepted_reference_source_turn(reference: &FrozenMessageRef) -> Option<String
     accepted_source_turn(reference.sources.iter().map(|source| source.scope.as_str()))
 }
 
-fn accepted_provenance_source_turn(origin: &MessageProvenance) -> Option<String> {
+pub(crate) fn accepted_provenance_source_turn(origin: &MessageProvenance) -> Option<String> {
     accepted_source_turn(origin.sources.iter().map(|source| source.scope.as_str()))
 }
 

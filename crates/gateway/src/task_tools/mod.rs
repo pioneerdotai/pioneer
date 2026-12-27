@@ -2343,22 +2343,7 @@ impl TaskToolHandler {
             )
             .await
             .map_err(task_runtime_tool_error)?;
-        // Only carry the selected conversation text and tool exchanges. Runtime
-        // replay state, inline files and app-specific context stay at the source.
-        let context = history
-            .messages
-            .into_iter()
-            .map(|mut message| {
-                message
-                    .content_parts
-                    .retain(|p| matches!(p, pioneer_provider::MessageContentPart::Text { .. }));
-                message.provenance = None;
-                message.application_context = None;
-                message.provider_replay_state = None;
-                message.reasoning_content = None;
-                serde_json::to_value(message)
-            })
-            .collect::<serde_json::Result<Vec<_>>>()
+        let context = linked_history(history.messages)
             .map_err(|_| ToolError::internal("Cannot encode Task context"))?;
         let source_permissions = store
             .get_turn_execution_security_snapshot(&self.context.turn_id)
@@ -2375,8 +2360,9 @@ impl TaskToolHandler {
         params.created_by_turn_id = None;
         params.delivery_policy = None;
         let launch = TaskLaunch {
-            creator,
-            creator_graph_root,
+            creator: Some(creator),
+            composer: None,
+            creator_graph_root: Some(creator_graph_root),
             params,
             source_depth,
             context,
@@ -10371,4 +10357,24 @@ mod tests {
             assert_eq!(owner_id.as_deref(), expected_owner, "{expect_message}");
         }
     }
+}
+
+pub(crate) fn linked_history(
+    messages: Vec<pioneer_provider::ChatMessage>,
+) -> serde_json::Result<Vec<serde_json::Value>> {
+    // Only carry the selected conversation text and tool exchanges. Runtime
+    // replay state, inline files and app-specific context stay at the source.
+    messages
+        .into_iter()
+        .map(|mut message| {
+            message
+                .content_parts
+                .retain(|p| matches!(p, pioneer_provider::MessageContentPart::Text { .. }));
+            message.provenance = None;
+            message.application_context = None;
+            message.provider_replay_state = None;
+            message.reasoning_content = None;
+            serde_json::to_value(message)
+        })
+        .collect::<serde_json::Result<Vec<_>>>()
 }

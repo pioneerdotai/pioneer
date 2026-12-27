@@ -388,7 +388,6 @@ impl TurnStartFailure {
         self.public_code
     }
 
-    #[cfg(test)]
     pub(super) fn diagnostic(&self) -> &str {
         self.diagnostic.as_str()
     }
@@ -808,7 +807,16 @@ async fn persist_admitted_turn_start(
     if authorization_context.workspace_id() != materialization.thread.workspace_id {
         anyhow::bail!("execution authority envelope differs from materialized Turn workspace");
     }
-    if let Some(task_id) = authorization_context.linked_task_id() {
+    if authorization_context.linked_foreground().is_some() {
+        authorization_context
+            .verify_turn_scope(
+                crud_store,
+                &materialization.thread.workspace_id,
+                &materialization.thread.id,
+                &materialization.turn.id,
+            )
+            .await?;
+    } else if let Some(task_id) = authorization_context.linked_task_id() {
         // The executor owns this TaskRunTurn. Its initiating thread lives on the peer.
         let binding = crud_store
             .get_task_run_turn_by_turn(&materialization.thread.id, &materialization.turn.id)
@@ -2572,6 +2580,90 @@ impl MessageProcessor {
             .await;
     }
 
+    pub(super) fn composer_task_params(
+        thread: &pioneer_protocol::Thread,
+        launch: &TurnStartParams,
+        model: &str,
+        task_model_provider: &str,
+        permission_profile: &pioneer_protocol::TurnPermissionProfileSnapshot,
+        security_snapshot: &pioneer_protocol::TurnExecutionSecuritySnapshot,
+    ) -> pioneer_protocol::TaskCreateParams {
+        let first_text = first_user_text(launch.input.as_slice());
+        let title = first_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Composer task")
+            .chars()
+            .take(96)
+            .collect::<String>();
+        // Keep the full request only in Composer launch. The goals describe
+        // the work; the child executes launch.input, including on recovery.
+        pioneer_protocol::TaskCreateParams {
+            workspace_id: thread.workspace_id.clone(),
+            owner_kind: pioneer_protocol::TaskOwnerKind::Thread,
+            owner_id: Some(thread.id.clone()),
+            created_by_thread_id: Some(thread.id.clone()),
+            created_by_turn_id: Some(launch.turn_id.clone()),
+            parent_task_id: None,
+            executor_kind: pioneer_protocol::TaskExecutorKind::Agent,
+            title: title.clone(),
+            goal: title.clone(),
+            priority: 0,
+            trigger: pioneer_protocol::TaskTriggerInput {
+                spec: pioneer_protocol::TaskTriggerSpec::Immediate,
+            },
+            launch: None,
+            agent_spec: Some(pioneer_protocol::TaskAgentSpecInput {
+                agent_role: thread.agent_role.clone(),
+                agent_nickname: thread.agent_nickname.clone(),
+                model: Some(model.to_owned()),
+                model_provider: Some(task_model_provider.to_owned()),
+                prompt: pioneer_protocol::TaskAgentPrompt {
+                    goal: title,
+                    instructions: Vec::new(),
+                    input: None,
+                    output_instructions: None,
+                },
+                context_policy: None,
+                tool_policy: None,
+                permission_cap: Some(pioneer_protocol::task_permission_cap_from_snapshot(
+                    permission_profile,
+                )),
+                security_cap: Some(crate::turn_security::task_security_cap_from_snapshot(
+                    security_snapshot,
+                )),
+                result_contract: None,
+                review_policy: None,
+                depth: 0,
+                max_depth: 3,
+            }),
+            lifecycle_policy: Some(pioneer_protocol::TaskLifecyclePolicy {
+                attachment: pioneer_protocol::TaskAttachmentMode::Detached,
+                on_parent_cancel: pioneer_protocol::TaskParentTerminalAction::KeepRunning,
+                on_parent_failure: pioneer_protocol::TaskParentTerminalAction::KeepRunning,
+                completion: pioneer_protocol::TaskCompletionBehavior::CompleteOnTerminalRun,
+            }),
+            delivery_policy: Some(pioneer_protocol::TaskDeliveryPolicy {
+                mode: pioneer_protocol::TaskDeliveryMode::Thread,
+                thread_target: Some(pioneer_protocol::TaskDeliveryThreadTarget::OriginThread),
+                thread_id: Some(thread.id.clone()),
+                webhook_url: None,
+                include_result: true,
+                format: pioneer_protocol::TaskDeliveryFormat::FullResult,
+            }),
+            retry_policy: None,
+            timeout_policy: None,
+            concurrency_policy: None,
+            metadata: Some(pioneer_protocol::TaskMetadata {
+                labels: vec!["composer".to_owned()],
+                data: None,
+                finish_request: None,
+                composer_work: Some(pioneer_protocol::TaskComposerWork::v1(launch.clone())),
+            }),
+        }
+    }
+
     fn prepare_composer_detached_task<'a>(
         &'a self,
         thread: &'a pioneer_protocol::Thread,
@@ -2581,82 +2673,15 @@ impl MessageProcessor {
         agent: Option<&'a DetachedAgentThreadAdmission>,
     ) -> MessageFuture<'a, Result<ComposerDetachedTaskPlan, TurnStartFailure>> {
         message_future(async move {
-            let first_text = first_user_text(launch.input.as_slice());
-            let title = first_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .unwrap_or("Composer task")
-                .chars()
-                .take(96)
-                .collect::<String>();
-            let permission_profile = outcome.materialization.turn.permission_profile.clone();
             let task_model_provider = outcome.materialization.thread.model_provider.clone();
-            // Keep the full request only in Composer launch. The goals describe
-            // the work; the child executes launch.input, including on recovery.
-            let mut task_params = pioneer_protocol::TaskCreateParams {
-                workspace_id: thread.workspace_id.clone(),
-                owner_kind: pioneer_protocol::TaskOwnerKind::Thread,
-                owner_id: Some(thread.id.clone()),
-                created_by_thread_id: Some(thread.id.clone()),
-                created_by_turn_id: Some(launch.turn_id.clone()),
-                parent_task_id: None,
-                executor_kind: pioneer_protocol::TaskExecutorKind::Agent,
-                title: title.clone(),
-                goal: title.clone(),
-                priority: 0,
-                trigger: pioneer_protocol::TaskTriggerInput {
-                    spec: pioneer_protocol::TaskTriggerSpec::Immediate,
-                },
-                launch: None,
-                agent_spec: Some(pioneer_protocol::TaskAgentSpecInput {
-                    agent_role: thread.agent_role.clone(),
-                    agent_nickname: thread.agent_nickname.clone(),
-                    model: Some(outcome.materialization.thread.model.clone()),
-                    model_provider: Some(task_model_provider.clone()),
-                    prompt: pioneer_protocol::TaskAgentPrompt {
-                        goal: title,
-                        instructions: Vec::new(),
-                        input: None,
-                        output_instructions: None,
-                    },
-                    context_policy: None,
-                    tool_policy: None,
-                    permission_cap: Some(pioneer_protocol::task_permission_cap_from_snapshot(
-                        &permission_profile,
-                    )),
-                    security_cap: Some(crate::turn_security::task_security_cap_from_snapshot(
-                        security_snapshot,
-                    )),
-                    result_contract: None,
-                    review_policy: None,
-                    depth: 0,
-                    max_depth: 3,
-                }),
-                lifecycle_policy: Some(pioneer_protocol::TaskLifecyclePolicy {
-                    attachment: pioneer_protocol::TaskAttachmentMode::Detached,
-                    on_parent_cancel: pioneer_protocol::TaskParentTerminalAction::KeepRunning,
-                    on_parent_failure: pioneer_protocol::TaskParentTerminalAction::KeepRunning,
-                    completion: pioneer_protocol::TaskCompletionBehavior::CompleteOnTerminalRun,
-                }),
-                delivery_policy: Some(pioneer_protocol::TaskDeliveryPolicy {
-                    mode: pioneer_protocol::TaskDeliveryMode::Thread,
-                    thread_target: Some(pioneer_protocol::TaskDeliveryThreadTarget::OriginThread),
-                    thread_id: Some(thread.id.clone()),
-                    webhook_url: None,
-                    include_result: true,
-                    format: pioneer_protocol::TaskDeliveryFormat::FullResult,
-                }),
-                retry_policy: None,
-                timeout_policy: None,
-                concurrency_policy: None,
-                metadata: Some(pioneer_protocol::TaskMetadata {
-                    labels: vec!["composer".to_owned()],
-                    data: None,
-                    finish_request: None,
-                    composer_work: Some(pioneer_protocol::TaskComposerWork::v1(launch.clone())),
-                }),
-            };
+            let mut task_params = Self::composer_task_params(
+                thread,
+                launch,
+                &outcome.materialization.thread.model,
+                &task_model_provider,
+                &outcome.materialization.turn.permission_profile,
+                security_snapshot,
+            );
             let (mut canonical_launch, resolved_launch) = if let Some(agent) = agent {
                 (
                     agent.launch.clone(),
@@ -4619,18 +4644,27 @@ impl MessageProcessor {
         authority: &crate::authorization::ExecutionAuthorizationContext,
     ) -> anyhow::Result<PreparedApiProviderTurnStart> {
         use pioneer_crud::AgentActionOutboxFailure as Failure;
-        if !matches!(
-            &params.execution_backend,
-            Some(pioneer_protocol::AgentExecutionBackend::ApiProvider { .. })
-        ) {
-            return Err(Failure::InvalidStart.into());
-        }
+        let lookup = match params.execution_backend.as_ref() {
+            Some(AgentExecutionBackend::ApiProvider { .. }) => {
+                ReasoningModelLookupBackend::ApiProvider {
+                    provider: outcome.materialization.thread.model_provider.as_str(),
+                }
+            }
+            Some(AgentExecutionBackend::CLIAgentRuntime {
+                runtime_id,
+                runtime_kind,
+            }) if outcome.materialization.turn.mode.is_tool_free() => {
+                ReasoningModelLookupBackend::CliRuntime {
+                    runtime_id,
+                    runtime_kind: *runtime_kind,
+                }
+            }
+            _ => return Err(Failure::InvalidStart.into()),
+        };
         let effective_reasoning_effort = self
             .resolve_turn_reasoning_effort(
                 outcome.started_notification.workspace_id.as_str(),
-                ReasoningModelLookupBackend::ApiProvider {
-                    provider: outcome.materialization.thread.model_provider.as_str(),
-                },
+                lookup,
                 outcome.materialization.thread.model.as_str(),
                 requested_reasoning_effort(params).as_deref(),
             )
@@ -5330,7 +5364,7 @@ impl MessageProcessor {
         // A family can expose many operations under one authorization action.
         // Never repeat the same policy lookup inside one catalog projection.
         // The remaining tool families require a collaboration on this Gateway.
-        if matches!(authority, TurnExecutionAuthority::Durable { context, .. } if context.linked_task_id().is_some())
+        if matches!(authority, TurnExecutionAuthority::Durable { context, .. } if context.is_linked())
         {
             return Ok(definitions);
         }
@@ -7280,7 +7314,11 @@ impl MessageProcessor {
             let fresh_acp_connection = runtime_kind == CLIAgentRuntimeKind::Acp
                 && (acp_native_session.is_none() || acp_mcp_launch_projection.is_some()
                     || manager.existing_session(&session_key).await.is_none_or(|handle| !handle.session().is_usable()));
-            let bootstrap_provider_context = bootstrap_provider_context || fresh_revision_execution || fresh_acp_connection;
+            // A linked child may have advanced on a different executor since
+            // this CLI session last ran. Rebuild from its authorized owner.
+            let linked_continuation = matches!(&execution_authority,
+                TurnExecutionAuthority::Durable { context, .. } if context.linked_foreground().is_some());
+            let bootstrap_provider_context = bootstrap_provider_context || fresh_revision_execution || fresh_acp_connection || linked_continuation;
             let continuation_context_basis = if fresh_revision_execution || fresh_acp_connection {
                 None
             } else {
@@ -7515,17 +7553,20 @@ impl MessageProcessor {
                 .lock()
                 .await
                 .push("thread_manager_turn_start".to_owned());
-            let author = match super::message_turn::resolve_turn_author_snapshot(
-                self.crud_store.as_ref(),
-                &request_actor,
-            )
-            .await
-            {
-                Ok(author) => author,
-                Err(error) => {
-                    send_turn_start_failure!(resolve_author, format!("failed to resolve Turn author: {error:#}"));
-                    return None;
-                }
+            // Task admission already bound the author's immutable presentation.
+            // A linked principal belongs to the source gateway's namespace.
+            let author = match success_response.task_agent_author() {
+                Some(snapshot) => Some(snapshot),
+                None => match super::message_turn::resolve_turn_author_snapshot(
+                    self.crud_store.as_ref(),
+                    &request_actor,
+                ).await {
+                    Ok(author) => author,
+                    Err(error) => {
+                        send_turn_start_failure!(resolve_author, format!("failed to resolve Turn author: {error:#}"));
+                        return None;
+                    }
+                },
             };
             let mentions = match super::message_turn::resolve_turn_collaboration_metadata(
                 self.crud_store.as_ref(),
@@ -12236,7 +12277,7 @@ impl MessageProcessor {
         Ok(turn.permission_profile.clone())
     }
 
-    fn initial_turn_security(
+    pub(super) fn initial_turn_security(
         params: &TurnStartParams,
         workspace_id: String,
         provider: String,
@@ -12273,6 +12314,70 @@ impl MessageProcessor {
         })
     }
 
+    // Tool-free CLI turns run through the provider adapter and need the
+    // same frozen budget as native turns, including on the executing peer.
+    pub(super) async fn pin_turn_provider_context(
+        &self,
+        snapshot: &mut pioneer_protocol::TurnExecutionSecuritySnapshot,
+        params: &TurnStartParams,
+        mode: pioneer_protocol::ThreadMode,
+        workspace_id: &str,
+        model_provider: &str,
+        model: &str,
+    ) -> Result<(), TurnStartFailure> {
+        let tool_free = mode.is_tool_free();
+        let native = snapshot.backend.execution_backend
+            == pioneer_protocol::TurnSecurityExecutionBackendKind::Native;
+        if tool_free && !snapshot.permission_profile.denies_all_actions() {
+            return Err(TurnStartFailure::policy_denied(
+                "This mode requires a no-action policy",
+            ));
+        }
+        if mode.uses_text_model() && (native || tool_free) && snapshot.native_context.is_none() {
+            let provider = if native {
+                self.provider_registry
+                    .get_or_create_for_workspace(workspace_id, model_provider)
+            } else {
+                self.agent_manager
+                    .ask_cli_provider(workspace_id, model_provider, &snapshot.backend)
+            }
+            .map_err(|e| {
+                TurnStartFailure::unavailable(format!("Context provider unavailable: {e:#}"))
+            })?;
+            crate::compaction::native_budget::validate_manual_authority(
+                provider.as_ref(),
+                model,
+                params.context_window,
+                params.context_authority.as_deref(),
+            )
+            .map_err(|error| TurnStartFailure::policy_denied(error.to_string()))?;
+            snapshot.native_context = Some(
+                crate::compaction::native_budget::capture_with_mode(
+                    provider.as_ref(),
+                    model_provider,
+                    model,
+                    params.context_window,
+                    params.service_mode.as_ref(),
+                )
+                .await
+                .map_err(|e| {
+                    TurnStartFailure::policy_denied(format!("Native context selection: {e:#}"))
+                })?,
+            );
+        }
+        if let Some(working) = &snapshot.native_context {
+            if snapshot.native_summary.is_none() {
+                snapshot.native_summary =
+                    crate::compaction::native_budget::capture_summary(self, workspace_id, working)
+                        .await
+                        .map_err(|e| {
+                            TurnStartFailure::unavailable(format!("Native summary context: {e:#}"))
+                        })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve and validate the exact security envelope before any durable
     /// Turn/AgentExecution write. An unavailable backend therefore leaves no
     /// visible Turn, admission lease, action, or execution-graph ghost.
@@ -12301,65 +12406,16 @@ impl MessageProcessor {
                     permission_profile,
                 )?
             };
-            let mode = outcome.materialization.turn.mode;
-            let tool_free = mode.is_tool_free();
-            let native = snapshot.backend.execution_backend
-                == pioneer_protocol::TurnSecurityExecutionBackendKind::Native;
-            if tool_free && !snapshot.permission_profile.denies_all_actions() {
-                return Err(TurnStartFailure::policy_denied(
-                    "This mode requires a no-action policy",
-                ));
-            }
-            if mode.uses_text_model() && (native || tool_free) && snapshot.native_context.is_none()
-            {
-                let thread = &outcome.materialization.thread;
-                let provider = if native {
-                    self.provider_registry
-                        .get_or_create_for_workspace(&thread.workspace_id, &thread.model_provider)
-                } else {
-                    self.agent_manager.ask_cli_provider(
-                        &thread.workspace_id,
-                        &thread.model_provider,
-                        &snapshot.backend,
-                    )
-                }
-                .map_err(|e| {
-                    TurnStartFailure::unavailable(format!("Context provider unavailable: {e:#}"))
-                })?;
-                crate::compaction::native_budget::validate_manual_authority(
-                    provider.as_ref(),
-                    &thread.model,
-                    params.context_window,
-                    params.context_authority.as_deref(),
-                )
-                .map_err(|error| TurnStartFailure::policy_denied(error.to_string()))?;
-                snapshot.native_context = Some(
-                    crate::compaction::native_budget::capture_with_mode(
-                        provider.as_ref(),
-                        &thread.model_provider,
-                        &thread.model,
-                        params.context_window,
-                        params.service_mode.as_ref(),
-                    )
-                    .await
-                    .map_err(|e| {
-                        TurnStartFailure::policy_denied(format!("Native context selection: {e:#}"))
-                    })?,
-                );
-            }
-            if let Some(working) = &snapshot.native_context {
-                if snapshot.native_summary.is_none() {
-                    snapshot.native_summary = crate::compaction::native_budget::capture_summary(
-                        self,
-                        &outcome.materialization.thread.workspace_id,
-                        working,
-                    )
-                    .await
-                    .map_err(|e| {
-                        TurnStartFailure::unavailable(format!("Native summary context: {e:#}"))
-                    })?;
-                }
-            }
+            let thread = &outcome.materialization.thread;
+            self.pin_turn_provider_context(
+                &mut snapshot,
+                params,
+                outcome.materialization.turn.mode,
+                &thread.workspace_id,
+                &thread.model_provider,
+                &thread.model,
+            )
+            .await?;
             snapshot.authority_cap.resource_binding_revision =
                 execution_authority.policy_revision();
             self.add_native_turn_runtime_sandbox_roots(
@@ -13059,12 +13115,15 @@ impl MessageProcessor {
                         Some(&accepted.messages),
                     )
                     .await?;
-                    let history = self
+                    let mut history = self
                         .materialize_historical_artifacts(
                             outcome.started_notification.workspace_id.as_str(),
                             accepted.messages.clone(),
                         )
                         .await?;
+                    if let Some(reference) = accepted.linked_context.clone() {
+                        history.insert(0, reference);
+                    }
                     let completed = crate::cli_runtime::thread_binding::cli_runtime_context_basis(
                         outcome.started_notification.thread_id.as_str(),
                         &self.crud_store.compaction_frozen_history_owner(&outcome.started_notification.workspace_id, &accepted.descriptor).await?.context("CLI history owner disappeared")?,
@@ -13718,7 +13777,7 @@ impl MessageProcessor {
         true
     }
 
-    async fn publish_turn_start_success(
+    pub(super) async fn publish_turn_start_success(
         &self,
         outcome: &crate::thread::TurnStartOutcome,
         user_message_capability_attachments: &[pioneer_protocol::UserMessageAttachment],
@@ -13857,6 +13916,35 @@ impl MessageProcessor {
                 AuthorizationExternalError::NotFound.response(request_id),
             )
             .await;
+            return;
+        }
+
+        if let Ok(Some(b)) = self.crud_store.linked_turn_binding(&turn_id).await
+            && b.thread_id == thread_id
+            && b.history_owner
+            && !b.executor
+        {
+            if self.stop_foreground(&b).await.is_ok()
+                && let Ok(Some((workspace_id, turn))) =
+                    self.crud_store.get_turn(&thread_id, &turn_id).await
+            {
+                self.send_turn_cancel_response(
+                    connection_id,
+                    request_id,
+                    TurnCancelResponse {
+                        thread_id,
+                        workspace_id,
+                        turn,
+                    },
+                )
+                .await;
+            } else {
+                self.send_error(
+                    connection_id,
+                    AuthorizationExternalError::Unavailable.response(request_id),
+                )
+                .await;
+            }
             return;
         }
 
@@ -16928,5 +17016,101 @@ mod tests {
             )
             .expect(message);
         }
+    }
+}
+
+impl MessageProcessor {
+    pub(super) async fn persist_linked_executor(
+        &self,
+        params: &TurnStartParams,
+        outcome: &crate::thread::TurnStartOutcome,
+        authority: &crate::authorization::ExecutionAuthorizationContext,
+        actor: pioneer_protocol::PersistedActorRef,
+        selection: Option<&pioneer_protocol::AgentLaunchSelection>,
+    ) -> anyhow::Result<(
+        pioneer_protocol::TurnExecutionSecuritySnapshot,
+        Option<(
+            pioneer_agent::TurnToolContext,
+            super::agent_action_tools::PreparedRootAgentExecutionAdmission,
+        )>,
+    )> {
+        let generation = self.current_authorization_revision().await?;
+        let revalidated = authority
+            .revalidate_linked(
+                &self.crud_store,
+                crate::authorization::ResourceAction::AgentTurnStart,
+                generation,
+            )
+            .await?;
+        let source = ExecutionEnvelopeSource::Durable {
+            context: authority,
+            revalidation: &revalidated,
+        };
+        let snapshot = self
+            .resolve_turn_execution_security_snapshot(params, outcome, None, source)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.diagnostic))?;
+        let audit = self.turn_profile_selected_audit_event_for_turn(
+            authority.workspace_id(),
+            &params.thread_id,
+            &params.turn_id,
+            snapshot.permission_profile.clone(),
+        );
+        let effort = requested_reasoning_effort(params);
+        // Bind the chosen Native identity and its response in the same commit
+        // as the Turn. Lazy tool materialization must not pick a local default.
+        let prepared_agent = if matches!(
+            params.execution_backend.as_ref(),
+            Some(AgentExecutionBackend::ApiProvider { .. })
+        ) && outcome.materialization.turn.mode
+            == pioneer_protocol::ThreadMode::Agent
+        {
+            let context = pioneer_agent::TurnToolContext {
+                workspace_id: authority.workspace_id().to_owned(),
+                thread_id: params.thread_id.clone(),
+                turn_id: params.turn_id.clone(),
+            };
+            let prepared = Box::pin(
+                super::agent_action_tools::prepare_root_agent_execution_admission(
+                    self,
+                    &context,
+                    &outcome.materialization.thread,
+                    authority,
+                    None,
+                    selection,
+                    params.execution_backend.as_ref(),
+                    None,
+                    effort.as_deref(),
+                ),
+            )
+            .await?;
+            Some((context, prepared))
+        } else {
+            None
+        };
+        let committed = persist_admitted_turn_start(
+            &self.crud_store,
+            &self.provider_registry,
+            &self.turn_execution_owner_id,
+            params,
+            &outcome.materialization,
+            effort.as_deref(),
+            pioneer_crud::TurnWorkOwner::Turn,
+            actor,
+            audit,
+            source,
+            None,
+            &snapshot,
+            vec![],
+            prepared_agent
+                .as_ref()
+                .map(|(_, prepared)| prepared.graph.clone()),
+            None,
+        )
+        .await?;
+        if committed.is_some_and(|result| result.queued) {
+            anyhow::bail!("linked foreground execution was unexpectedly queued");
+        }
+        Ok((snapshot, prepared_agent))
     }
 }

@@ -48,6 +48,8 @@ impl Links {
                 return Err(Problem::Unreachable);
             }
             use pioneer_protocol::{TaskAttachmentMode, linked_tasks::TaskOperation as Op};
+            let composer = matches!(&request.operation, Op::Create(launch) if launch.composer.is_some())
+                || matches!(&request.operation, Op::Foreground(_));
             let required = match &request.operation {
                 Op::Detach => 2,
                 Op::ResolveAttached | Op::CancelAttached | Op::Terminal { .. } => 1,
@@ -64,10 +66,10 @@ impl Links {
             };
             live.tasks
                 .values()
-                .filter(|(level, _)| *level >= required)
-                .max_by_key(|(level, _)| *level)
+                .filter(|(level, supported, _)| *level >= required && (!composer || *supported))
+                .max_by_key(|(level, _, _)| *level)
                 .ok_or(Problem::Incompatible)?
-                .1
+                .2
                 .clone()
         };
         let bytes = serde_json::to_vec(&request).map_err(|_| Problem::Incompatible)?;
@@ -257,10 +259,26 @@ impl<'a> Exchange<'a> {
         let writer = self.writer.clone();
         self.jobs.push(Box::pin(async move {
             let service = async {
-                let _slot = slots.try_acquire_owned().map_err(|_| Problem::Busy)?;
-                let request =
+                use pioneer_protocol::linked_tasks::{ForegroundOperation, TaskOperation};
+                let slot = slots.try_acquire_owned().map_err(|_| Problem::Busy)?;
+                let request: TaskRequest =
                     serde_json::from_slice(&msg.bytes).map_err(|_| Problem::Incompatible)?;
-                let response = source.request(pairing, request).await?;
+                let admission = matches!(&request.operation,
+                    TaskOperation::Foreground(op) if matches!(op.as_ref(), ForegroundOperation::Start(_)));
+                // A transport disconnect can drop the jobs collection between
+                // committing the Turn and activating its runtime. Keep that
+                // transition and its resource permits alive independently of
+                // the socket. State/Stop serialize with it on the same turn ID.
+                let dispatch = async move {
+                    let response = source.request(pairing, request).await;
+                    (response, slot, msg)
+                };
+                let (result, _slot, _msg) = if admission {
+                    tokio::spawn(dispatch).await.map_err(|_| Problem::Unreachable)?
+                } else {
+                    dispatch.await
+                };
+                let response = result?;
                 let bytes = serde_json::to_vec(&response).map_err(|_| Problem::Incompatible)?;
                 if bytes.len() > MAX_RECORD {
                     return Err(Problem::Busy);
@@ -273,7 +291,6 @@ impl<'a> Exchange<'a> {
             {
                 let _ = writer.send(Frame::TaskFailed { id, problem }).await;
             }
-            drop(msg);
         }));
         Ok(())
     }

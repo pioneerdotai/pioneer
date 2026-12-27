@@ -18,6 +18,47 @@ pub struct LinkedTaskView {
     pub run_id: Option<String>,
 }
 
+/// Discovery is scoped to an authorized conversation, including an unmaterialized draft.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ComposerTargetsParams {
+    pub thread_id: String,
+    #[serde(default)]
+    pub gateway_id: Option<String>,
+    #[serde(default)]
+    pub publication_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ComposerGateway {
+    pub machine: gateway_links::Machine,
+    pub status: gateway_links::Status,
+    pub supported: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ComposerExecutor {
+    pub identity: AgentIdentityId,
+    pub name: String,
+    pub executor: AgentToolExecutorModels,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ComposerTargets {
+    pub gateways: Vec<ComposerGateway>,
+    pub workspaces: Vec<gateway_links::Space>,
+    pub executors: Vec<ComposerExecutor>,
+}
+
+/// A distinct RPC method prevents legacy peers from ignoring the destination
+/// and accidentally executing a request locally.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LinkedComposerStart {
+    pub target: LinkedTaskTarget,
+    pub identity: AgentIdentityId,
+    #[serde(flatten)]
+    pub turn: TurnStartParams,
+}
+
 // The local link identity is supplied by the authenticated session. Request
 // ids and consumer grants are only meaningful inside that particular link.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,13 +78,25 @@ pub struct TaskLaunch {
     pub source_root: String,
     pub actions: Vec<String>,
     pub params: TaskCreateParams,
-    pub creator: AgentPresentationSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<AgentPresentationSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer: Option<ComposerSource>,
     /// Attribution on the source only. The destination admits a separate graph.
-    pub creator_graph_root: AgentExecutionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_graph_root: Option<AgentExecutionId>,
     pub source_depth: i64,
     pub context: Vec<serde_json::Value>,
     pub source_permissions: TurnPermissionProfileSnapshot,
     pub backend: Option<AgentExecutionBackend>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposerSource {
+    pub author: TurnAuthorSnapshot,
+    pub mode: ThreadMode,
+    pub input: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +114,7 @@ pub struct TaskRequest {
     deny_unknown_fields
 )]
 pub enum TaskOperation {
+    Foreground(Box<ForegroundOperation>),
     Create(Box<TaskLaunch>),
     State,
     /// Resolve an ambiguous dispatch and close admission if it never committed.
@@ -205,6 +259,7 @@ pub enum ReviewOperation {
     deny_unknown_fields
 )]
 pub enum TaskReply {
+    Foreground(Box<ForegroundReceipt>),
     AdmissionClosed,
     Accepted(Box<TaskState>),
     State(Box<TaskState>),
@@ -249,4 +304,104 @@ pub struct ReplyActor {
     pub principal_id: PrincipalId,
     pub session_id: AuthSessionId,
     pub request: RequestId,
+}
+
+impl TaskLaunch {
+    /// A linked agent delegates under its exact execution. An interactive
+    /// submission starts a fresh graph with the source principal as author.
+    pub fn valid_source(&self) -> bool {
+        match (&self.creator, &self.creator_graph_root, &self.composer) {
+            (Some(_), Some(_), None) => self.source_depth >= 0,
+            (None, None, Some(source)) => {
+                self.source_depth == 0
+                    && source.author.actor == PersistedActorRef::Principal(self.initiator.clone())
+                    && source.author.agent.is_none()
+                    && source.author.cli_runtime_kind.is_none()
+                    && !source.author.display_name.trim().is_empty()
+                    && source.mode.uses_text_model()
+                    && source.input.iter().any(|text| !text.trim().is_empty())
+                    && matches!(self.params.trigger.spec, TaskTriggerSpec::Immediate)
+                    && self.params.lifecycle_policy.as_ref().is_some_and(|policy| {
+                        policy.attachment == TaskAttachmentMode::Detached
+                            && policy.completion == TaskCompletionBehavior::CompleteOnTerminalRun
+                    })
+                    && self.params.agent_spec.as_ref().is_some_and(|spec| {
+                        spec.tool_policy.is_none()
+                            && spec.review_policy.is_none()
+                            && spec.prompt.input.is_none()
+                            && spec.prompt.instructions.is_empty()
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    pub fn creator_id(&self) -> String {
+        self.creator
+            .as_ref()
+            .map(|c| c.agent_execution_id.to_string())
+            .unwrap_or_else(|| self.initiator.to_string())
+    }
+
+    pub fn execution_depth(&self) -> Option<i64> {
+        self.source_depth
+            .checked_add(i64::from(self.composer.is_none()))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForegroundLaunch {
+    pub run_id: Option<String>,
+    pub source_thread: String,
+    pub source_root: String,
+    pub author: TurnAuthorSnapshot,
+    pub session: AuthSessionId,
+    pub actions: Vec<String>,
+    pub identity: Option<AgentIdentityId>,
+    pub turn: TurnStartParams,
+    pub permissions: TurnPermissionProfileSnapshot,
+    pub security_cap: TaskAgentSecurityCap,
+    pub context: Vec<serde_json::Value>,
+    pub execute_at_source: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum ForegroundOperation {
+    Revoke {
+        turn_id: String,
+    },
+    Interaction {
+        turn_id: String,
+        update: Box<TaskUpdate>,
+    },
+    Reply {
+        turn_id: String,
+        actor: ReplyActor,
+        answer: Box<ForegroundAnswer>,
+    },
+    Start(Box<ForegroundLaunch>),
+    State {
+        turn_id: String,
+    },
+    Stop {
+        turn_id: String,
+    },
+    Progress(Box<ForegroundReceipt>),
+    Acknowledge {
+        turn_id: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ForegroundReceipt {
+    pub turn: Turn,
+    pub context: Vec<serde_json::Value>,
+    pub items: Vec<TurnItem>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum ForegroundAnswer {
+    Native(TurnPermissionRequestRespondParams),
+    Cli(CLIRuntimeRequestRespondParams),
 }

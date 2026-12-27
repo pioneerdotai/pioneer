@@ -226,7 +226,7 @@ pub struct AgentStartOptionsToolResult {
     pub fragments: Vec<AgentCatalogFragment>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentToolExecutorModels {
     /// The providerId accepted by launch.profile.kind=model. For a CLI this
@@ -241,7 +241,7 @@ pub struct AgentToolExecutorModels {
     pub unavailable_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentToolModelOption {
     pub id: String,

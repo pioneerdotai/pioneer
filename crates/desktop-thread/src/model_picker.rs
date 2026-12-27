@@ -1,7 +1,7 @@
 use crate::buttons::{default_outline_button, default_primary_button};
 use gpui_kit::{
     component::{
-        Root, StyledExt, WindowExt,
+        Disableable, Root, StyledExt, WindowExt,
         dialog::{Dialog, DialogFooter},
     },
     prelude::*,
@@ -264,6 +264,16 @@ pub(crate) fn composer_settings_dialog(
     save: impl Fn(&mut App) + Clone + 'static,
     close: impl Fn(&mut App) + Clone + 'static,
 ) -> Dialog {
+    composer_settings_dialog_enabled(dialog, title, true, save, close)
+}
+
+pub(crate) fn composer_settings_dialog_enabled(
+    dialog: Dialog,
+    title: String,
+    enabled: bool,
+    save: impl Fn(&mut App) + Clone + 'static,
+    close: impl Fn(&mut App) + Clone + 'static,
+) -> Dialog {
     let cancel = close.clone();
     let closed = close.clone();
     let ok = save.clone();
@@ -273,8 +283,10 @@ pub(crate) fn composer_settings_dialog(
         .title(div().text_base().font_semibold().child(title))
         .on_close(move |_, _, cx| closed(cx))
         .on_ok(move |_, _, cx| {
-            ok(cx);
-            true
+            if enabled {
+                ok(cx);
+            }
+            enabled
         })
         .footer(DialogFooter::new().children(vec![
             default_outline_button("model-selector-cancel")
@@ -286,6 +298,7 @@ pub(crate) fn composer_settings_dialog(
                 })
                 .into_any_element(),
             default_primary_button("model-selector-save")
+                .disabled(!enabled)
                 .label(t!("buttons.save").to_string())
                 .on_click(move |_, window, cx| {
                     save(cx);

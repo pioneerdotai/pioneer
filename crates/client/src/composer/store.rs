@@ -102,6 +102,8 @@ impl ComposerOperationIdentity {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ComposerOperationPlan {
+    #[serde(default)]
+    pub destination: Option<super::target::Destination>,
     pub steer_target: Option<super::steer::ComposerSteerTarget>,
     pub message_edit: Option<super::message_edit::ComposerMessageEditTarget>,
     pub voice_start: Option<pioneer_protocol::VoiceSessionStartContext>,
@@ -241,6 +243,8 @@ impl ComposerPreparingSend {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ComposerPublication {
     #[serde(default)]
+    pub targets: super::target::TargetState,
+    #[serde(default)]
     pub mode_policy: super::state_machine::ComposerModePolicy,
     preparing_send: Option<ComposerPreparingSend>,
     pub(super) voice_readiness: Option<super::voice_readiness::ComposerVoiceReadinessPublication>,
@@ -308,6 +312,9 @@ impl ComposerPublication {
     }
     /// The selection gate used by Send, without model display/catalog metadata.
     pub fn has_complete_model_selection(&self) -> bool {
+        if self.targets.saved.is_some() {
+            return self.targets.ready(self.domain());
+        }
         if self.domain().has_unsupported_attachments() {
             return false;
         }
@@ -320,7 +327,8 @@ impl ComposerPublication {
     /// Compare only action prerequisites when acknowledging a rendered composer.
     /// User content, display metadata and ongoing operations do not fence startup.
     pub fn has_same_submission_prerequisites(&self, current: &Self) -> bool {
-        self.draft_id() == current.draft_id()
+        self.targets.saved == current.targets.saved
+            && self.draft_id() == current.draft_id()
             && self.authorization_fingerprint() == current.authorization_fingerprint()
             && self.domain().selected_mode == current.domain().selected_mode
             && (current.domain().selected_mode == pioneer_protocol::ThreadMode::Message
@@ -340,7 +348,11 @@ impl ComposerPublication {
             self.model_display = None;
         }
         self.mode_policy = policy;
-        self.selected_provider_ready = self.compute_provider_ready();
+        self.selected_provider_ready = if self.targets.saved.is_some() {
+            self.targets.ready(self.domain())
+        } else {
+            self.compute_provider_ready()
+        };
         self.selected_permission_mode_allowed = self
             .permission_options
             .iter()
@@ -405,6 +417,11 @@ impl ComposerPublication {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ComposerIntent {
+    Target {
+        thread_id: String,
+        draft_id: DraftId,
+        action: super::target::TargetAction,
+    },
     Activate {
         thread_id: String,
     },
@@ -525,6 +542,7 @@ impl ComposerStore {
             .map(|current| {
                 let mut next = (**current).clone();
                 cancel_operation(&mut next);
+                next.targets.invalidate();
                 next.authorization_fingerprint = None;
                 next.reconciliation = None;
                 next.permission_options.clear();
@@ -731,6 +749,13 @@ impl ClientCore {
             return;
         };
         let selection = picker.selection();
+        if current.targets.saved.is_some() {
+            let mut next = (*current).clone();
+            if next.targets.apply_model(selection) {
+                self.publish_composer_model_display(store, next);
+            }
+            return;
+        }
         let target = super::capabilities::composer_capability_target_for_provider(
             selection.provider.as_deref(),
             picker.selector.cli_runtimes(),
@@ -922,7 +947,13 @@ impl ClientCore {
             .revision
             .checked_add(1)
             .expect("composer revision exhausted");
-        let mode = next.draft.domain.selected_mode;
+        // A linked model belongs to this request only. Copying it to the
+        // source thread would feed it back into the pending draft via SyncModelSelection.
+        let local_mode = next
+            .targets
+            .saved
+            .is_none()
+            .then_some(next.draft.domain.selected_mode);
         // Retire preparing feedback before any optimistic timeline publication can be
         // observed. The existing owner lock still binds cancellation to the commit.
         let revision = next.revision;
@@ -950,7 +981,7 @@ impl ClientCore {
         let patch = self.commit_prepared_thread_turn_for_surface(
             identity.target_thread_id(),
             workspace_id,
-            mode,
+            local_mode,
             &reduction.thread_snapshot_update,
             reduction.local_turn_start_requested_event.clone(),
             reduction.composer_execution_mode,
@@ -1006,6 +1037,7 @@ impl ClientCore {
         for draft in drafts {
             let mut next = (*draft).clone();
             next.draft_id = store.identity();
+            next.targets.reset();
             next.voice_readiness = None;
             next.draft = ComposerDomainDraft::default();
             next.authorization_fingerprint = None;
@@ -1139,7 +1171,30 @@ impl ClientCore {
     }
 
     pub fn composer_intent(&self, intent: ComposerIntent) -> ClientTransition {
+        if let ComposerIntent::Target {
+            thread_id,
+            draft_id,
+            action,
+        } = intent
+        {
+            return self.choose_composer_target(&thread_id, draft_id, action);
+        }
+        let refresh = match &intent {
+            ComposerIntent::Activate { thread_id } | ComposerIntent::Open { thread_id, .. } => {
+                Some(thread_id.clone())
+            }
+            _ => None,
+        };
         let transition = self.composer_intent_observed(intent);
+        if let Some(thread) = refresh
+            && let Some(draft) = self.composer_snapshot(&thread)
+        {
+            self.choose_composer_target(
+                &thread,
+                draft.draft_id(),
+                super::target::TargetAction::Refresh,
+            );
+        }
         self.observe_opening_core();
         transition
     }
@@ -1494,6 +1549,7 @@ impl ClientCore {
                     defaults
                 };
                 let next = ComposerPublication {
+                    targets: Default::default(),
                     mode_policy: defaults.mode_policy(),
                     preparing_send: None,
                     thread_id: thread_id.clone(),
@@ -1559,6 +1615,7 @@ impl ClientCore {
                         (&identity.thread_id, identity.draft_id)
                     }
                     ComposerIntent::Open { .. }
+                    | ComposerIntent::Target { .. }
                     | ComposerIntent::Activate { .. }
                     | ComposerIntent::ClearAll
                     | ComposerIntent::RetryRuntimeSelection { .. }
@@ -1602,6 +1659,7 @@ impl ClientCore {
                         next.draft.text = target.preview.clone();
                         next.message_edit = Some(target);
                         next.draft_id = store.identity();
+                        next.targets.reset();
                         next.voice_readiness = None;
                         next.operation = None;
                     }
@@ -1779,7 +1837,18 @@ impl ClientCore {
                         if let Some(target) = &mut next.message_edit {
                             target.failed = false;
                         }
+                        let destination = match &next.targets.saved {
+                            None => None,
+                            Some(saved)
+                                if operation == ComposerOperationKind::Send
+                                    && next.targets.ready(next.domain()) =>
+                            {
+                                saved.destination.clone()
+                            }
+                            Some(_) => return self.reject_intent(),
+                        };
                         let plan = ComposerOperationPlan {
+                            destination,
                             steer_target,
                             message_edit: next.message_edit.clone(),
                             voice_start,
@@ -1965,6 +2034,7 @@ impl ClientCore {
                                     next.draft.domain,
                                 );
                                 next.draft_id = store.identity();
+                                next.targets.reset();
                                 next.voice_readiness = None;
                                 ComposerOperationStatus::Completed
                             }
@@ -2017,6 +2087,16 @@ impl ClientCore {
                         cancel_operation(&mut next);
                     }
                     ComposerIntent::Domain { action, .. } => {
+                        // Thread defaults are for the next local draft. While a peer is
+                        // selected its catalog and the user's explicit choice own this send.
+                        if next.targets.saved.is_some()
+                            && matches!(
+                                &action,
+                                ComposerDomainAction::SyncResolvedModelSelection { .. }
+                            )
+                        {
+                            return self.transition(&authority, vec![], vec![]);
+                        }
                         if let ComposerDomainAction::SelectMention { candidate } = &action {
                             if candidate.nickname.trim().is_empty() {
                                 return self.transition(&authority, vec![], vec![]);
@@ -2061,6 +2141,7 @@ impl ClientCore {
                         next.draft =
                             super::draft::composer_thread_switch_fallback(next.draft.domain);
                         next.draft_id = store.identity();
+                        next.targets.reset();
                         next.voice_readiness = None;
                         next.authorization_fingerprint = None;
                         next.reconciliation = None;
@@ -2068,6 +2149,7 @@ impl ClientCore {
                         next.operation = None;
                     }
                     ComposerIntent::Open { .. }
+                    | ComposerIntent::Target { .. }
                     | ComposerIntent::Activate { .. }
                     | ComposerIntent::ClearAll
                     | ComposerIntent::RetryRuntimeSelection { .. }

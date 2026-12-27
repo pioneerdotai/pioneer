@@ -60,6 +60,7 @@ pub(crate) struct ComposerView {
     pub(super) composer_mention_items: Vec<ComposerMentionCandidate>,
     pub(super) composer_hovered_mode: Option<pioneer_client::timeline::types::ThreadMode>,
     pub(super) capability_picker: Option<Entity<CapabilityPickerState>>,
+    pub(super) target_dialog: Option<gpui_kit::component::dialog::DialogId>,
     pub(super) speech_settings_dialog: Option<gpui_kit::component::dialog::DialogId>,
     pub(super) composer_model_picker: Option<(Entity<ComposerModelPickerView>, Subscription)>,
     pub(crate) api_provider_title: Option<fn(&str) -> Option<String>>,
@@ -261,6 +262,7 @@ impl ComposerView {
                 composer_mention_items: Vec::new(),
                 composer_hovered_mode: None,
                 capability_picker: None,
+                target_dialog: None,
                 speech_settings_dialog: None,
                 composer_model_picker: None,
                 api_provider_title: None,
@@ -584,6 +586,9 @@ impl ComposerView {
     }
     fn close_composer_pickers(&mut self, window: &mut Window, cx: &mut App) {
         use gpui_kit::component::WindowExt;
+        if let Some(id) = self.target_dialog.take() {
+            window.close_dialog_by_id(id, cx);
+        }
         if let Some(id) = self.speech_settings_dialog.take() {
             window.close_dialog_by_id(id, cx);
         }
