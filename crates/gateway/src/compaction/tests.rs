@@ -9499,6 +9499,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
     // CLI must project the accepted raw snapshot before frame sizing, while
     // retaining its immutable authority and guarding only the sent summary.
     let mut cli_history = super::frozen::PreparedHistory {
+        linked_context: None,
         publication: Default::default(),
         frozen_hold: None,
         descriptor: frozen.clone(),
