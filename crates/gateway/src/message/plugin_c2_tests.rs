@@ -222,7 +222,8 @@ async fn linked_resources_resolve_owned_children_at_destination_and_reject_forge
         .unwrap();
     child.execution.selected_capabilities = mixed.task_selection();
     assert_eq!(
-        super::super::agent_action_tools::task_launch_selection_capabilities(&child.execution).unwrap(),
+        super::super::agent_action_tools::task_launch_selection_capabilities(&child.execution)
+            .unwrap(),
         [result.presentation.clone(), vec![member]].concat()
     );
     let raw = TurnCapability {
