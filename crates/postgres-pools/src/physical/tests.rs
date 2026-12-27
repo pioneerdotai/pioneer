@@ -1,0 +1,257 @@
+use super::*;
+use pioneer_postgres_test::{TestDatabase, with_empty_database};
+use sea_orm::ConnectionTrait;
+
+async fn open(db: &TestDatabase) -> Result<PhysicalMaintenance> {
+    PhysicalMaintenance::open(
+        ConnectOptions::new(db.url().to_string()),
+        db.connection().clone().into(),
+        CancellationToken::new(),
+    )
+    .await
+}
+
+async fn sparse(db: &TestDatabase) -> Result<()> {
+    db.connection()
+        .execute_unprepared(
+            "CREATE TABLE items (id bigint PRIMARY KEY, label text);
+         CREATE TABLE refs (item bigint REFERENCES items(id));
+         CREATE INDEX \"quoted ; name\" ON items (lower(label)) WITH (fillfactor=80) WHERE id > 0;
+         INSERT INTO items SELECT i, md5(i::text) FROM generate_series(1,90000) i;
+         INSERT INTO refs VALUES (5);
+         DELETE FROM items WHERE id % 5 <> 0",
+        )
+        .await?;
+    db.connection()
+        .execute_unprepared("VACUUM ANALYZE items")
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_swaps_preserve_constraints_and_do_not_use_application_capacity() -> Result<()> {
+    with_empty_database(async |db| {
+        sparse(db).await?;
+        let reader = db
+            .connect_with_options(|o| {
+                o.max_connections(1).map_sqlx_postgres_opts(|opts| {
+                    opts.options([("default_transaction_read_only", "on")])
+                });
+            })
+            .await?;
+        let writer = db.connect_with_limit(1).await?;
+        let _read = reader.get_postgres_connection_pool().acquire().await?;
+        let _write = writer.get_postgres_connection_pool().acquire().await?;
+        let pool = open(db).await?;
+        assert_eq!(pool.pool.size(), 0);
+        let through = pool.prepare().await?;
+        let indexes = pool.page(0, through).await?;
+        assert_eq!(indexes.len(), 2);
+        {
+            let mut conn = pool.pool.acquire().await?;
+            let _command = LongCommand::begin(&pool, &mut conn).await?;
+            let budgets: bool = sqlx::query_scalar(
+                "SELECT current_setting('statement_timeout') = '1h'
+                    AND current_setting('lock_timeout') = '3s'",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            assert!(budgets);
+            sqlx::query("RESET statement_timeout")
+                .execute(&mut *conn)
+                .await?;
+        }
+        assert_eq!(pool.pool.size(), 1);
+        assert_eq!(pool.pool.options().get_max_connections(), 1);
+        let stopped = open(db).await?;
+        stopped.stop.cancel();
+        assert!(matches!(
+            stopped.rebuild(&indexes[0], u64::MAX).await?,
+            Outcome::Deferred
+        ));
+        assert_eq!(stopped.pool.size(), 0);
+        stopped.close().await;
+        for index in &indexes {
+            assert!(pool.estimate(index).await?.is_some());
+            let restored: bool =
+                sqlx::query_scalar("SELECT current_setting('statement_timeout') = '20s'")
+                    .fetch_one(&pool.pool)
+                    .await?;
+            assert!(restored);
+            assert!(matches!(
+                pool.rebuild(index, index.required_space() - 1).await?,
+                Outcome::Deferred
+            ));
+            let outcome = pool.rebuild(index, u64::MAX).await?;
+            assert!(matches!(outcome, Outcome::Rebuilt(bytes) if bytes >= MIN_GAIN));
+            assert!(matches!(
+                pool.rebuild(index, u64::MAX).await?,
+                Outcome::Deferred
+            ));
+        }
+        assert!(pool.page(0, through).await?.is_empty());
+        for index in pool.page(0, pool.prepare().await?).await? {
+            assert!(pool.estimate(&index).await?.is_none());
+        }
+        assert!(
+            db.connection()
+                .execute_unprepared("INSERT INTO items VALUES (5, 'x')")
+                .await
+                .is_err()
+        );
+        assert!(
+            db.connection()
+                .execute_unprepared("DELETE FROM items WHERE id = 5")
+                .await
+                .is_err()
+        );
+        pool.close().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn locked_or_unfinished_work_is_never_retried_blindly() -> Result<()> {
+    with_empty_database(async |db| {
+        sparse(db).await?;
+        let pool = open(db).await?;
+        let through = pool.prepare().await?;
+        let index = &pool.page(0, through).await?[0];
+        let mut owner = db
+            .connection()
+            .get_postgres_connection_pool()
+            .acquire()
+            .await?;
+        sqlx::query("SELECT pg_advisory_lock(1885957998, 1)")
+            .execute(&mut *owner)
+            .await?;
+        assert!(matches!(
+            pool.rebuild(index, u64::MAX).await?,
+            Outcome::Deferred
+        ));
+        owner.close().await?;
+        // A real post-scan timeout leaves a usable original and an invalid
+        // sibling. Never drop either based on a name suffix.
+        let mut reader = db
+            .connection()
+            .get_postgres_connection_pool()
+            .acquire()
+            .await?;
+        sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *reader)
+            .await?;
+        sqlx::query("SELECT * FROM refs")
+            .execute(&mut *reader)
+            .await?;
+        sqlx::query("SET lock_timeout='600ms'")
+            .execute(&pool.pool)
+            .await?;
+        let outcome = pool.rebuild(index, u64::MAX).await?;
+        sqlx::query("ROLLBACK").execute(&mut *reader).await?;
+        assert!(matches!(outcome, Outcome::NeedsReview));
+        assert!(pool.page(0, through).await?.iter().all(|i| !i.clean));
+        assert!(matches!(
+            pool.rebuild(index, u64::MAX).await?,
+            Outcome::NeedsReview
+        ));
+        db.connection()
+            .execute_unprepared("INSERT INTO items VALUES (1,'ok')")
+            .await?;
+        pool.close().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_blocked_rebuild_and_waits_for_the_server() -> Result<()> {
+    with_empty_database(async |db| {
+        sparse(db).await?;
+        let pool = open(db).await?;
+        let through = pool.prepare().await?;
+        let index = &pool.page(0, through).await?[0];
+        let observer = db.connection().get_postgres_connection_pool();
+
+        // Hold an unrelated old snapshot past the shutdown grace period. Neither
+        // server timeout can expire inside the test's outer deadline.
+        sqlx::query("SET lock_timeout = '45s'")
+            .execute(&pool.pool)
+            .await?;
+        let mut snapshot = observer.acquire().await?;
+        sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *snapshot)
+            .await?;
+        sqlx::query("SELECT * FROM refs")
+            .execute(&mut *snapshot)
+            .await?;
+        let stop = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_stat_progress_create_index
+                 WHERE datname = current_database() AND relid = 'items'::regclass
+                   AND phase = 'waiting for old snapshots')",
+            )
+            .fetch_one(observer)
+            .await?
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            pool.stop.cancel();
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::try_join!(pool.rebuild(index, u64::MAX), stop)
+        })
+        .await;
+        sqlx::query("ROLLBACK").execute(&mut *snapshot).await?;
+        let (outcome, ()) = result??;
+        assert!(matches!(outcome, Outcome::NeedsReview));
+        let original_usable: bool = sqlx::query_scalar(
+            "SELECT indisvalid AND indisready AND indislive
+             FROM pg_index WHERE indexrelid = $1::bigint::oid",
+        )
+        .bind(index.oid)
+        .fetch_one(observer)
+        .await?;
+        assert!(original_usable);
+        assert!(pool.page(0, through).await?.iter().all(|i| !i.clean()));
+        pool.close().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unexpected_extension_location_rolls_back_private_schema() -> Result<()> {
+    with_empty_database(async |db| {
+        db.connection()
+            .execute_unprepared("CREATE EXTENSION pgstattuple WITH SCHEMA public")
+            .await?;
+        let pool = open(db).await?;
+        assert!(pool.prepare().await.is_err());
+        let absent: bool =
+            sqlx::query_scalar("SELECT to_regnamespace('pioneer_maintenance') IS NULL")
+                .fetch_one(&pool.pool)
+                .await?;
+        assert!(absent);
+        pool.close().await;
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn admission_uses_absolute_bytes_even_for_large_indexes_and_empty_trees() {
+    const GIB: i64 = 1 << 30;
+    let pages = 10 * GIB / 8192;
+    assert_eq!(
+        projected_gain(pages, 0, 81.0, 90, 8192, 10 * GIB),
+        Some(GIB)
+    );
+    assert_eq!(
+        projected_gain(0, 128, f64::NAN, 90, 8192, 129 * 8192),
+        Some(MIN_GAIN)
+    );
+    assert_eq!(projected_gain(0, 127, f64::NAN, 90, 8192, 128 * 8192), None);
+    assert_eq!(projected_gain(pages, 0, 80.0, 80, 8192, 10 * GIB), None);
+}

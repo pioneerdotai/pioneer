@@ -44,8 +44,8 @@ impl PostStartupScope {
 /// Owns the post-startup pipeline and its bounded independent retry loops for
 /// a Gateway process.
 ///
-/// Database maintenance remains a single cooperative pipeline. Optional
-/// subsystem retries are registered as children, share cancellation, and are
+/// Application maintenance remains a single cooperative pipeline. Physical
+/// maintenance and subsystem retries are children, share cancellation and are
 /// joined before shutdown instead of becoming detached tasks.
 pub(crate) struct PostStartupSupervisor {
     scope: PostStartupScope,
