@@ -447,6 +447,51 @@ pub fn shared_scope(a: &Origin, b: &Origin) -> bool {
 }
 
 use pioneer_entity::linked_turn as turn_binding;
+use pioneer_entity::linked_turn_author as turn_author;
+use pioneer_protocol::TurnAuthorSnapshot;
+
+pub fn prepare_turn_author(
+    turn_id: &str,
+    author: &TurnAuthorSnapshot,
+) -> Result<turn_author::Model> {
+    ensure!(author.is_execution_author(), "invalid linked executor");
+    Ok(turn_author::Model {
+        turn_id: turn_id.to_owned(),
+        execution_author: serde_json::to_string(author)?,
+    })
+}
+
+pub async fn remember_turn_author(
+    db: &impl ConnectionTrait,
+    author: turn_author::Model,
+) -> Result<bool> {
+    let inserted = turn_author::Entity::insert(author.into_active_model())
+        .on_conflict(
+            OnConflict::column(turn_author::Column::TurnId)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+    Ok(inserted > 0)
+}
+
+pub async fn turn_authors(
+    db: &impl ConnectionTrait,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, TurnAuthorSnapshot>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    turn_author::Entity::find()
+        .filter(turn_author::Column::TurnId.is_in(ids.iter().cloned()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| Ok((row.turn_id, serde_json::from_str(&row.execution_author)?)))
+        .collect()
+}
+
 pub use turn_binding::Model as TurnBinding;
 
 pub async fn turn_binding(db: &impl ConnectionTrait, turn_id: &str) -> Result<Option<TurnBinding>> {

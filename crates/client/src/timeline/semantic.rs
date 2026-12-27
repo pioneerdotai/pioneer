@@ -1728,6 +1728,7 @@ fn retain_task_run_context(
                         author: current,
                         ..
                     } = &mut block.kind
+                    && task.linked.is_none()
                     && task
                         .run_id
                         .as_deref()
@@ -3254,7 +3255,17 @@ fn merge_top_level_block(
         },
     ) = (&mut selected.kind, &other.kind)
     {
-        preserve_turn_author(other_author, author);
+        if task.linked.is_some() {
+            if task.execution_author.is_none()
+                && task.run_id == other_task.run_id
+                && task.linked == other_task.linked
+            {
+                task.execution_author = other_task.execution_author.clone();
+            }
+            *author = task.execution_author.clone();
+        } else {
+            preserve_turn_author(other_author, author);
+        }
         if task.created_by_turn_id.is_none() {
             task.created_by_turn_id = other_task.created_by_turn_id.clone();
         }
@@ -3561,23 +3572,27 @@ fn upsert_detached_task_run_block(
     thread.detached_task_run_turn_ids.insert(turn_id.to_owned());
     let block_id = detached_task_run_block_id(turn_id, task.id.as_str());
     let existing = thread.top_level.blocks_by_id.get(block_id.as_str());
-    let author = existing
-        .and_then(|block| match &block.kind {
-            TimelineBlockKind::DetachedTaskRun { author, .. } => author.clone(),
-            _ => None,
-        })
-        .or_else(|| {
-            task.run_id
-                .as_deref()
-                .is_none_or(|run_id| run_id == turn_id)
-                .then(|| {
-                    thread
-                        .task_run_contexts
-                        .get(turn_id)
-                        .and_then(|turn| turn.author.clone())
-                })
-                .flatten()
-        });
+    let author = if task.linked.is_some() {
+        task.execution_author.clone()
+    } else {
+        existing
+            .and_then(|block| match &block.kind {
+                TimelineBlockKind::DetachedTaskRun { author, .. } => author.clone(),
+                _ => None,
+            })
+            .or_else(|| {
+                task.run_id
+                    .as_deref()
+                    .is_none_or(|run_id| run_id == turn_id)
+                    .then(|| {
+                        thread
+                            .task_run_contexts
+                            .get(turn_id)
+                            .and_then(|turn| turn.author.clone())
+                    })
+                    .flatten()
+            })
+    };
     let suffix = format!("detached-task-run:{}", task.id);
     let block = TimelineBlock {
         workspace_id: workspace_id.to_owned(),
@@ -3705,6 +3720,14 @@ fn task_run_attachment_unresolved(thread: &ThreadSemanticTimelineState, turn: &T
 }
 
 fn enrich_task_run_block_author(thread: &ThreadSemanticTimelineState, block: &mut TimelineBlock) {
+    if let TimelineBlockKind::DetachedTaskRun { task, author, .. } = &mut block.kind
+        && task.linked.is_some()
+    {
+        if let Some(snapshot) = &task.execution_author {
+            *author = Some(snapshot.clone());
+        }
+        return;
+    }
     let Some(turn_id) = block.turn_id.as_ref() else {
         return;
     };
@@ -5428,6 +5451,15 @@ mod tests {
                 unreachable!()
             };
             item.created_by_turn_id = Some("task_turn".into());
+            let executor = TurnAuthorSnapshot {
+                actor: PersistedActorRef::System,
+                display_name: "Remote Codex".into(),
+                nickname: "codex".into(),
+                avatar_revision: None,
+                cli_runtime_kind: Some(pioneer_protocol::CLIAgentRuntimeKind::Codex),
+                agent: None,
+            };
+            item.execution_author = Some(executor.clone());
             item.linked = Some(pioneer_protocol::linked_tasks::LinkedTaskView {
                 reference_id: item.task_id.clone(),
                 gateway_name: "B".into(),
@@ -5444,6 +5476,16 @@ mod tests {
                 2000,
             );
             assert_eq!(detached_task_status(&state), Some(status));
+            let block = state
+                .thread("thread_a")
+                .unwrap()
+                .top_level
+                .block("turn:task_turn:detached-task-run:task_anchor")
+                .unwrap();
+            let TimelineBlockKind::DetachedTaskRun { author, .. } = &block.kind else {
+                panic!("expected a linked task card");
+            };
+            assert_eq!(author.as_ref(), Some(&executor));
         }
     }
 
@@ -8236,6 +8278,7 @@ mod tests {
     fn task_turn_item(attachment: TaskAttachmentMode, status: TaskStatus) -> TurnItem {
         TurnItem::Task {
             item: TaskTurnItem {
+                execution_author: None,
                 linked: None,
                 id: "task_anchor".to_owned(),
                 task_id: "task_a".to_owned(),

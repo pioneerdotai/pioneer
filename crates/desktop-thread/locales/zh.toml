@@ -1,4 +1,3 @@
-"chat.composer.target.model" = "请选择此工作区可用的模型。"
 "chat.composer.target.plain" = "只能向其他网关发送纯文本。"
 "chat.composer.target.title" = "执行位置"
 "chat.composer.target.gateway" = "网关"

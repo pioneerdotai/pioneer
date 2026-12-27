@@ -1023,7 +1023,8 @@ impl MessageProcessor {
             return Ok((parent_turn_id, None));
         }
 
-        self.deliver_to_thread(delivery, Some(completion)).await
+        self.deliver_to_thread(delivery, None, Some(completion))
+            .await
     }
 
     pub(super) async fn lineage_occurrence_turn_for_delivery(
@@ -1070,6 +1071,7 @@ impl MessageProcessor {
     pub(super) async fn deliver_to_thread(
         &self,
         delivery: &TaskDelivery,
+        linked_author: Option<pioneer_protocol::TurnAuthorSnapshot>,
         completion: Option<pioneer_protocol::TaskEventPayload>,
     ) -> Result<(String, Option<pioneer_crud::AppendedTaskEvent>)> {
         let thread_id = delivery
@@ -1275,6 +1277,7 @@ impl MessageProcessor {
                     .crud_store
                     .materialize_completed_task_delivery_turn_with_completion(
                         pioneer_crud::CompletedTaskDeliveryTurnWrite {
+                            linked_author,
                             thread: &turn_outcome.materialization.thread,
                             sandbox_mode: turn_outcome.materialization.sandbox_mode,
                             started_turn: &turn_outcome.materialization.turn,
@@ -2070,6 +2073,57 @@ mod historical_grant_delivery_tests {
     }
 
     #[pioneer_postgres_test::postgres_test]
+    async fn linked_result_keeps_its_remote_presentation_without_a_local_agent_action() {
+        let fixture = historical_task_fixture(TaskDeliveryMode::Thread).await;
+        let processor = &fixture.processor;
+        fixture
+            .install_historical_grants(&[&fixture.execution.id])
+            .await;
+        let mut delivery = fixture.complete().await;
+        delivery.mode = TaskDeliveryMode::LinkedGateway;
+        let thread = delivery.target_thread_id.as_deref().unwrap();
+        let remote = pioneer_protocol::AgentPresentationSnapshot {
+            agent_identity_id: pioneer_protocol::AgentIdentityId::new("AAAAAAAAAAAAAAAAAAAAA")
+                .unwrap(),
+            agent_execution_id: pioneer_protocol::AgentExecutionId::new("EAAAAAAAAAAAAAAAAAAAA")
+                .unwrap(),
+            identity_source_kind: pioneer_protocol::AgentIdentitySourceKind::NativeAgent,
+            identity_source_revision: 1,
+            display_name: "Remote Pioneer".into(),
+            nickname: "remote".into(),
+            avatar_revision: Some("remote-avatar".into()),
+            role_label: None,
+        }
+        .to_turn_author_snapshot();
+        let (id, _) = processor
+            .deliver_to_thread(&delivery, Some(remote.clone()), None)
+            .await
+            .unwrap();
+        let (replay, _) = processor
+            .deliver_to_thread(&delivery, None, None)
+            .await
+            .unwrap();
+        assert_eq!(id, replay);
+        let (_, turn) = processor
+            .crud_store
+            .get_turn(thread, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            turn.author
+                .is_none_or(|a| a.actor == pioneer_protocol::PersistedActorRef::System)
+        );
+        assert_eq!(
+            processor
+                .timeline_agent_author_for_turn(thread, &id)
+                .await
+                .unwrap(),
+            Some(remote)
+        );
+    }
+
+    #[pioneer_postgres_test::postgres_test]
     async fn historical_result_delivery_and_post_commit_replay_keep_author_receipt_and_originals() {
         for mode in [TaskDeliveryMode::Thread, TaskDeliveryMode::UserNotification] {
             let fixture = historical_task_fixture(mode).await;
@@ -2127,7 +2181,10 @@ mod historical_grant_delivery_tests {
             // acknowledgement outstanding as after a Gateway interruption.
             match mode {
                 TaskDeliveryMode::Thread => {
-                    let (turn_id, _) = processor.deliver_to_thread(&delivery, None).await.unwrap();
+                    let (turn_id, _) = processor
+                        .deliver_to_thread(&delivery, None, None)
+                        .await
+                        .unwrap();
                     let (_, turn) = store
                         .get_turn("continuity-root", &turn_id)
                         .await

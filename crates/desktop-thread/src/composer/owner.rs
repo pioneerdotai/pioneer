@@ -65,7 +65,6 @@ pub(crate) struct ComposerView {
     pub(super) composer_model_picker: Option<(Entity<ComposerModelPickerView>, Subscription)>,
     pub(crate) api_provider_title: Option<fn(&str) -> Option<String>>,
     pub(super) composer_upload_error: Option<String>,
-    pub(super) composer_policy_notice: Option<(DraftId, String)>,
     pub(super) voice: Entity<VoiceInputView>,
     pub(super) files: Arc<dyn ThreadFilePort>,
     pub(super) mount: u64,
@@ -267,7 +266,6 @@ impl ComposerView {
                 composer_model_picker: None,
                 api_provider_title: None,
                 composer_upload_error: None,
-                composer_policy_notice: None,
                 file_operation: None,
                 send_operation: None,
                 file_task: None,
@@ -385,7 +383,6 @@ impl ComposerView {
     ) {
         let local_before = (
             self.composer_upload_error.clone(),
-            self.composer_policy_notice.clone(),
             self.send_operation.clone(),
         );
         let payload = |scope: ClientScope| self.thread_bindings.publication(&scope);
@@ -464,14 +461,12 @@ impl ComposerView {
                 },
             );
         }
-        self.present_composer_authorization_notice();
         self.present_composer_send_outcome();
         let editor_changed = self.controlled_text(window, cx);
         let mentions_changed = self.synchronize_mention_items(window, cx);
         let local_changed = local_before
             != (
                 self.composer_upload_error.clone(),
-                self.composer_policy_notice.clone(),
                 self.send_operation.clone(),
             );
         if self

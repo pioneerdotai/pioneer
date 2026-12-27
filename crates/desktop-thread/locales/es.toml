@@ -1,4 +1,3 @@
-"chat.composer.target.model" = "Elige un modelo disponible en este espacio de trabajo."
 "chat.composer.target.plain" = "Solo puedes enviar texto sin formato a otra puerta de enlace."
 "chat.composer.target.title" = "Destino de ejecución"
 "chat.composer.target.gateway" = "Gateway"

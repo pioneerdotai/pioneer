@@ -106,6 +106,7 @@ pub mod linked_task_closed_request;
 pub mod linked_task_origin;
 pub mod linked_task_reference;
 pub mod linked_turn;
+pub mod linked_turn_author;
 pub mod mcp_audit_event;
 pub mod mcp_server_catalog_snapshot;
 pub mod mcp_server_installation;

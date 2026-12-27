@@ -63,7 +63,7 @@ impl ComposerModelPickerPublication {
                 .map(|e| {
                     (
                         super::target::provider_key(e),
-                        format!("{} · {}", e.name, e.executor.display_name),
+                        super::target::provider_label(e),
                     )
                 })
                 .collect(),
@@ -383,7 +383,7 @@ impl ClientCore {
                 .iter()
                 .map(|e| ComposerModelPickerProvider {
                     id: super::target::provider_key(e),
-                    label: format!("{} · {}", e.name, e.executor.display_name),
+                    label: super::target::provider_label(e),
                     cli_runtime: e.executor.backend != pioneer_protocol::AgentToolBackendKind::Api,
                     capability_target: composer_capability_target_for_provider(None, &[]),
                     mcp_readiness_reason: None,

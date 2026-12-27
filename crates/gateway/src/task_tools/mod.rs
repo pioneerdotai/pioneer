@@ -7483,6 +7483,7 @@ pub(crate) async fn task_turn_item_from_context(
         (progress_preview, error_preview(error))
     };
     Ok(TaskTurnItem {
+        execution_author: None,
         linked: None,
         id: item_id,
         task_id: task.id.clone(),
@@ -9311,6 +9312,7 @@ mod tests {
 
     fn sample_task_turn_item() -> TaskTurnItem {
         TaskTurnItem {
+            execution_author: None,
             linked: None,
             id: "task_task_1234567890123456".to_owned(),
             task_id: "task_1234567890123456".to_owned(),

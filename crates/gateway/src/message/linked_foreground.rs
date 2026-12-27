@@ -270,9 +270,13 @@ impl MessageProcessor {
             ensure!(receipt.turn.id == id, "wrong turn receipt");
             if execute {
                 launch.context = receipt.context.clone();
-                self.admit_foreground(workspace, pair, &address, launch, true, &fingerprint)
+                let binding = self
+                    .admit_foreground(workspace, pair, &address, launch, true, &fingerprint)
                     .await?;
-            } else if local_history && terminal(&receipt.turn) {
+                if !binding.history_owner && !binding.settled && !binding.revoked {
+                    self.send_foreground_progress(binding, true).await;
+                }
+            } else if local_history {
                 let b = self.checked_foreground(pair, &address, &id).await?;
                 self.apply_foreground_result(&b, &receipt).await?;
             }
@@ -839,7 +843,14 @@ impl MessageProcessor {
         } else {
             vec![]
         };
+        let execution_author = if b.executor && !b.history_owner {
+            self.timeline_agent_author_for_turn(&b.thread_id, &b.turn_id)
+                .await?
+        } else {
+            None
+        };
         Ok(ForegroundReceipt {
+            execution_author,
             turn,
             context,
             items,
@@ -856,8 +867,8 @@ impl MessageProcessor {
                 b.history_owner
                     && !b.executor
                     && receipt.turn.id == b.turn_id
-                    && terminal(&receipt.turn),
-                "invalid completion"
+                    && (terminal(&receipt.turn) || receipt.items.is_empty()),
+                "invalid foreground progress"
             );
             let _guard = self
                 .linked_dispatch_lock(&format!("turn:{}", b.turn_id))
@@ -871,6 +882,20 @@ impl MessageProcessor {
                 .context("missing local projection")?;
             if !terminal(&turn) {
                 ensure!(!b.settled, "already settled");
+                if let Some(author) = &receipt.execution_author
+                    && store.remember_linked_turn_author(b, author).await?
+                    && !terminal(&receipt.turn)
+                {
+                    self.notify_semantic_timeline_turn_state_changed(
+                        &b.workspace_id,
+                        &b.thread_id,
+                        &b.turn_id,
+                    )
+                    .await;
+                }
+                if !terminal(&receipt.turn) {
+                    return Ok(());
+                }
                 turn.status = receipt.turn.status.clone();
                 turn.error = receipt.turn.error.clone();
                 store
@@ -931,39 +956,46 @@ impl MessageProcessor {
             if b.thread_id != thread || !b.executor || b.revoked || b.settled {
                 return;
             }
-            let Ok(receipt) = self.foreground_receipt(&b).await else {
-                return;
-            };
-            if !terminal(&receipt.turn) {
-                return;
-            }
-            if b.history_owner {
-                let _ = self.crud_store.settle_linked_turn(&b, false).await;
-                return;
-            }
-            let Some(links) = self.gateway_links.clone() else {
-                return;
-            };
-            let store = self.crud_store.clone();
-            tokio::spawn(async move {
-                let operation =
-                    TaskOperation::Foreground(Box::new(Op::Progress(Box::new(receipt))));
-                if matches!(
-                    links
-                        .task(
-                            &b.pairing,
-                            TaskRequest {
-                                address: b.address(),
-                                operation
-                            }
-                        )
-                        .await,
-                    Ok(TaskReply::Ack)
-                ) {
-                    let _ = store.settle_linked_turn(&b, false).await;
-                }
-            });
+            self.send_foreground_progress(b, false).await;
         })
+    }
+
+    async fn send_foreground_progress(&self, b: Binding, on_admission: bool) {
+        let Ok(receipt) = self.foreground_receipt(&b).await else {
+            return;
+        };
+        let complete = terminal(&receipt.turn);
+        if !complete && (!on_admission || receipt.execution_author.is_none()) {
+            return;
+        }
+        if b.history_owner {
+            if complete {
+                let _ = self.crud_store.settle_linked_turn(&b, false).await;
+            }
+            return;
+        }
+        let Some(links) = self.gateway_links.clone() else {
+            return;
+        };
+        let store = self.crud_store.clone();
+        tokio::spawn(async move {
+            let operation = TaskOperation::Foreground(Box::new(Op::Progress(Box::new(receipt))));
+            if matches!(
+                links
+                    .task(
+                        &b.pairing,
+                        TaskRequest {
+                            address: b.address(),
+                            operation
+                        }
+                    )
+                    .await,
+                Ok(TaskReply::Ack)
+            ) && complete
+            {
+                let _ = store.settle_linked_turn(&b, false).await;
+            }
+        });
     }
 
     pub(super) async fn refresh_foreground_projection(&self, b: &Binding) {
@@ -977,8 +1009,10 @@ impl MessageProcessor {
             )
             .await;
         match state {
-            Ok(TaskReply::Foreground(receipt)) if terminal(&receipt.turn) => {
-                if self.apply_foreground_result(b, &receipt).await.is_ok() {
+            Ok(TaskReply::Foreground(receipt)) => {
+                if self.apply_foreground_result(b, &receipt).await.is_ok()
+                    && terminal(&receipt.turn)
+                {
                     let _ = self
                         .foreground_call(
                             &b.pairing,
@@ -1090,6 +1124,7 @@ impl MessageProcessor {
                 self.apply_foreground_result(
                     b,
                     &ForegroundReceipt {
+                        execution_author: None,
                         turn,
                         context: vec![],
                         items: vec![],

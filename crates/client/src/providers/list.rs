@@ -347,6 +347,17 @@ impl ProviderModelSelectorState {
         self.published = rows;
     }
 
+    /// A published selection is scoped to an identity. Only the underlying
+    /// provider ID belongs in the same catalog lookup as a local selection.
+    pub fn provider_catalog_key<'a>(&self, key: &'a str) -> &'a str {
+        if !self.published.is_empty()
+            && let Some((_, provider)) = key.split_once('/')
+        {
+            return provider;
+        }
+        key
+    }
+
     pub fn provider_rows(&self) -> Vec<ProviderModelSelectorProvider> {
         if !self.published.is_empty() {
             return self

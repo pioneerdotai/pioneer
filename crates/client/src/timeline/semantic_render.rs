@@ -1308,6 +1308,7 @@ mod tests {
             kind: TimelineBlockKind::DetachedTaskRun {
                 codex_retry_notices: Vec::new(),
                 task: TaskTurnItem {
+                    execution_author: None,
                     linked: None,
                     id: "task_anchor_a".to_owned(),
                     task_id: "task_a".to_owned(),

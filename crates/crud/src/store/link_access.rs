@@ -170,6 +170,24 @@ impl CrudStore {
 }
 
 impl CrudStore {
+    pub async fn linked_turn_authors(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, pioneer_protocol::TurnAuthorSnapshot>> {
+        linked::turn_authors(&self.connection, ids).await
+    }
+    pub async fn remember_linked_turn_author(
+        &self,
+        binding: &linked::TurnBinding,
+        author: &pioneer_protocol::TurnAuthorSnapshot,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            binding.history_owner && !binding.executor && !binding.revoked,
+            "not a linked history projection"
+        );
+        let row = linked::prepare_turn_author(&binding.turn_id, author)?;
+        linked::remember_turn_author(&self.connection, row).await
+    }
     pub async fn linked_turn_binding(&self, id: &str) -> Result<Option<linked::TurnBinding>> {
         linked::turn_binding(&self.connection, id).await
     }

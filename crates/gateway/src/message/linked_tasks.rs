@@ -477,6 +477,16 @@ impl MessageProcessor {
         bail!("linked task changed while reading")
     }
 
+    async fn linked_card_author(&self, item: &TaskTurnItem) -> Result<Option<TurnAuthorSnapshot>> {
+        let (Some(thread), Some(turn)) = (
+            item.child_thread_id.as_deref(),
+            item.child_turn_id.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        self.timeline_agent_author_for_turn(thread, turn).await
+    }
+
     async fn read_linked_state(&self, o: &Origin) -> Result<TaskState> {
         let revision = self.crud_store.task_event_frontier(&o.id).await?;
         let task = self
@@ -499,6 +509,7 @@ impl MessageProcessor {
         } else {
             crate::task_tools::task_turn_item_from_response(self, &task).await?
         };
+        anchor.execution_author = self.linked_card_author(&anchor).await?;
         let run_status =
             (anchor.run_id.is_some() && Self::separate_linked_runs(&task)).then_some(anchor.status);
         if task.task.status.is_terminal() || run_status.is_some() {
@@ -871,7 +882,7 @@ impl MessageProcessor {
             item.task_id == state.task_id && item.executor_kind == TaskExecutorKind::Agent,
             "invalid Task state"
         );
-        Self::scope_linked_card(r, &mut item);
+        Self::scope_linked_card(r, &mut item)?;
         let anchor = serde_json::to_string(&item)?;
         let changed = current.attached != next.attached || current.observation != next.observation;
         if current.revision == state.revision
@@ -914,7 +925,13 @@ impl MessageProcessor {
             .any(|t| t.spec.is_recurring() || crate::task_tools::is_webhook_trigger(&t.spec))
     }
 
-    fn scope_linked_card(r: &Reference, item: &mut TaskTurnItem) {
+    fn scope_linked_card(r: &Reference, item: &mut TaskTurnItem) -> Result<()> {
+        ensure!(
+            item.execution_author
+                .as_ref()
+                .is_none_or(TurnAuthorSnapshot::is_execution_author),
+            "invalid linked card author"
+        );
         item.task_id = r.id.clone();
         item.id = crate::task_tools::task_anchor_id(&r.id);
         item.created_by_turn_id = Some(r.turn_id.clone());
@@ -933,6 +950,7 @@ impl MessageProcessor {
                 .as_ref()
                 .map(|id| format!("linked/{}/{}", r.id, id));
         }
+        Ok(())
     }
 
     async fn publish_linked_cards(
@@ -949,6 +967,7 @@ impl MessageProcessor {
             self.publish_linked_anchor(r, occurrence).await?;
             // The schedule has its own card. It must never redirect an older run.
             item.run_id = None;
+            item.execution_author = None;
             if let Some(link) = item.linked.as_mut() {
                 link.run_id = None;
             }
@@ -1524,16 +1543,20 @@ impl MessageProcessor {
             .get_task(&o.id)
             .await?
             .context("missing delivery Task")?;
-        let run_anchor = if Self::separate_linked_runs(&task) {
-            Some(
-                crate::task_tools::task_turn_item_from_response_for_run(
-                    self,
-                    &task,
-                    &d.run_id,
-                    crate::task_tools::task_run_anchor_id(&d.run_id),
-                )
-                .await?,
+        // Composer runs have their own executor, but no parent agent. Deliver
+        // their presentation with the result even if the state update is late.
+        let run_anchor = if Self::separate_linked_runs(&task)
+            || task.agent_specs.iter().any(|spec| spec.depth == 0)
+        {
+            let mut item = crate::task_tools::task_turn_item_from_response_for_run(
+                self,
+                &task,
+                &d.run_id,
+                crate::task_tools::task_run_anchor_id(&d.run_id),
             )
+            .await?;
+            item.execution_author = self.linked_card_author(&item).await?;
+            Some(item)
         } else {
             None
         };
@@ -1611,6 +1634,7 @@ impl MessageProcessor {
                 && result.run_id.len() <= 128,
             "invalid linked delivery"
         );
+        let mut execution_author = None;
         if let Some(mut item) = result.run_anchor.take() {
             let _guard = super::mutation_mutex(&self.linked_views.anchors, &r.id)
                 .await
@@ -1630,9 +1654,12 @@ impl MessageProcessor {
                     && item.executor_kind == TaskExecutorKind::Agent,
                 "invalid delivery card"
             );
-            Self::scope_linked_card(r, &mut item);
-            item.id = crate::task_tools::task_run_anchor_id(&result.run_id);
-            self.publish_linked_anchor(r, item).await?;
+            Self::scope_linked_card(r, &mut item)?;
+            execution_author = item.execution_author.clone();
+            if !item.is_linked_composer_task() {
+                item.id = crate::task_tools::task_run_anchor_id(&result.run_id);
+                self.publish_linked_anchor(r, item).await?;
+            }
         }
         // Cancellation is displayed on the existing card. Acknowledge it
         // after refreshing the card so a retry cannot publish a failure message.
@@ -1643,6 +1670,16 @@ impl MessageProcessor {
         {
             self.refresh_linked_task(r).await?;
             return Ok(result.delivery_id);
+        }
+        // Earlier peers and single delegated runs may only have a stored card.
+        if result.error.is_none() && execution_author.is_none() {
+            execution_author = r
+                .anchor
+                .as_deref()
+                .map(serde_json::from_str::<TaskTurnItem>)
+                .transpose()?
+                .filter(|item| item.run_id.as_ref() == Some(&result.run_id))
+                .and_then(|item| item.execution_author);
         }
         if let Some(data) = &mut result.result {
             data.artifacts.clear();
@@ -1677,7 +1714,8 @@ impl MessageProcessor {
             created_at: now,
             updated_at: now,
         };
-        self.deliver_to_thread(&task_delivery, None).await?;
+        self.deliver_to_thread(&task_delivery, execution_author, None)
+            .await?;
         Ok(result.delivery_id)
     }
 }

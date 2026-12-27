@@ -2060,6 +2060,13 @@ impl MessageProcessor {
                 authors.insert(turn_id.clone(), author);
             }
         }
+        // Remote presentation never participates in execution/authority resolution.
+        let missing = turn_ids
+            .iter()
+            .filter(|id| !authors.contains_key(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        authors.extend(self.crud_store.linked_turn_authors(&missing).await?);
         Ok(authors)
     }
 
@@ -2491,6 +2498,11 @@ impl MessageProcessor {
                 "timeline block `{}` points to non-task item `{item_id}`",
                 row.block_id
             ));
+        };
+        let author = if task.linked.is_some() {
+            task.execution_author.clone()
+        } else {
+            author
         };
         Ok(TimelineBlockKind::DetachedTaskRun {
             task,
@@ -3260,6 +3272,17 @@ mod timeline_handler_unit_tests {
             cli_runtime_pending_request_visible_to_scope(&record, None),
             "trusted internal projections may include already-authorized approvals"
         );
+    }
+
+    #[test]
+    fn linked_execution_author_requires_the_matching_agent_snapshot() {
+        let mut author = agent_authored_turn().author.unwrap();
+        assert!(author.is_execution_author());
+        author.agent.as_mut().unwrap().agent_execution_id =
+            pioneer_protocol::AgentExecutionId::new("E0000000000000000000B").unwrap();
+        assert!(!author.is_execution_author());
+        author.agent = None;
+        assert!(!author.is_execution_author());
     }
 
     #[test]

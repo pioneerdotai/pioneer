@@ -29,6 +29,7 @@ pub enum AuthorizedTurnRuntimeDraft {
 /// canonical DeliverResult action/receipt/outbox.  This prevents both a
 /// timeline ghost before the receipt and a receipt without destination data.
 pub struct CompletedTaskDeliveryTurnWrite<'a> {
+    pub linked_author: Option<pioneer_protocol::TurnAuthorSnapshot>,
     pub thread: &'a Thread,
     pub sandbox_mode: SandboxMode,
     pub started_turn: &'a Turn,
@@ -532,6 +533,20 @@ impl CrudStore {
             (None, PersistedActorRef::System) => {}
             _ => bail!("Task delivery Turn author differs from its event actor"),
         }
+        let linked_author = if let Some(author) = &write.linked_author {
+            if write.actor != PersistedActorRef::System
+                || write.agent_action.is_some()
+                || completion.is_some()
+            {
+                bail!("Linked result presentation cannot replace a local execution");
+            }
+            Some(pioneer_crud_tasks::linked::prepare_turn_author(
+                &write.started_turn.id,
+                author,
+            )?)
+        } else {
+            None
+        };
         let events = vec![
             TurnEventPayload::TurnStarted(TurnStartedEventPayload {
                 thread: write.thread.clone(),
@@ -559,6 +574,7 @@ impl CrudStore {
             None,
             None,
             completion,
+            linked_author,
         )
         .await
         .map(|(_, appended)| appended)
@@ -631,6 +647,7 @@ impl CrudStore {
             None,
             None,
             completion,
+            None,
         )
         .await
         .map(|(_, appended)| appended)
@@ -686,6 +703,7 @@ impl CrudStore {
             None,
             None,
             completion,
+            None,
         )
         .await
         .map(|(_, appended)| appended)

@@ -129,6 +129,7 @@ impl CrudStore {
             execution_graph,
             agent_turn_response,
             None,
+            None,
         )
         .await
         .map(|(graph, _)| graph)
@@ -147,6 +148,7 @@ impl CrudStore {
         execution_graph: Option<AgentExecutionGraphCommitInput>,
         agent_turn_response: Option<AgentTurnResponseInput>,
         delivery_completion: Option<crate::TaskEventPayload>,
+        linked_author: Option<pioneer_entity::linked_turn_author::Model>,
     ) -> Result<(
         Option<AgentExecutionGraphCommitResult>,
         Option<crate::AppendedTaskEvent>,
@@ -184,6 +186,7 @@ impl CrudStore {
                     execution_graph.clone(),
                     agent_turn_response.clone(),
                     delivery_completion.clone(),
+                    linked_author.clone(),
                     None,
                 )
             })
@@ -264,6 +267,7 @@ impl CrudStore {
                 None,
                 None,
                 None,
+                None,
                 Some(reference.clone()),
             )
         })
@@ -286,6 +290,7 @@ impl CrudStore {
         execution_graph: Option<AgentExecutionGraphCommitInput>,
         agent_turn_response: Option<AgentTurnResponseInput>,
         delivery_completion: Option<crate::TaskEventPayload>,
+        linked_author: Option<pioneer_entity::linked_turn_author::Model>,
         linked_reference: Option<crate::LinkedTaskReference>,
     ) -> futures_util::future::BoxFuture<
         'a,
@@ -510,6 +515,9 @@ impl CrudStore {
             }
         }
 
+        if let Some(author) = linked_author {
+            changed |= pioneer_crud_tasks::linked::remember_turn_author(&transaction, author).await?;
+        }
         if let Some(reference) = linked_reference {
             pioneer_crud_tasks::linked::reserve(&transaction, reference).await?;
         }

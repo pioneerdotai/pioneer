@@ -108,7 +108,8 @@ impl ModelPicker {
         let provider_title = selector
             .selected_provider()
             .and_then(|id| {
-                api_title(self.api_title, id).or_else(|| selector.selected_provider_label())
+                api_title(self.api_title, selector.provider_catalog_key(id))
+                    .or_else(|| selector.selected_provider_label())
             })
             .unwrap_or_else(|| text("provider_placeholder"));
         let provider = if self.fixed_provider {
@@ -117,7 +118,9 @@ impl ModelPicker {
             let selected = selector.selected_provider().map(str::to_owned);
             let mut rows = selector.provider_rows();
             for row in &mut rows {
-                if let Some(title) = api_title(self.api_title, &row.id) {
+                if let Some(title) =
+                    api_title(self.api_title, selector.provider_catalog_key(&row.id))
+                {
                     row.label = title;
                 }
             }

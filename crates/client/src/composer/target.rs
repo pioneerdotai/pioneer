@@ -57,6 +57,12 @@ pub struct TargetState {
     pub failed: bool,
     pub generation: u64,
 }
+pub(super) fn provider_label(e: &ComposerExecutor) -> String {
+    match e.executor.backend {
+        pioneer_protocol::AgentToolBackendKind::Api => e.executor.provider_id.clone(),
+        _ => e.name.clone(),
+    }
+}
 pub(super) fn provider_key(e: &ComposerExecutor) -> String {
     format!("{}/{}", e.identity, e.executor.provider_id)
 }
@@ -480,6 +486,46 @@ mod tests {
         assert_eq!(target.active_name, "source");
         assert_eq!(target.active_workspace, "source-workspace");
         assert_eq!(d.selected_model.as_deref(), Some("model"));
+    }
+
+    #[test]
+    fn remote_choices_use_the_local_provider_title_without_leaking_the_routing_key() {
+        let mut executor = editing().executors.remove(0);
+        executor.name = "Pioneer".into();
+        executor.executor.provider_id = "openai".into();
+        executor.executor.display_name = "openai".into();
+        let key = provider_key(&executor);
+        let mut picker =
+            crate::providers::list::ProviderModelSelectorState::new(Some(key.clone()), None);
+        picker.set_published_providers(vec![(key.clone(), provider_label(&executor))]);
+        assert_eq!(picker.provider_catalog_key(&key), "openai");
+        assert_eq!(picker.selected_provider_label().as_deref(), Some("openai"));
+        assert_eq!(picker.selected_provider(), Some(key.as_str()));
+
+        executor.name = "Codex".into();
+        executor.executor.provider_id = "cli_runtime:codex".into();
+        executor.executor.display_name = "codex".into();
+        executor.executor.backend = AgentToolBackendKind::Cli;
+        assert_eq!(provider_label(&executor), "Codex");
+        assert_eq!(
+            picker.provider_catalog_key(&provider_key(&executor)),
+            "cli_runtime:codex"
+        );
+    }
+
+    #[test]
+    fn unmatched_destination_leaves_the_model_empty_and_send_disabled() {
+        for (provider, model) in [("api", "missing"), ("other", "model")] {
+            let mut target = editing();
+            let domain = ComposerDomainState {
+                selected_provider: Some(provider.into()),
+                selected_model: Some(model.into()),
+                ..Default::default()
+            };
+            assert!(target.save(&domain));
+            assert!(target.saved.as_ref().unwrap().destination.is_none());
+            assert!(!target.ready(&domain));
+        }
     }
 
     #[test]

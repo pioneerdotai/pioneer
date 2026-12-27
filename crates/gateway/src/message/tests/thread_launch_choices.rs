@@ -8192,6 +8192,71 @@ async fn linked_foreground_admission_is_fenced_and_replay_is_exact() {
     assert!(replay.settled);
     assert_eq!(replay.admission, "{}");
 
+    // The history owner persists a presentation, never a local execution
+    // or a replacement for the owner of the original input.
+    let projection = store
+        .reserve_linked_turn(pioneer_crud::LinkedTurnBinding {
+            thread_id: context.thread_id.clone(),
+            history_owner: true,
+            executor: false,
+            ..binding(&context.turn_id)
+        })
+        .await
+        .unwrap();
+    let before = store
+        .get_turn(&context.thread_id, &context.turn_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .1
+        .author;
+    let remote = pioneer_protocol::TurnAuthorSnapshot {
+        actor: pioneer_protocol::PersistedActorRef::System,
+        display_name: "Remote Codex".into(),
+        nickname: "codex".into(),
+        avatar_revision: None,
+        cli_runtime_kind: Some(pioneer_protocol::CLIAgentRuntimeKind::Codex),
+        agent: None,
+    };
+    let mut invalid = remote.clone();
+    invalid.actor = pioneer_protocol::PersistedActorRef::Principal(
+        authenticated_test_superuser().principal_id.clone(),
+    );
+    assert!(
+        store
+            .remember_linked_turn_author(&projection, &invalid)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .remember_linked_turn_author(&projection, &remote)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .remember_linked_turn_author(&projection, &remote)
+            .await
+            .unwrap()
+    );
+    store.settle_linked_turn(&projection, false).await.unwrap();
+    let authors = store
+        .linked_turn_authors(std::slice::from_ref(&context.turn_id))
+        .await
+        .unwrap();
+    assert_eq!(authors.get(&context.turn_id), Some(&remote));
+    assert_eq!(
+        store
+            .get_turn(&context.thread_id, &context.turn_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .author,
+        before
+    );
+
     let racing = binding("concurrent");
     let (created, closed) = tokio::join!(
         store.reserve_linked_turn(racing.clone()),

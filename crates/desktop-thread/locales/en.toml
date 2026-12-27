@@ -1,4 +1,3 @@
-"chat.composer.target.model" = "Choose a model available in the selected workspace."
 "chat.composer.target.plain" = "Only plain text can be sent to another gateway."
 "chat.composer.target.title" = "Execution destination"
 "chat.composer.target.gateway" = "Gateway"

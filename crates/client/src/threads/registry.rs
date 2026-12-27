@@ -3583,6 +3583,7 @@ mod tests {
     fn composer_anchor() -> TurnItem {
         TurnItem::Task {
             item: TaskTurnItem {
+                execution_author: None,
                 linked: None,
                 id: "task_run_run".into(),
                 task_id: "task".into(),

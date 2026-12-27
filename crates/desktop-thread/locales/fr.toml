@@ -1,4 +1,3 @@
-"chat.composer.target.model" = "Choisissez un modèle disponible dans cet espace de travail."
 "chat.composer.target.plain" = "Seul le texte brut peut être envoyé à une autre passerelle."
 "chat.composer.target.title" = "Destination d’exécution"
 "chat.composer.target.gateway" = "Passerelle"

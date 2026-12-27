@@ -393,8 +393,25 @@ pub enum ForegroundOperation {
     },
 }
 
+impl TurnAuthorSnapshot {
+    /// A peer can supply presentation for its executor, never a user's identity.
+    pub fn is_execution_author(&self) -> bool {
+        !self.display_name.trim().is_empty()
+            && match (&self.actor, &self.agent) {
+                (PersistedActorRef::AgentExecution(id), Some(agent)) => {
+                    id == &agent.agent_execution_id
+                }
+                (PersistedActorRef::System, None) => self.cli_runtime_kind.is_some(),
+                _ => false,
+            }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ForegroundReceipt {
+    /// The executor's timeline identity, distinct from the human turn author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_author: Option<TurnAuthorSnapshot>,
     pub turn: Turn,
     pub context: Vec<serde_json::Value>,
     pub items: Vec<TurnItem>,

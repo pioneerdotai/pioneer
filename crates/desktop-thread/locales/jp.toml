@@ -1,4 +1,3 @@
-"chat.composer.target.model" = "選択したワークスペースで利用できるモデルを選んでください。"
 "chat.composer.target.plain" = "別のゲートウェイに送信できるのはプレーンテキストのみです。"
 "chat.composer.target.title" = "実行先"
 "chat.composer.target.gateway" = "ゲートウェイ"
