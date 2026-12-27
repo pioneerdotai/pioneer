@@ -525,7 +525,7 @@ impl ProviderModelSelectorState {
         self.cli_runtimes.iter().any(|runtime| {
             runtime.runtime_id == runtime_id
                 && self.includes_cli_runtime(runtime)
-                && cli_runtime_visible_in_model_selector(runtime)
+                && runtime.visible_in_model_selector()
         })
     }
 
@@ -644,9 +644,9 @@ pub fn provider_ready_for_model_selector(
         return true;
     };
 
-    runtimes.iter().any(|runtime| {
-        runtime.runtime_id == runtime_id && cli_runtime_visible_in_model_selector(runtime)
-    })
+    runtimes
+        .iter()
+        .any(|runtime| runtime.runtime_id == runtime_id && runtime.visible_in_model_selector())
 }
 
 pub fn resolve_cli_runtime_execution_backend(
@@ -719,7 +719,7 @@ pub fn provider_models_response_from_cli_runtime_models_response(
 }
 
 fn cli_runtime_provider_row(runtime: &RuntimeSummary) -> Option<ProviderModelSelectorProvider> {
-    if !cli_runtime_visible_in_model_selector(runtime) {
+    if !runtime.visible_in_model_selector() {
         return None;
     }
 
@@ -731,12 +731,6 @@ fn cli_runtime_provider_row(runtime: &RuntimeSummary) -> Option<ProviderModelSel
             runtime_kind: runtime.kind,
         },
     })
-}
-
-fn cli_runtime_visible_in_model_selector(runtime: &RuntimeSummary) -> bool {
-    runtime.enabled
-        && runtime.capabilities.supports_threads
-        && runtime.capabilities.supports_model_list
 }
 
 fn provider_model_from_runtime_model(

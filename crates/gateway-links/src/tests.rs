@@ -3,6 +3,28 @@ use axum::{Router, extract::WebSocketUpgrade, routing::get};
 use std::sync::Mutex as Lock;
 use tokio::time::{sleep, timeout};
 
+#[test]
+fn composer_catalog_uses_legacy_queries_if_either_side_lacks_presentation() {
+    let query = |identity| Query::Composer {
+        publication: "space".into(),
+        identity,
+    };
+    let id = pioneer_protocol::AgentIdentityId::new("A12345678901234567890").unwrap();
+    for (client, peer) in [(false, true), (true, false), (false, false)] {
+        let negotiated = |identity| {
+            query(identity)
+                .with_model_presentation(client)
+                .with_model_presentation(peer)
+        };
+        assert!(
+            matches!(negotiated(None), Query::Agents { publication } if publication == "space")
+        );
+        assert!(
+            matches!(negotiated(Some(id.clone())), Query::Models { publication, identity } if publication == "space" && identity == id)
+        );
+    }
+}
+
 #[derive(Default)]
 struct Memory(Lock<Option<String>>);
 impl Vault for Memory {
@@ -508,24 +530,26 @@ impl CatalogSource for CatalogFixture {
                         })
                         .collect(),
                 )),
-                Query::Models { publication, .. } if publication == "large" => {
-                    Ok(Catalog::Models(vec![
-                        pioneer_protocol::AgentToolExecutorModels {
-                            provider_id: "large".into(),
-                            display_name: "Many models".into(),
-                            backend: pioneer_protocol::AgentToolBackendKind::Api,
-                            default_model_id: Some("model-0".into()),
-                            unavailable_reason: None,
-                            models: (0..4096)
-                                .map(|i| pioneer_protocol::AgentToolModelOption {
-                                    id: format!("model-{i}"),
-                                    display_name: "М".repeat(1024),
-                                    reasoning: None,
-                                })
-                                .collect(),
-                        },
-                    ]))
-                }
+                Query::Composer {
+                    publication,
+                    identity: Some(_),
+                } if publication == "large" => Ok(Catalog::Models(vec![
+                    pioneer_protocol::AgentToolExecutorModels {
+                        provider_id: "large".into(),
+                        display_name: "Many models".into(),
+                        backend: pioneer_protocol::AgentToolBackendKind::Api,
+                        default_model_id: Some("model-0".into()),
+                        unavailable_reason: None,
+                        models: (0..4096)
+                            .map(|i| pioneer_protocol::AgentToolModelOption {
+                                id: format!("model-{i}"),
+                                display_name: "М".repeat(1024),
+                                description: Some(format!("Описание {i}")),
+                                reasoning: None,
+                            })
+                            .collect(),
+                    },
+                ])),
                 Query::Agents { publication } if publication == "slow" => {
                     sleep(Duration::from_millis(300)).await;
                     Ok(Catalog::Agents(vec![]))
@@ -627,12 +651,14 @@ fn catalog_capability_is_optional_for_v1_peers() {
         panic!()
     };
     assert!(!peer.composer);
+    assert!(!peer.model_presentation);
     assert_eq!(peer.attached, 0);
     assert_eq!(peer.catalog, 0);
     assert!(!peer.catalog_pages);
     let frame = serde_json::to_value(Frame::Identify(wire::LinkIdentity {
         attached: 0,
         composer: true,
+        model_presentation: true,
         machine: old.clone(),
         catalog: 1,
         catalog_pages: true,
@@ -657,9 +683,11 @@ async fn catalog_pages_preserve_nested_models_and_queue_more_than_four_requests(
         futures_util::future::join_all((0..16).map(|_| a.read_catalog(&peer, Query::Spaces)));
     let big = a.read_catalog(
         &peer,
-        Query::Models {
+        Query::Composer {
             publication: "large".into(),
-            identity: pioneer_protocol::AgentIdentityId::new("A12345678901234567890").unwrap(),
+            identity: Some(
+                pioneer_protocol::AgentIdentityId::new("A12345678901234567890").unwrap(),
+            ),
         },
     );
     let (models, spaces) = tokio::join!(big, queue);
@@ -675,6 +703,7 @@ async fn catalog_pages_preserve_nested_models_and_queue_more_than_four_requests(
     for (i, model) in providers[0].models.iter().enumerate() {
         assert_eq!(model.id, format!("model-{i}"));
         assert_eq!(model.display_name, "М".repeat(1024));
+        assert_eq!(model.description, Some(format!("Описание {i}")));
     }
     assert_eq!(a.catalog_budget.available_permits(), 128 * 1024 * 1024);
     a.shutdown();

@@ -203,6 +203,13 @@
     "AgentToolModelOption": {
       "type": "object",
       "properties": {
+        "description": {
+          "description": "Provider copy for the interactive picker. Omitted from tool results.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "displayName": {
           "type": "string"
         },

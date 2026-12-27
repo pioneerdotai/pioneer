@@ -569,6 +569,7 @@ impl ChoicePopover {
                 .overflow_y_scroll()
                 .track_scroll(&scroll)
                 .p_2()
+                .gap_1()
                 .children(rows.iter().enumerate().map(|(i, row)| {
                     option_row(
                         format!("{id}-{i}"),
@@ -592,12 +593,7 @@ impl ChoicePopover {
                             .child(
                                 v_flex()
                                     .min_w_0()
-                                    .child(
-                                        div()
-                                            .font_semibold()
-                                            .text_ellipsis()
-                                            .child(row.label.clone()),
-                                    )
+                                    .child(div().text_ellipsis().child(row.label.clone()))
                                     .when_some(row.detail.clone(), |r, d| {
                                         r.child(
                                             div().text_xs().opacity(0.7).text_ellipsis().child(d),

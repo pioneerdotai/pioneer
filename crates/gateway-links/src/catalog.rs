@@ -27,6 +27,31 @@ pub enum Query {
         publication: String,
         identity: AgentIdentityId,
     },
+    /// Use the same catalog, grants and paging, with the provider's UI order and descriptions.
+    Composer {
+        publication: String,
+        identity: Option<AgentIdentityId>,
+    },
+}
+
+impl Query {
+    /// Both the requesting client and the actual peer connection must support presentation.
+    /// A peer may have both a new and a draining old session.
+    pub fn with_model_presentation(self, model_presentation: bool) -> Self {
+        match self {
+            Self::Composer {
+                publication,
+                identity,
+            } if !model_presentation => match identity {
+                Some(identity) => Self::Models {
+                    publication,
+                    identity,
+                },
+                None => Self::Agents { publication },
+            },
+            query => query,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,8 +107,13 @@ impl Catalog {
     fn empty(query: &Query) -> Self {
         match query {
             Query::Spaces => Self::Spaces(Vec::new()),
-            Query::Agents { .. } => Self::Agents(Vec::new()),
-            Query::Models { .. } => Self::Models(Vec::new()),
+            Query::Agents { .. } | Query::Composer { identity: None, .. } => {
+                Self::Agents(Vec::new())
+            }
+            Query::Models { .. }
+            | Query::Composer {
+                identity: Some(_), ..
+            } => Self::Models(Vec::new()),
         }
     }
 
@@ -417,7 +447,7 @@ impl Links {
                     waiting.insert(seq, Pending { reply: call.reply, bytes: vec![],expires:Instant::now()+READ_IDLE,
                         catalog:ch.catalog_pages.then(|| Catalog::empty(&call.query)),offset:0,
                         reservation:self.catalog_budget.clone().try_acquire_many_owned(0).map_err(|_|Problem::Busy)? });
-                    Frame::Catalog { id: seq, query: call.query }
+                    Frame::Catalog { id: seq, query: call.query.with_model_presentation(ch.model_presentation) }
                 }
                 received = ch.read() => match received? {
                     Frame::Ping if !dialer => {

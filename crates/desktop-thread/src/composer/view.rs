@@ -389,6 +389,7 @@ impl ComposerView {
                                             .items_center()
                                             .gap_2()
                                             .when(policy.allows_attachments, |this| this.child(self.render_composer_add_menu(cx)))
+                                            .when_some(execution_target, |this, picker| this.child(picker))
                                             .when_some(mention_picker, |this, picker| {
                                                 this.child(picker)
                                             })
@@ -398,7 +399,6 @@ impl ComposerView {
                                             .when(!message_mode, |this| {
                                                 this.child(self.render_composer_model_selector(cx))
                                             })
-                                            .when_some(execution_target,|this,picker|this.child(picker))
                                             .when_some(speech_voice, |this, voice| this.child(voice)),
                                     )
                                     .child(

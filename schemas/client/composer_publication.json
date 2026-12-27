@@ -33,15 +33,15 @@
     "mode_policy": {
       "$ref": "#/$defs/ComposerModePolicy",
       "default": {
+        "allows_attachments": true,
+        "allows_reasoning": false,
+        "allows_runtimes": false,
+        "allows_steering": true,
+        "allows_tools": false,
         "mode": "Message",
         "purpose": "chat",
-        "uses_model": false,
         "shows_permissions": false,
-        "allows_tools": false,
-        "allows_attachments": true,
-        "allows_runtimes": false,
-        "allows_reasoning": false,
-        "allows_steering": true
+        "uses_model": false
       }
     },
     "model_display": {
@@ -110,6 +110,24 @@
     },
     "selected_provider_ready": {
       "type": "boolean"
+    },
+    "targets": {
+      "$ref": "#/$defs/TargetState",
+      "default": {
+        "active_address": "",
+        "active_name": "",
+        "active_workspace": "",
+        "editing": false,
+        "executors": [],
+        "failed": false,
+        "gateway": null,
+        "gateways": [],
+        "generation": 0,
+        "loading": false,
+        "saved": null,
+        "spaces": [],
+        "workspace": null
+      }
     },
     "thread_id": {
       "type": "string"
@@ -306,6 +324,89 @@
         }
       },
       "additionalProperties": false
+    },
+    "AgentToolBackendKind": {
+      "description": "Deliberately contains only a backend class.  Runtime instance IDs and\nprovider/model configuration remain server-side implementation details.",
+      "type": "string",
+      "enum": [
+        "api",
+        "cli",
+        "acp"
+      ]
+    },
+    "AgentToolExecutorModels": {
+      "type": "object",
+      "properties": {
+        "backend": {
+          "$ref": "#/$defs/AgentToolBackendKind"
+        },
+        "defaultModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentToolModelOption"
+          }
+        },
+        "providerId": {
+          "description": "The providerId accepted by launch.profile.kind=model. For a CLI this\nidentifies its configured instance, never a runtime session or secret.",
+          "type": "string"
+        },
+        "unavailableReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "providerId",
+        "displayName",
+        "backend",
+        "models"
+      ]
+    },
+    "AgentToolModelOption": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "Provider copy for the interactive picker. Omitted from tool results.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "reasoning": {
+          "description": "None means unknown. An empty effort list does not prove lack of support.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderModelReasoningCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "displayName"
+      ]
     },
     "AppContextAttachment": {
       "type": "object",
@@ -643,6 +744,19 @@
             "App": {
               "type": "object",
               "properties": {
+                "app_id": {
+                  "type": "string"
+                },
+                "dark_icon": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ImageReference"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "expected_revision": {
                   "type": "integer",
                   "format": "int64"
@@ -655,22 +769,7 @@
                     {
                       "type": "null"
                     }
-                  ],
-                  "default": null
-                },
-                "app_id": {
-                  "type": "string"
-                },
-                "dark_icon": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/ImageReference"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "default": null
+                  ]
                 }
               },
               "required": [
@@ -694,9 +793,6 @@
                   "type": "integer",
                   "format": "int64"
                 },
-                "plugin_id": {
-                  "type": "string"
-                },
                 "icon": {
                   "anyOf": [
                     {
@@ -705,8 +801,10 @@
                     {
                       "type": "null"
                     }
-                  ],
-                  "default": null
+                  ]
+                },
+                "plugin_id": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -973,6 +1071,9 @@
             "chat": {
               "$ref": "#/$defs/ComposerModelSelectionState"
             },
+            "decision": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
             "embeddings": {
               "$ref": "#/$defs/ComposerModelSelectionState"
             },
@@ -1050,20 +1151,7 @@
         "selected_service_mode": {
           "anyOf": [
             {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "authority": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "authority"
-              ],
-              "additionalProperties": false
+              "$ref": "#/$defs/NativeServiceModeSelection"
             },
             {
               "type": "null"
@@ -1087,6 +1175,44 @@
       "additionalProperties": false,
       "required": [
         "capability_target"
+      ]
+    },
+    "ComposerExecutor": {
+      "type": "object",
+      "properties": {
+        "executor": {
+          "$ref": "#/$defs/AgentToolExecutorModels"
+        },
+        "identity": {
+          "$ref": "#/$defs/AgentIdentityId"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "identity",
+        "name",
+        "executor"
+      ]
+    },
+    "ComposerGateway": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "$ref": "#/$defs/Machine"
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "supported": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "machine",
+        "status",
+        "supported"
       ]
     },
     "ComposerMentionSelection": {
@@ -1326,20 +1452,7 @@
         "selected_service_mode": {
           "anyOf": [
             {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "authority": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "authority"
-              ],
-              "additionalProperties": false
+              "$ref": "#/$defs/NativeServiceModeSelection"
             },
             {
               "type": "null"
@@ -1393,6 +1506,17 @@
             "string",
             "null"
           ]
+        },
+        "destination": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Destination"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "draft": {
           "$ref": "#/$defs/ComposerDomainDraft"
@@ -1886,6 +2010,39 @@
         "inaccessible"
       ]
     },
+    "Destination": {
+      "type": "object",
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "identity": {
+          "$ref": "#/$defs/AgentIdentityId"
+        },
+        "label": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "target": {
+          "$ref": "#/$defs/LinkedTaskTarget"
+        }
+      },
+      "required": [
+        "target",
+        "identity",
+        "provider",
+        "model",
+        "label"
+      ]
+    },
     "ExecutionDraftReconciliation": {
       "type": "object",
       "properties": {
@@ -1995,6 +2152,7 @@
       "additionalProperties": false
     },
     "ImageReference": {
+      "description": "Immutable image reference. Published paths are authenticated Gateway storage links.",
       "type": "object",
       "properties": {
         "path": {
@@ -2007,8 +2165,42 @@
       "required": [
         "path",
         "revision"
-      ],
-      "description": "Immutable image reference. Gateway inventory exposes a native storage link, never image bytes."
+      ]
+    },
+    "LinkedTaskTarget": {
+      "type": "object",
+      "properties": {
+        "gatewayId": {
+          "type": "string"
+        },
+        "publicationId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "gatewayId",
+        "publicationId"
+      ]
+    },
+    "Machine": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "os"
+      ]
     },
     "McpScopeKind": {
       "type": "string",
@@ -2027,6 +2219,23 @@
         "embeddings",
         "decision",
         "transcription"
+      ]
+    },
+    "NativeServiceModeSelection": {
+      "description": "Explicit choice uses the existing endpoint/credential/model authority proof.\nAbsence means Standard; Inherit belongs to the enclosing model selection.",
+      "type": "object",
+      "properties": {
+        "authority": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "authority"
       ]
     },
     "PersistedActorRef": {
@@ -2103,6 +2312,51 @@
         "model"
       ]
     },
+    "ProviderModelReasoningCapabilities": {
+      "type": "object",
+      "properties": {
+        "default_effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort_options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mandatory": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningCapabilitySource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "supported": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "supports_token_budget": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
     "PublicError": {
       "description": "Stable, bounded failure presentation shared by RPC, voice and task\nexecution surfaces. Raw source chains are never part of this type.",
       "type": "object",
@@ -2171,6 +2425,15 @@
         "observation"
       ]
     },
+    "ReasoningCapabilitySource": {
+      "type": "string",
+      "enum": [
+        "provider_metadata",
+        "cli_metadata",
+        "config_override",
+        "unknown"
+      ]
+    },
     "SafeRouteProvenance": {
       "type": "object",
       "properties": {
@@ -2215,6 +2478,42 @@
         "mode"
       ]
     },
+    "SavedTarget": {
+      "type": "object",
+      "properties": {
+        "destination": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Destination"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "executors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ComposerExecutor"
+          }
+        },
+        "gateway_name": {
+          "type": "string"
+        },
+        "pair": {
+          "$ref": "#/$defs/LinkedTaskTarget"
+        },
+        "workspace_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "gateway_name",
+        "workspace_name",
+        "pair",
+        "executors"
+      ]
+    },
     "SkillId": {
       "type": "string",
       "maxLength": 21,
@@ -2226,6 +2525,111 @@
       "maxLength": 21,
       "minLength": 21,
       "pattern": "^[A-Za-z0-9]{21}$"
+    },
+    "Space": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ]
+    },
+    "Status": {
+      "type": "string",
+      "enum": [
+        "connecting",
+        "online",
+        "offline",
+        "paused",
+        "revoked"
+      ]
+    },
+    "TargetState": {
+      "type": "object",
+      "properties": {
+        "active_address": {
+          "type": "string"
+        },
+        "active_name": {
+          "type": "string"
+        },
+        "active_workspace": {
+          "type": "string"
+        },
+        "editing": {
+          "type": "boolean"
+        },
+        "executors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ComposerExecutor"
+          }
+        },
+        "failed": {
+          "type": "boolean"
+        },
+        "gateway": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gateways": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ComposerGateway"
+          }
+        },
+        "generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "loading": {
+          "type": "boolean"
+        },
+        "saved": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SavedTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "spaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Space"
+          }
+        },
+        "workspace": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "active_name",
+        "active_address",
+        "active_workspace",
+        "gateways",
+        "editing",
+        "spaces",
+        "executors",
+        "loading",
+        "failed",
+        "generation"
+      ]
     },
     "TextElement": {
       "type": "object",
@@ -2300,6 +2704,46 @@
       },
       "required": [
         "turnId"
+      ]
+    },
+    "TurnAppCapabilitySummary": {
+      "type": "object",
+      "properties": {
+        "appId": {
+          "type": "string"
+        },
+        "darkIcon": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "icon": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "appId",
+        "expectedRevision",
+        "label"
       ]
     },
     "TurnAuthorSnapshot": {
@@ -2410,6 +2854,9 @@
         {
           "type": "object",
           "properties": {
+            "appId": {
+              "type": "string"
+            },
             "expectedRevision": {
               "type": "integer",
               "format": "int64"
@@ -2417,11 +2864,9 @@
             "type": {
               "type": "string",
               "const": "app"
-            },
-            "appId": {
-              "type": "string"
             }
           },
+          "additionalProperties": false,
           "required": [
             "type",
             "appId",
@@ -2443,6 +2888,7 @@
               "const": "plugin"
             }
           },
+          "additionalProperties": false,
           "required": [
             "type",
             "pluginId",
@@ -2470,6 +2916,7 @@
               "const": "skill"
             }
           },
+          "additionalProperties": false,
           "required": [
             "type",
             "skillId"
@@ -2486,6 +2933,7 @@
               "const": "skillPack"
             }
           },
+          "additionalProperties": false,
           "required": [
             "type",
             "packId"
@@ -2505,6 +2953,7 @@
               "const": "mcpServer"
             }
           },
+          "additionalProperties": false,
           "required": [
             "type",
             "name",
@@ -2528,6 +2977,7 @@
               "const": "mcpTool"
             }
           },
+          "additionalProperties": false,
           "required": [
             "type",
             "serverName",
@@ -2631,12 +3081,6 @@
           "type": "integer",
           "format": "int64"
         },
-        "label": {
-          "type": "string"
-        },
-        "pluginId": {
-          "type": "string"
-        },
         "icon": {
           "anyOf": [
             {
@@ -2645,8 +3089,13 @@
             {
               "type": "null"
             }
-          ],
-          "default": null
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "pluginId": {
+          "type": "string"
         }
       },
       "required": [
@@ -3163,6 +3612,22 @@
           "type": "object",
           "properties": {
             "capability": {
+              "$ref": "#/$defs/TurnAppCapabilitySummary"
+            },
+            "type": {
+              "type": "string",
+              "const": "app"
+            }
+          },
+          "required": [
+            "type",
+            "capability"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "capability": {
               "$ref": "#/$defs/TurnSkillPackCapabilitySummary"
             },
             "type": {
@@ -3598,6 +4063,16 @@
             }
           ]
         },
+        "service_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeServiceModeSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "thread_id": {
           "description": "Thread that receives the gateway-created turn after transcription.",
           "type": "string"
@@ -3609,29 +4084,6 @@
         "workspace_id": {
           "description": "Workspace active when the voice session starts.\n\n`TurnStartParams` is still thread-scoped; the gateway keeps the\nworkspace here to validate/session-route the frozen voice context.",
           "type": "string"
-        },
-        "service_mode": {
-          "anyOf": [
-            {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "authority": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "authority"
-              ],
-              "additionalProperties": false
-            },
-            {
-              "type": "null"
-            }
-          ]
         }
       },
       "required": [

@@ -365,6 +365,7 @@ impl Links {
             machine: self.local.clone(),
             catalog: 1,
             catalog_pages: true,
+            model_presentation: true,
             tasks: u8::from(self.task_source.get().is_some()),
             composer: self.task_source.get().is_some(),
             attached: if self.task_source.get().is_some() {
@@ -382,6 +383,7 @@ impl Links {
         ch.attached = if ch.tasks { peer.attached.min(2) } else { 0 };
         ch.catalog = peer.catalog == 1;
         ch.catalog_pages = ch.catalog && peer.catalog_pages;
+        ch.model_presentation = ch.catalog && peer.model_presentation;
         self.validate_peer(&peer.machine)?;
         Ok(peer.machine)
     }

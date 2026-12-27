@@ -2,7 +2,9 @@
 //! users. The owner publishes workspaces and the caller narrows visibility.
 use super::{
     MessageProcessor,
-    agent_action_tools::{CatalogReader, models_for_reader, workspace_identities},
+    agent_action_tools::{
+        CatalogReader, models_for_reader, workspace_identities, workspace_identities_in_order,
+    },
 };
 use crate::authorization::{ExecutionAuthorizationContext, ResourceAction};
 use futures_util::future::BoxFuture;
@@ -180,6 +182,7 @@ impl MessageProcessor {
     }
 
     pub(super) async fn published_catalog(&self, pairing: &str, query: Query) -> Result<Catalog> {
+        let presentation = matches!(query, Query::Composer { .. });
         let (publication, identity) = match query {
             Query::Spaces => {
                 let local = self
@@ -203,6 +206,10 @@ impl MessageProcessor {
                         .collect(),
                 ));
             }
+            Query::Composer {
+                publication,
+                identity,
+            } => (publication, identity),
             Query::Agents { publication } => (publication, None),
             Query::Models {
                 publication,
@@ -210,7 +217,17 @@ impl MessageProcessor {
             } => (publication, Some(identity)),
         };
         let space = self.published_space(pairing, &publication).await?;
-        let agents = workspace_identities(self, space.id())
+        let picker_runtimes = if presentation && identity.is_none() {
+            Some(
+                self.cli_runtime_readiness_snapshot_or_seed(space.id())
+                    .await
+                    .map_err(|_| Problem::Storage)?
+                    .runtimes,
+            )
+        } else {
+            None
+        };
+        let agents = workspace_identities_in_order(self, space.id(), picker_runtimes.as_deref())
             .await
             .map_err(|_| Problem::Storage)?;
         let result = if let Some(id) = identity {
@@ -237,7 +254,11 @@ impl MessageProcessor {
                 self,
                 agent,
                 &source.source_id,
-                CatalogReader::Published(&space),
+                if presentation {
+                    CatalogReader::Composer(&space)
+                } else {
+                    CatalogReader::Published(&space)
+                },
             )
             .await
             .map_err(|_| Problem::Storage)?;
@@ -506,14 +527,14 @@ impl MessageProcessor {
             if !output.workspaces.iter().any(|s| s.id == publication) {
                 return Err(Problem::Forbidden);
             }
-            let Catalog::Agents(agents) = links
-                .read_catalog(
-                    &peer,
-                    Query::Agents {
-                        publication: publication.clone(),
-                    },
-                )
-                .await?
+            let catalog_query = |identity| {
+                Query::Composer {
+                    publication: publication.clone(),
+                    identity,
+                }
+                .with_model_presentation(query.model_presentation)
+            };
+            let Catalog::Agents(agents) = links.read_catalog(&peer, catalog_query(None)).await?
             else {
                 return Err(Problem::Incompatible);
             };
@@ -538,13 +559,7 @@ impl MessageProcessor {
                     continue;
                 }
                 let Catalog::Models(models) = links
-                    .read_catalog(
-                        &peer,
-                        Query::Models {
-                            publication: publication.clone(),
-                            identity: agent.identity_id.clone(),
-                        },
-                    )
+                    .read_catalog(&peer, catalog_query(Some(agent.identity_id.clone())))
                     .await?
                 else {
                     return Err(Problem::Incompatible);
@@ -590,6 +605,13 @@ impl MessageProcessor {
                     });
                 }
             }
+        }
+        if query.model_presentation {
+            // The local selector lists API providers by ID, then CLI instances in runtime order.
+            output.executors.sort_by_cached_key(|entry| {
+                let cli = entry.executor.backend == AgentToolBackendKind::Cli;
+                (cli, (!cli).then(|| entry.executor.provider_id.clone()))
+            });
         }
         let after = self.grants(&peer.pairing, Some(local)).await?;
         if grants

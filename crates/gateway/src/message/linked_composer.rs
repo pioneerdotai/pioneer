@@ -171,6 +171,7 @@ impl MessageProcessor {
                     c,
                     workspace,
                     ComposerTargetsParams {
+                        model_presentation: false,
                         thread_id: params.thread_id.clone(),
                         gateway_id: Some(target.gateway_id.clone()),
                         publication_id: Some(target.publication_id.clone()),

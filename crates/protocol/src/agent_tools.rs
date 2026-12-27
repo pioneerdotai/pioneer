@@ -246,6 +246,9 @@ pub struct AgentToolExecutorModels {
 pub struct AgentToolModelOption {
     pub id: String,
     pub display_name: String,
+    /// Provider copy for the interactive picker. Omitted from tool results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// None means unknown. An empty effort list does not prove lack of support.
     pub reasoning: Option<crate::ProviderModelReasoningCapabilities>,
 }

@@ -26,6 +26,9 @@ pub struct ComposerTargetsParams {
     pub gateway_id: Option<String>,
     #[serde(default)]
     pub publication_id: Option<String>,
+    /// Older clients decode model options strictly. Opt in only for the picker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_presentation: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

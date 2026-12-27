@@ -95,7 +95,7 @@ impl ComposerModelPickerPublication {
                     service_modes: None,
                     context_authority: None,
                     context_tiers: None,
-                    description: None,
+                    description: m.description.clone(),
                     transcription: None,
                     pricing: None,
                     family: None,
@@ -316,21 +316,25 @@ impl ClientCore {
             .provider_rows()
             .into_iter()
             .map(|row| {
-                let runtime =
-                    list::runtime_id_from_cli_runtime_provider_key(&row.id).and_then(|id| {
-                        next.selector
-                            .cli_runtimes()
-                            .iter()
-                            .find(|r| r.runtime_id == id)
-                    });
+                let published = row.kind == list::ProviderModelSelectorProviderKind::Published;
+                let runtime_id = list::runtime_id_from_cli_runtime_provider_key(
+                    next.selector.provider_catalog_key(&row.id),
+                );
+                // A remote runtime with the same name must never inherit local readiness.
+                let runtime = runtime_id.filter(|_| !published).and_then(|id| {
+                    next.selector
+                        .cli_runtimes()
+                        .iter()
+                        .find(|r| r.runtime_id == id)
+                });
                 ComposerModelPickerProvider {
                     capability_target: composer_capability_target_for_provider(
-                        Some(&row.id),
+                        (!published).then_some(row.id.as_str()),
                         next.selector.cli_runtimes(),
                     ),
                     mcp_readiness_reason: runtime
                         .and_then(crate::providers::diagnostics::cli_runtime_mcp_readiness_reason),
-                    cli_runtime: runtime.is_some(),
+                    cli_runtime: runtime.is_some() || (published && runtime_id.is_some()),
                     id: row.id,
                     label: row.label,
                 }
@@ -373,22 +377,11 @@ impl ClientCore {
             next.selector.selected_provider(),
             next.selector.cli_runtimes(),
         );
-        if let Some(saved) = store
+        if store
             .drafts
             .get(&next.identity.thread_id)
-            .and_then(|d| d.targets.saved.as_ref())
+            .is_some_and(|d| d.targets.saved.is_some())
         {
-            next.provider_rows = saved
-                .executors
-                .iter()
-                .map(|e| ComposerModelPickerProvider {
-                    id: super::target::provider_key(e),
-                    label: super::target::provider_label(e),
-                    cli_runtime: e.executor.backend != pioneer_protocol::AgentToolBackendKind::Api,
-                    capability_target: composer_capability_target_for_provider(None, &[]),
-                    mcp_readiness_reason: None,
-                })
-                .collect();
             next.selected_provider_ready = next
                 .provider_rows
                 .iter()
@@ -1456,6 +1449,64 @@ mod tests {
             unreachable!()
         };
         response
+    }
+
+    #[test]
+    fn published_models_use_provider_order_and_the_same_secondary_text_as_local_models() {
+        use crate::composer::target::{SavedTarget, provider_key};
+        use crate::providers::presentation::model_selector_model_secondary_text;
+        use pioneer_protocol::linked_tasks::{ComposerExecutor, LinkedTaskTarget};
+
+        let (core, _rx) = fixture();
+        open(&core, true);
+        let mut picker = (*core.composer_model_picker_snapshot("a").unwrap()).clone();
+        let executor = ComposerExecutor {
+            identity: AgentIdentityId::new("A0000000000000000000A").unwrap(),
+            name: "Codex".into(),
+            executor: AgentToolExecutorModels {
+                provider_id: "cli_runtime:codex".into(),
+                display_name: "Codex".into(),
+                backend: AgentToolBackendKind::Cli,
+                models: vec![
+                    AgentToolModelOption {
+                        id: "z".into(),
+                        display_name: "First model".into(),
+                        description: Some("Provider description".into()),
+                        reasoning: None,
+                    },
+                    AgentToolModelOption {
+                        id: "a".into(),
+                        display_name: "Second model".into(),
+                        description: None,
+                        reasoning: None,
+                    },
+                ],
+                default_model_id: None,
+                unavailable_reason: None,
+            },
+        };
+        picker.selector.select_provider(provider_key(&executor));
+        picker.use_published_models(&SavedTarget {
+            gateway_name: "Remote".into(),
+            workspace_name: "Workspace".into(),
+            pair: LinkedTaskTarget {
+                gateway_id: "remote".into(),
+                publication_id: "space".into(),
+            },
+            executors: vec![executor],
+            destination: None,
+        });
+        assert_eq!(picker.selector.provider_rows()[0].label, "Codex");
+        let models = picker.selector.models();
+        assert_eq!(models[0].id, "z");
+        assert_eq!(
+            model_selector_model_secondary_text(&models[0]).as_deref(),
+            Some("Provider description")
+        );
+        assert_eq!(
+            model_selector_model_secondary_text(&models[1]).as_deref(),
+            Some("a")
+        );
     }
 
     #[test]

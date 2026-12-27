@@ -330,6 +330,7 @@ impl ClientCore {
             generation: t.generation,
             auth,
             params: ComposerTargetsParams {
+                model_presentation: true,
                 thread_id: composer_target_thread(thread).into(),
                 gateway_id: t.gateway.clone(),
                 publication_id: t.workspace.clone(),
@@ -454,6 +455,7 @@ mod tests {
                     models: vec![AgentToolModelOption {
                         id: "model".into(),
                         display_name: "Model".into(),
+                        description: Some("Provider description".into()),
                         reasoning: None,
                     }],
                     default_model_id: None,
