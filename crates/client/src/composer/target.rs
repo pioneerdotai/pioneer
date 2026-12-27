@@ -247,6 +247,16 @@ impl ClientCore {
         draft: DraftId,
         action: TargetAction,
     ) -> ClientTransition {
+        // An unbound draft has no authenticated conversation to query.
+        // The coordinator refreshes discovery when its scope becomes ready.
+        if matches!(action, TargetAction::Refresh)
+            && (self.active_gateway_endpoint().is_none()
+                || self
+                    .thread_coordinator_snapshot(composer_target_thread(thread))
+                    .is_none())
+        {
+            return self.reject_intent();
+        }
         let auth = self.current_auth_ticket();
         let endpoint = self.active_gateway_endpoint();
         let workspace = self
