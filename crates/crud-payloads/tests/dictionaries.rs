@@ -168,7 +168,8 @@ async fn conversion_preserves_raw_short_values_and_existing_owner_metadata() -> 
         assert!(!pass.step(db).await?);
         let value = value::Entity::find_by_id("a").one(db).await?.unwrap();
         let task = task::Entity::find_by_id("event").one(db).await?.unwrap();
-        let tool = tool::Entity::find_by_id(1).one(db).await?.unwrap();
+        let tool = tool::Entity::find_by_id("id").one(db).await?.unwrap();
+        assert_eq!(tool.ordinal, 1);
         for (bytes, codec, sha256) in [
             (value.body.unwrap(),value.codec.unwrap(),value.sha256),
             (tool.text,tool.text_encoding,tool.text_sha256),
