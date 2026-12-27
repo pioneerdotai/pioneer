@@ -92,7 +92,7 @@ pub(super) struct Row {
     codec: Option<i16>,
     byte_len: Option<i64>,
     char_len: Option<i64>,
-    checksum: Option<Vec<u8>>,
+    pub(super) checksum: Option<Vec<u8>>,
     legacy: Option<String>,
     legacy_size: Option<i32>,
     operation: Option<String>,
