@@ -1,6 +1,7 @@
 mod frozen_storage;
 pub(crate) mod html_previews;
 mod native_event_cleanup;
+mod payloads;
 mod projection_receipt_cleanup;
 
 #[cfg(test)]
@@ -19,6 +20,7 @@ pub(crate) async fn run(
         projection_receipt_cleanup::run(crud_store.clone(), cancellation.clone()),
         frozen_storage::run(crud_store.clone(), cancellation.clone()),
         html_previews::run(crud_store.clone(), artifacts, cancellation.clone()),
+        payloads::run(crud_store.clone(), cancellation.clone()),
         native_event_cleanup::run(crud_store, cancellation),
     );
 }

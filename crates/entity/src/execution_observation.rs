@@ -70,6 +70,15 @@ pub struct Model {
     pub tariff_hash: Option<String>,
     #[sea_orm(column_type = "Text")]
     pub facts_json: String,
+    #[sea_orm(column_type = "VarBinary(StringLen::None)", nullable)]
+    pub facts_body: Option<Vec<u8>>,
+    pub facts_codec: Option<i16>,
+    pub facts_bytes: Option<i64>,
+    pub facts_chars: Option<i64>,
+    #[sea_orm(column_type = "VarBinary(StringLen::None)", nullable)]
+    pub facts_sha256: Option<Vec<u8>>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub provider_source_item_id: Option<String>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

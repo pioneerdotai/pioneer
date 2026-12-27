@@ -38,9 +38,20 @@ pub async fn task_runtime_invariants(
         config,
         OperatorAccess::ReadOnly,
         async |database, data_directory| {
-            let report = scanner
-                .scan_store(&CrudStore::new(database), observed_at_unix)
-                .await?;
+            let store = CrudStore::new(database).with_maintenance_access();
+            // The offline scanner decodes stored task events. Older installations
+            // can still be inspected before Gateway upgrades their schema.
+            let _dictionaries = if store
+                .inspect_applied_migration_names()
+                .await?
+                .iter()
+                .any(|name| name == "m20261227_000029_payload_dictionaries")
+            {
+                Some(store.load_payload_dictionaries().await?)
+            } else {
+                None
+            };
+            let report = scanner.scan_store(&store, observed_at_unix).await?;
             Ok(match data_directory {
                 Some(path) => report.with_db_path(path.display().to_string()),
                 None => report,

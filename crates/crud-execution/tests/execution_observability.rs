@@ -512,24 +512,30 @@ async fn upgraded_turn_cleanup_deletes_compact_native_usage_only_for_the_deleted
                 usage,
             )
         };
-        let (legacy, other_usage) = record("turn_observe", other_item);
-        store
-            .record_execution_observation(prepare_event(&legacy)?.unwrap())
-            .await?;
-        store
-            .record_native_provider_usage(
-                "ws_observe",
-                "thread_observe",
-                "turn_observe",
-                other_item,
-                1,
-                other_usage,
-            )
-            .await?;
+        // Use the historical columns. Today's repository also writes frame metadata.
+        connection.execute_unprepared(r#"
+            INSERT INTO execution_observation
+                (workspace_id, operation_id, revision, source_revision, resolution_origin,
+                 thread_id, turn_id, owner_kind, owner_id, kind, purpose, status, recorded_at_ms, facts_json)
+            VALUES ('ws_observe', 'provider:turn_observe:provider_other', 0, 0, 'producer',
+                    'thread_observe', 'turn_observe', 'turn', 'turn_observe', 'provider_attempt',
+                    'main', 'started', 1, '{"usage":{"physical_attempt_id":"provider_other","input_tokens":10}}');
+            INSERT INTO provider_usage_observation
+                (id, workspace_id, operation_kind, owner_id, status, usage_json, started_at, updated_at)
+            SELECT 'provider_other', workspace_id, 'main', thread_id, 'started',
+                   json_build_object('physical_attempt_id', 'provider_other', 'input_tokens', 10,
+                       '_pioneer_observation', json_build_object('revision', 1, 'live_only', true,
+                           'native_turn_id', turn_id, 'native_source_sequence', sequence))::text, 1, 1
+            FROM execution_observation WHERE operation_id = 'provider:turn_observe:provider_other';
+        "#).await?;
         Migrator::up(connection, Some(1)).await?;
         Migrator::down(connection, Some(1)).await?;
         Migrator::up(connection, None).await?;
 
+        let legacy = store.execution_observation_latest(
+            "ws_observe", "thread_observe", "provider:turn_observe:provider_other"
+        ).await?.unwrap();
+        assert!(legacy.facts_json.contains(other_item));
         let (payload, usage) = record(&turn, &compact_item);
         store
             .record_execution_observation(prepare_event(&payload)?.unwrap())
@@ -544,6 +550,11 @@ async fn upgraded_turn_cleanup_deletes_compact_native_usage_only_for_the_deleted
                 usage,
             )
             .await?;
+        let packed = execution_observation::Entity::find()
+            .filter(execution_observation::Column::TurnId.eq(&turn))
+            .one(&db).await?.unwrap();
+        assert!(packed.facts_body.is_some());
+        assert_eq!(packed.provider_source_item_id.as_deref(), Some(compact_item.as_str()));
         let ids = vec![compact_item.clone(), other_item.into()];
         assert_eq!(
             store

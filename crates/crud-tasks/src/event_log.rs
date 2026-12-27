@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use pioneer_crud_payloads::Frame;
+use pioneer_crud_payloads::{Family, Frame};
 use pioneer_entity::task_event;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::sea_query::{Expr, Query};
@@ -29,7 +29,7 @@ impl EventPayload {
             json.len() <= MAX_EVENT_BYTES,
             "task event exceeds its byte limit"
         );
-        Frame::encode(json).map(Self)
+        Frame::encode_for(Family::Task, json).map(Self)
     }
 
     pub fn read(row: &mut task_event::Model) -> Result<String> {
