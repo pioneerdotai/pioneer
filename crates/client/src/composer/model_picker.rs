@@ -1158,7 +1158,21 @@ mod tests {
     };
     use crate::core::ClientTransitionOutcome;
     use pioneer_protocol::*;
-    fn fixture() -> (Arc<ClientCore>, mpsc::Receiver<ModelPickerWork>) {
+
+    struct ModelRequests(mpsc::Receiver<PickerWork>);
+
+    impl ModelRequests {
+        fn try_recv(&self) -> Result<ModelPickerWork, mpsc::TryRecvError> {
+            match self.0.try_recv()? {
+                PickerWork::Model(work) => Ok(work),
+                PickerWork::Target(_) => {
+                    panic!("unexpected execution target request in model picker test")
+                }
+            }
+        }
+    }
+
+    fn fixture() -> (Arc<ClientCore>, ModelRequests) {
         let core = Arc::new(ClientCore::new());
         ClientMutationAuthority { _private: () }.accept_thread_capabilities_for_test(
             &core,
@@ -1270,7 +1284,7 @@ mod tests {
         });
         let (sender, receiver) = mpsc::sync_channel(64);
         core.composer_model_picker_requests.lock().unwrap().sender = Some(sender);
-        (core, receiver)
+        (core, ModelRequests(receiver))
     }
     fn open(core: &ClientCore, deferred: bool) -> ComposerOperationIdentity {
         let draft_id = core.composer_snapshot("a").unwrap().draft_id();
@@ -1303,7 +1317,7 @@ mod tests {
     fn models(provider: &str) -> ModelPickerResult {
         ModelPickerResult::Models(Ok(serde_json::from_value(serde_json::json!({"provider":provider,"models":[{"id":"one", "provider":provider,"name":"One", "limits":{}, "capabilities":{}}]})).unwrap()))
     }
-    fn ready(core: &ClientCore, rx: &mpsc::Receiver<ModelPickerWork>) {
+    fn ready(core: &ClientCore, rx: &ModelRequests) {
         while let Ok(work) = rx.try_recv() {
             let result = match &work.kind {
                 RequestKind::Providers => providers(),
@@ -1315,11 +1329,7 @@ mod tests {
 
     fn selection_fixture(
         provider: Option<&str>,
-    ) -> (
-        Arc<ClientCore>,
-        mpsc::Receiver<ModelPickerWork>,
-        FakeModelDisplay,
-    ) {
+    ) -> (Arc<ClientCore>, ModelRequests, FakeModelDisplay) {
         let (core, rx) = fixture();
         let draft = core.composer_snapshot("a").unwrap();
         core.composer_intent(ComposerIntent::Domain {
@@ -1361,7 +1371,7 @@ mod tests {
 
     fn ready_runtime_picker(
         core: &ClientCore,
-        rx: &mpsc::Receiver<ModelPickerWork>,
+        rx: &ModelRequests,
         deferred: bool,
         runtimes: Vec<RuntimeSummary>,
     ) -> ComposerOperationIdentity {
@@ -1392,7 +1402,7 @@ mod tests {
 
     fn choose(
         core: &ClientCore,
-        rx: &mpsc::Receiver<ModelPickerWork>,
+        rx: &ModelRequests,
         identity: &ComposerOperationIdentity,
         provider: &str,
     ) {

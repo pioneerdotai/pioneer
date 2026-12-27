@@ -2509,7 +2509,7 @@ mod tests {
                 let previous = core.snapshot(&scope).unwrap();
                 let mut epoch = (*previous.snapshot().payload::<crate::gateway::identity_authorization::IdentityAuthorizationPublication>().unwrap()).clone();
                 epoch.connection_id = Some(2);
-                core.publish(&crate::core::ClientMutationAuthority::for_test(), scope,
+                core.publish(&crate::core::ClientMutationAuthority { _private: () }, scope,
                     crate::threads::registry::revisions(previous.revisions().scoped().get() + 1), Arc::new(epoch), vec![]);
             } else {
                 let request = core.provider_runtime_request_for_test("workspace").unwrap();
