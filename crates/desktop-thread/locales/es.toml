@@ -1,4 +1,5 @@
-"chat.composer.target.plain" = "Solo puedes enviar texto sin formato a otra puerta de enlace."
+"chat.composer.target.plain" = "Quita los archivos adjuntos y las menciones no compatibles antes de enviar a otro Gateway."
+"chat.composer.target.model" = "Selecciona un modelo y proveedor antes de enviar un mensaje."
 "chat.composer.target.title" = "Destino de ejecución"
 "chat.composer.target.gateway" = "Gateway"
 "chat.composer.target.workspace" = "Espacio de trabajo"

@@ -4,7 +4,7 @@ mod agent_route_handlers;
 mod agent_runtime;
 mod apps;
 mod ask;
-mod linked_catalog;
+pub(crate) mod linked_catalog;
 mod linked_composer;
 mod linked_foreground;
 mod linked_tasks;
@@ -103,7 +103,7 @@ pub(crate) mod thread_tool_results;
 mod timeline_cursor;
 mod timeline_handlers;
 mod timeline_notifications;
-mod turn_handlers;
+pub(crate) mod turn_handlers;
 pub(crate) use pioneer_call_service::Calls;
 mod voice_handlers;
 

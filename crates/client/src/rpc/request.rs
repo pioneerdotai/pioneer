@@ -765,6 +765,16 @@ pub fn send_json_rpc_request_value<TTransport>(
 where
     TTransport: JsonRpcRequestTransport + ?Sized,
 {
+    send_json_rpc_request_value_while(transport, method, params, timeout, None)
+}
+
+pub(crate) fn send_json_rpc_request_value_while<TTransport: JsonRpcRequestTransport + ?Sized>(
+    transport: &TTransport,
+    method: &str,
+    params: JsonValue,
+    timeout: Duration,
+    current: Option<&dyn Fn() -> bool>,
+) -> Result<JsonValue> {
     use pioneer_observability::work::{Boundary, ExecutorRole, Trigger, WorkCarrier, WorkKind};
     let executor =
         pioneer_observability::work::current().map_or(ExecutorRole::Foreign, |c| c.executor);
@@ -828,20 +838,34 @@ where
                 pioneer_observability::live::WaitKind::Reply,
                 deadline.saturating_duration_since(Instant::now()),
             );
-            let response = response_rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|error| {
-                    if let Some(key) = startup_key.as_deref() {
-                        let outcome = if matches!(error, std::sync::mpsc::RecvTimeoutError::Timeout)
-                        {
-                            pioneer_observability::turn_startup::Outcome::DeadlineExceeded
-                        } else {
-                            pioneer_observability::turn_startup::Outcome::ObservationLost
-                        };
-                        pioneer_observability::turn_startup::finish(key, outcome);
+            let response = loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let timeout = if let Some(current) = current {
+                    anyhow::ensure!(current(), "catalog request superseded");
+                    remaining.min(Duration::from_millis(75))
+                } else {
+                    remaining
+                };
+                match response_rx.recv_timeout(timeout) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        if current.is_some() && Instant::now() < deadline =>
+                    {
+                        continue;
                     }
-                    anyhow!("{}", request_timeout_message(method))
-                })?;
+                    response => break response,
+                }
+            }
+            .map_err(|error| {
+                if let Some(key) = startup_key.as_deref() {
+                    let outcome = if matches!(error, std::sync::mpsc::RecvTimeoutError::Timeout) {
+                        pioneer_observability::turn_startup::Outcome::DeadlineExceeded
+                    } else {
+                        pioneer_observability::turn_startup::Outcome::ObservationLost
+                    };
+                    pioneer_observability::turn_startup::finish(key, outcome);
+                }
+                anyhow!("{}", request_timeout_message(method))
+            })?;
 
             response.map_err(|error| {
                 if matches!(error, JsonRpcResponseError::DeadlineExceeded) {

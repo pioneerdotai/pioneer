@@ -522,6 +522,22 @@ impl CatalogSource for CatalogFixture {
         let id = self.0;
         Box::pin(async move {
             match query {
+                Query::Resources {
+                    publication,
+                    section: pioneer_protocol::linked_tasks::ResourceSection::McpTools { server_id },
+                } if publication == "project" && server_id == "server-b" => Ok(Catalog::Resources(
+                    (0..350)
+                        .map(|n| pioneer_protocol::linked_tasks::ResourceRow::Mcp {
+                            server_id: server_id.clone(),
+                            scope: pioneer_protocol::McpScopeKind::Workspace,
+                            name: "demo".into(),
+                            label: format!("{id}/tool-{n}"),
+                            tool: Some(format!("tool-{n}")),
+                            tools_count: 350,
+                            description: "Описание".repeat(500),
+                        })
+                        .collect(),
+                )),
                 Query::Spaces => Ok(Catalog::Spaces(
                     (0..350)
                         .map(|n| Space {
@@ -558,6 +574,64 @@ impl CatalogSource for CatalogFixture {
             }
         })
     }
+}
+
+#[tokio::test]
+async fn resource_pages_use_the_negotiated_session_and_preserve_scoped_tool_identity() {
+    use pioneer_protocol::linked_tasks::{ResourceRow, ResourceSection};
+    let a = service('A', Arc::default()).await;
+    let b = service('B', Arc::default()).await;
+    a.attach_catalog(Arc::new(CatalogFixture('A')));
+    b.attach_catalog(Arc::new(CatalogFixture('B')));
+    let (route, server) = serve(&b).await;
+    pair(&a, &b, &route).await;
+    let peer = a.peers().await.pop().unwrap();
+    assert!(peer.resources);
+    let query = |server: &str| Query::Resources {
+        publication: "project".into(),
+        section: ResourceSection::McpTools {
+            server_id: server.into(),
+        },
+    };
+    assert!(matches!(
+        a.read_catalog(&peer, query("other")).await,
+        Err(Problem::Forbidden)
+    ));
+    let Catalog::Resources(rows) = a.read_catalog(&peer, query("server-b")).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 350);
+    for (i, row) in rows.into_iter().enumerate() {
+        let ResourceRow::Mcp {
+            label,
+            description,
+            server_id,
+            ..
+        } = row
+        else {
+            panic!()
+        };
+        assert_eq!(label, format!("B/tool-{i}"));
+        assert_eq!(server_id, "server-b");
+        assert_eq!(description, "Описание".repeat(500));
+    }
+    {
+        let mut state = a.state.lock().await;
+        for live in state.live.values_mut() {
+            live.resources.clear();
+        }
+    }
+    assert!(matches!(
+        a.read_catalog(&peer, query("server-b")).await,
+        Err(Problem::Incompatible)
+    ));
+    assert!(matches!(
+        a.read_catalog(&peer, Query::Spaces).await,
+        Ok(Catalog::Spaces(_))
+    ));
+    a.shutdown();
+    b.shutdown();
+    server.abort();
 }
 
 #[tokio::test]
@@ -651,6 +725,7 @@ fn catalog_capability_is_optional_for_v1_peers() {
         panic!()
     };
     assert!(!peer.composer);
+    assert!(!peer.resources);
     assert!(!peer.model_presentation);
     assert_eq!(peer.attached, 0);
     assert_eq!(peer.catalog, 0);
@@ -659,6 +734,7 @@ fn catalog_capability_is_optional_for_v1_peers() {
         attached: 0,
         composer: true,
         model_presentation: true,
+        resources: true,
         machine: old.clone(),
         catalog: 1,
         catalog_pages: true,

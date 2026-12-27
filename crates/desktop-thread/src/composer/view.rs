@@ -126,18 +126,22 @@ impl ComposerView {
             .composer_input
             .as_ref()
             .filter(|d| d.targets.saved.is_some());
-        let destination_error = remote
-            .filter(|draft| {
-                draft
-                    .targets
-                    .saved
-                    .as_ref()
-                    .is_some_and(|s| s.destination.is_some())
-            })
-            .filter(|draft| {
-                !draft.targets.ready(draft.domain()) || app_context.attachment().is_some()
-            })
-            .map(|_| t!("chat.composer.target.plain").to_string());
+        let destination_error = remote.and_then(|draft| {
+            let domain = draft.domain();
+            if draft.targets.saved.as_ref()?.destination.is_none() {
+                Some(t!("chat.composer.target.model").to_string())
+            } else if !domain.attachments.is_empty()
+                || !domain.selected_mentions.is_empty()
+                || domain.has_workflow_target()
+                || app_context.attachment().is_some()
+            {
+                Some(t!("chat.composer.target.plain").to_string())
+            } else if !draft.targets.ready(domain) {
+                Some(t!("chat.composer.target.unavailable").to_string())
+            } else {
+                None
+            }
+        });
         let composer_error = self
             .composer_edit_target()
             .and_then(|target| {
@@ -607,7 +611,11 @@ impl ComposerView {
         };
         let desktop_entity = cx.entity().clone();
         let capabilities = self.principal_presentation_capabilities();
-        let can_start_agent = self.composer_domain().mode_policy().allows_tools
+        let can_start_agent = self
+            .composer_input
+            .as_ref()
+            .is_some_and(|d| d.targets.resources_supported())
+            && self.composer_domain().mode_policy().allows_tools
             && self.can_start_active_thread_agent_presentation();
         let can_use_skills = capabilities.can_use_skills && can_start_agent;
         let can_use_mcp = capabilities.can_use_mcp && can_start_agent;

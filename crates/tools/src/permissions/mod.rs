@@ -2300,6 +2300,7 @@ mod tests {
             ("read_skill", PermissionActionKind::Internal),
             ("threads_start_options", PermissionActionKind::Internal),
             ("task_start_options", PermissionActionKind::Internal),
+            ("task_capabilities_list", PermissionActionKind::Internal),
             ("task_identity_models_list", PermissionActionKind::Internal),
             ("workflow_start_options", PermissionActionKind::Internal),
             (

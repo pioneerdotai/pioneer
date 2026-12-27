@@ -3527,12 +3527,57 @@ impl AgentManager {
         execution_security_snapshot: TurnExecutionSecuritySnapshot,
         expected_actor_generation: Option<u64>,
     ) -> Result<AgentStartReceipt, AgentStartError> {
+        self.start_prepared_turn_with_hook_context(
+            thread_id,
+            turn_id,
+            mode,
+            AgentTurnHookRuntimeContext::default(),
+            model,
+            provider_name,
+            workspace_skill_policies,
+            skill_catalog,
+            agent_skill_overlay,
+            input,
+            capabilities,
+            resolved_artifacts,
+            runtime_environment,
+            history,
+            reasoning_effort,
+            permission_profile,
+            execution_security_snapshot,
+            expected_actor_generation,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_prepared_turn_with_hook_context(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        mode: ThreadMode,
+        hook_runtime_context: AgentTurnHookRuntimeContext,
+        model: &str,
+        provider_name: &str,
+        workspace_skill_policies: HashMap<SkillPolicyKey, WorkspaceSkillPolicy>,
+        skill_catalog: SkillCatalogSnapshot,
+        agent_skill_overlay: Vec<AgentSkillRuntimeEntry>,
+        input: Vec<UserInput>,
+        capabilities: Vec<TurnCapability>,
+        resolved_artifacts: Vec<ResolvedArtifactInput>,
+        runtime_environment: HashMap<String, String>,
+        history: Vec<ChatMessage>,
+        reasoning_effort: Option<&str>,
+        permission_profile: TurnPermissionProfileSnapshot,
+        execution_security_snapshot: TurnExecutionSecuritySnapshot,
+        expected_actor_generation: Option<u64>,
+    ) -> Result<AgentStartReceipt, AgentStartError> {
         let reasoning = reasoning_config_from_effort(reasoning_effort)?;
         self.start_turn_with_hook_context_and_execution_checkpoint_and_reasoning(
             thread_id,
             turn_id,
             mode,
-            AgentTurnHookRuntimeContext::default(),
+            hook_runtime_context,
             model,
             provider_name,
             workspace_skill_policies,
@@ -3699,8 +3744,7 @@ impl AgentManager {
         permission_profile: TurnPermissionProfileSnapshot,
         execution_security_snapshot: TurnExecutionSecuritySnapshot,
     ) -> Result<(), AgentStartError> {
-        let reasoning = reasoning_config_from_effort(reasoning_effort)?;
-        self.start_turn_with_hook_context_and_execution_checkpoint_and_reasoning(
+        self.start_prepared_turn_with_hook_context(
             thread_id,
             turn_id,
             mode,
@@ -3715,11 +3759,9 @@ impl AgentManager {
             resolved_artifacts,
             runtime_environment,
             history,
-            Vec::new(),
-            None,
-            reasoning,
+            reasoning_effort,
             permission_profile,
-            Some(execution_security_snapshot),
+            execution_security_snapshot,
             None,
         )
         .await

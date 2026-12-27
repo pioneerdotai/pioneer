@@ -16,12 +16,22 @@ use pioneer_protocol::{
 };
 use sha2::{Digest, Sha256};
 
+/// A linked execution continues a Task conversation under the link grant.
+/// It is not a direct local user conversation for post-turn extraction.
+/// Do not invent a local task ID or principal for the execution shadow.
+pub(super) fn continuation_hooks() -> pioneer_agent::AgentTurnHookRuntimeContext {
+    pioneer_agent::AgentTurnHookRuntimeContext {
+        mode: pioneer_hooks::HookContextMode::Task,
+        ..Default::default()
+    }
+}
+
 fn digest(launch: &ForegroundLaunch) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(launch)?)))
 }
 fn ensure_text(turn: &TurnStartParams) -> Result<()> {
     ensure!(!turn.turn_id.trim().is_empty() && turn.turn_id.len()<=128 &&
-        turn.mode.is_some_and(|mode|mode.uses_text_model()) && turn.capabilities.is_empty() &&
+        turn.mode.is_some_and(|mode|mode.uses_text_model()) && (turn.capabilities.is_empty() || turn.mode==Some(ThreadMode::Agent)) &&
         turn.service_mode.is_none() && turn.context_authority.is_none() && turn.context_window.is_none() &&
         turn.agent_delegation_routes.is_empty() && turn.agent_launch.is_none() && turn.cli_runtime_options.is_none() &&
         turn.mentioned_principal_ids.is_empty() &&
@@ -59,7 +69,7 @@ impl MessageProcessor {
                 &r.root_thread_id,
                 revision,
             )?;
-            let (mut turn, identity) = if method == methods::TURN_START_LINKED {
+            let (mut turn, identity, resources) = if method == methods::TURN_START_LINKED {
                 let request: LinkedComposerStart = serde_json::from_value(value)?;
                 ensure!(
                     request.target.gateway_id == r.gateway_id
@@ -71,6 +81,7 @@ impl MessageProcessor {
                         c,
                         &r.workspace_id,
                         ComposerTargetsParams {
+                            resources: Default::default(),
                             model_presentation: false,
                             thread_id: thread.to_owned(),
                             gateway_id: Some(r.gateway_id.clone()),
@@ -92,9 +103,13 @@ impl MessageProcessor {
                                 .any(|m| Some(&m.id) == request.turn.model.as_ref())),
                     "unpublished executor"
                 );
-                (request.turn, Some(request.identity))
+                (request.turn, Some(request.identity), request.resources)
             } else {
-                (serde_json::from_value::<TurnStartParams>(value)?, None)
+                (
+                    serde_json::from_value::<TurnStartParams>(value)?,
+                    None,
+                    Default::default(),
+                )
             };
             // The ordinary CLI composer mirrors reasoning in runtime options.
             // Normalize only that exact duplicate before validating the wire
@@ -148,6 +163,7 @@ impl MessageProcessor {
                 ResourceAction::ThreadRead,
                 ResourceAction::MessageCreate,
                 ResourceAction::SkillUse,
+                ResourceAction::McpUse,
                 runtime,
             ] {
                 if admission
@@ -180,8 +196,41 @@ impl MessageProcessor {
                 message_turn::resolve_turn_author_snapshot(&self.crud_store, &c.persisted_actor())
                     .await?
                     .context("missing principal")?;
+            let mut source_skills = Vec::new();
+            let mut source_packs = Vec::new();
+            if identity.is_none() && !turn.capabilities.is_empty() {
+                let selected = self
+                    .normalize_selected_turn_capabilities(&r.workspace_id, &turn.capabilities)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let catalog = self
+                    .validate_turn_skill_capabilities(&r.workspace_id, &selected.execution)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let items =
+                    super::agent_runtime::user_message_attachments_from_capabilities_and_catalog(
+                        &selected.presentation,
+                        &catalog,
+                        &selected.pack_names,
+                    )?;
+                for item in items {
+                    match item {
+                        UserMessageAttachment::Skill { capability } => {
+                            source_skills.push(capability)
+                        }
+                        UserMessageAttachment::SkillPack { capability } => {
+                            source_packs.push(capability)
+                        }
+                        _ => {}
+                    }
+                }
+                turn.capabilities = selected.presentation;
+            }
             let launch = ForegroundLaunch {
+                resources,
                 turn,
+                source_skills,
+                source_packs,
                 execute_at_source: identity.is_none(),
                 identity,
                 source_thread: thread.to_owned(),
@@ -560,6 +609,7 @@ impl MessageProcessor {
             let provider = launch.turn.model_provider.clone().context("no provider")?;
             let model = launch.turn.model.clone().context("no model")?;
             let mut provider_fingerprint = None;
+            let mut normalized = None;
             let mut native_selection = None;
             if executor {
                 let backend = if let Some(runtime) = provider.strip_prefix("cli_runtime:") {
@@ -597,23 +647,65 @@ impl MessageProcessor {
                                 selected_capabilities: vec![],
                             },
                         });
-                let (_, resolved) = agent_action_tools::resolve_workspace_task_launch(
-                    self,
-                    workspace,
-                    &provider,
-                    &model,
-                    selection.as_ref(),
-                    Some(&backend),
-                    &id,
-                )
-                .await?;
+                let (mut effective_selection, resolved) =
+                    agent_action_tools::resolve_workspace_task_launch(
+                        self,
+                        workspace,
+                        &provider,
+                        &model,
+                        selection.as_ref(),
+                        Some(&backend),
+                        &id,
+                    )
+                    .await?;
                 let (_, profile) = resolved.context("missing execution identity")?;
                 ensure!(
                     profile.provider_id == provider && profile.model_id == model,
                     "executor mismatch"
                 );
+                ensure!(
+                    launch.resources.selected.is_empty(),
+                    "unexpected execution snapshot"
+                );
+                if !launch.turn.capabilities.is_empty() {
+                    launch.resources.selected = launch.turn.capabilities.clone();
+                    if launch.execute_at_source {
+                        // A local continuation uses native local IDs, with no link transport for installation pins.
+                        let prepared = self
+                            .normalize_selected_turn_capabilities(
+                                workspace,
+                                &launch.turn.capabilities,
+                            )
+                            .await
+                            .map_err(|e| anyhow::anyhow!(e))?;
+                        agent_action_tools::pin_immediate_task_capabilities(
+                            &mut effective_selection,
+                            &prepared.execution,
+                        )?;
+                        normalized = Some(prepared);
+                    } else {
+                        normalized = Some(
+                            self.prepare_resource_request(
+                                workspace,
+                                &launch.resources,
+                                &mut effective_selection,
+                            )
+                            .await?,
+                        );
+                    }
+                    if let Some(n) = &normalized {
+                        self.check_runtime_resources(workspace, &provider, &n.execution)
+                            .await?;
+                        launch.resources.selected = n.execution.clone();
+                        launch.turn.capabilities = n.execution.clone();
+                    }
+                }
                 if matches!(backend, AgentExecutionBackend::ApiProvider { .. }) {
-                    native_selection = selection;
+                    native_selection = if normalized.is_some() {
+                        Some(effective_selection)
+                    } else {
+                        selection
+                    };
                 }
                 launch.turn.execution_backend = Some(backend);
             }
@@ -672,6 +764,70 @@ impl MessageProcessor {
                     .upsert_thread_model(&thread, PersistedActorRef::System)
                     .await?;
             }
+            // A continuation in a linked Task thread can execute where its
+            // history lives. Freeze the selected parents, not their runtime leaves.
+            let execution_message = if let Some(n) = normalized.as_ref().filter(|_| history_owner) {
+                let catalog = self
+                    .validate_turn_skill_capabilities(workspace, &n.execution)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                Some(
+                    super::agent_runtime::user_message_attachments_from_capabilities_and_catalog(
+                        &n.presentation,
+                        &catalog,
+                        &n.pack_names,
+                    )?,
+                )
+            } else {
+                None
+            };
+            let projection_message =
+                if history_owner && !executor && !launch.turn.capabilities.is_empty() {
+                    let attachments = if consumer {
+                        let peer = self
+                            .gateway_links
+                            .as_ref()
+                            .context("no gateway link")?
+                            .peers()
+                            .await
+                            .into_iter()
+                            .find(|p| p.pairing == pair && p.resources)
+                            .context("unavailable resource catalog")?;
+                        let request = ResourceRequest {
+                            selected: launch.turn.capabilities.clone(),
+                            installations: launch.resources.installations.clone(),
+                        };
+                        self.check_resource_request(
+                            workspace,
+                            &request,
+                            Some((&peer, &address.publication)),
+                        )
+                        .await?
+                        .1
+                    } else {
+                        // The history owner has no authority over the other side's installations.
+                        super::linked_catalog::present_source_selection(&launch)?
+                    };
+                    Some(TurnItem::UserMessage {
+                        id: super::user_message_item_id(&id),
+                        text: launch
+                            .turn
+                            .input
+                            .iter()
+                            .filter_map(|part| {
+                                if let UserInput::Text { text, .. } = part {
+                                    Some(text.as_str())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        attachments,
+                    })
+                } else {
+                    None
+                };
             let binding = store
                 .reserve_linked_turn(Binding {
                     turn_id: id.clone(),
@@ -701,13 +857,27 @@ impl MessageProcessor {
             } else {
                 None
             };
+            // A projection owns the user message, never the other workspace's
+            // executable selection. The receipt above retains the original launch
+            // for replay, and projection_message already carries the typed chips.
+            if !executor {
+                launch.turn.capabilities.clear();
+            }
             let outcome = self
                 .thread_manager
-                .agent_turn_start_with_permission_profile_and_origin(
-                    launch.turn.clone(),
+                .agent_turn_start_with_plugin_capabilities(
+                    TurnStartParams {
+                        capabilities: normalized
+                            .as_ref()
+                            .filter(|n| n.plugin_selection.is_some())
+                            .map(|n| n.presentation.clone())
+                            .unwrap_or_else(|| launch.turn.capabilities.clone()),
+                        ..launch.turn.clone()
+                    },
+                    launch.turn.capabilities.clone(),
                     profile.clone(),
                     launch.author.clone(),
-                    TurnOrigin::User,
+                    false,
                 )
                 .await?;
             let rollback = outcome.rollback_context.clone();
@@ -728,6 +898,24 @@ impl MessageProcessor {
                         return Err(error);
                     }
                 };
+                if let Some(snapshot) = normalized
+                    .as_ref()
+                    .and_then(|n| n.plugin_selection.as_ref())
+                {
+                    if let Err(error) = self
+                        .crud_store
+                        .prepare_plugin_selection(&launch.turn.turn_id, snapshot)
+                        .await
+                    {
+                        self.mark_turn_blocked(
+                            launch.turn.thread_id.clone(),
+                            launch.turn.turn_id.clone(),
+                            format!("plugin selection snapshot unavailable: {error:#}"),
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                }
                 let mut stage = "agent_binding";
                 let result = async {
                     if let Some((context, prepared)) = prepared_agent {
@@ -751,6 +939,13 @@ impl MessageProcessor {
                                         AgentExecutionBackend::CLIAgentRuntime { .. }
                                     )) =>
                         {
+                            if let Some(attachments) = execution_message {
+                                ensure!(
+                                    self.publish_turn_start_success(&outcome, &attachments)
+                                        .await,
+                                    "failed to publish linked execution input"
+                                );
+                            }
                             let prepared = self
                                 .prepare_committed_agent_api_turn(&launch.turn, outcome, &authority)
                                 .await?;
@@ -763,7 +958,7 @@ impl MessageProcessor {
                             runtime_id,
                             runtime_kind,
                         } => {
-                            let prepared = self
+                            let mut prepared = self
                                 .prepare_committed_agent_cli_runtime_turn(
                                     launch.turn,
                                     outcome,
@@ -777,6 +972,9 @@ impl MessageProcessor {
                                     launch.author,
                                 )
                                 .await?;
+                            if let Some(attachments) = execution_message {
+                                prepared.user_message_capability_attachments = attachments;
+                            }
                             stage = "activate_cli";
                             self.activate_prepared_committed_agent_cli_runtime_turn(prepared)
                                 .await?;
@@ -796,6 +994,7 @@ impl MessageProcessor {
                 let audit = self.turn_profile_selected_audit_event_for_turn(
                     workspace, &thread_id, &id, profile,
                 );
+                let persisted_input = projection_message.is_some();
                 if let Err(error) = store
                     .start_linked_projection(
                         &mat.thread,
@@ -803,6 +1002,7 @@ impl MessageProcessor {
                         &mat.turn,
                         &mat.input,
                         audit,
+                        projection_message,
                     )
                     .await
                 {
@@ -810,7 +1010,11 @@ impl MessageProcessor {
                     return Err(error);
                 }
                 ensure!(
-                    self.publish_turn_start_success(&outcome, &[]).await,
+                    self.publish_materialized_turn_start(
+                        &outcome,
+                        (!persisted_input).then_some(&[][..])
+                    )
+                    .await,
                     "projection unavailable"
                 );
             }

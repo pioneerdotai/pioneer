@@ -65,6 +65,7 @@ pub mod methods {
     pub const THREAD_READ: &str = "thread/read";
     pub const THREAD_DRAFT_RELEASE: &str = "thread/draft/release";
     pub const THREAD_UNSUBSCRIBE: &str = "thread/unsubscribe";
+    pub const TARGET_CAPABILITIES: &str = "turn/target_capabilities";
     pub const COMPOSER_TARGETS: &str = "turn/targets";
     pub const TURN_START_LINKED: &str = "turn/linked/start";
     pub const TURN_START: &str = "turn/start";
@@ -277,6 +278,7 @@ pub mod methods {
         THREAD_READ,
         THREAD_UNSUBSCRIBE,
         THREAD_DRAFT_RELEASE,
+        TARGET_CAPABILITIES,
         COMPOSER_TARGETS,
         TURN_START_LINKED,
         TURN_START,

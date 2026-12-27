@@ -26,6 +26,7 @@ pub fn completed_message_turn_events(
 
 pub fn linked_composer_events(
     write: CompletedMessageTurnWrite<'_>,
+    message: Option<pioneer_protocol::TurnItem>,
 ) -> Result<Vec<TurnEventPayload>> {
     if write.started_turn.work_owner != pioneer_protocol::TurnWorkOwner::DetachedTask
         || !write.started_turn.mode.uses_text_model()
@@ -36,7 +37,48 @@ pub fn linked_composer_events(
     {
         bail!("invalid linked composer admission");
     }
-    instant_turn_events(write)
+    let mut events = instant_turn_events(write)?;
+    if let Some(message) = message {
+        let TurnEventPayload::TurnStarted(start) = &events[0] else {
+            unreachable!()
+        };
+        let items = linked_message_events(
+            &start.thread.workspace_id,
+            &start.thread.id,
+            &start.turn.id,
+            message,
+        )?;
+        events.splice(1..1, items);
+    }
+    Ok(events)
+}
+
+/// Freeze presentation alongside TurnStarted. The source never resolves a
+/// remote installation or icon by a similarly named local installation.
+pub fn linked_message_events(
+    workspace: &str,
+    thread: &str,
+    turn: &str,
+    item: pioneer_protocol::TurnItem,
+) -> Result<[TurnEventPayload; 2]> {
+    use pioneer_protocol::{ItemCompletedNotification, ItemStartedNotification, TurnItem};
+    if !matches!(&item,TurnItem::UserMessage{id,..} if id==&format!("user_{turn}")) {
+        bail!("unexpected linked input item")
+    }
+    Ok([
+        TurnEventPayload::ItemStarted(ItemStartedNotification {
+            workspace_id: workspace.into(),
+            thread_id: thread.into(),
+            turn_id: turn.into(),
+            item: item.clone(),
+        }),
+        TurnEventPayload::ItemCompleted(ItemCompletedNotification {
+            workspace_id: workspace.into(),
+            thread_id: thread.into(),
+            turn_id: turn.into(),
+            item,
+        }),
+    ])
 }
 
 fn instant_turn_events(write: CompletedMessageTurnWrite<'_>) -> Result<Vec<TurnEventPayload>> {

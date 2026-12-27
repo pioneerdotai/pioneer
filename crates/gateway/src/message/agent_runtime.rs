@@ -2958,7 +2958,11 @@ impl MessageProcessor {
                 )
                 .await?;
                 binding.source_kind != "agent"
-                    && matches!(binding.resolved_reason.as_str(), "path_match" | "implicit")
+                    && (matches!(binding.resolved_reason.as_str(), "path_match" | "implicit")
+                        || context
+                            .granted_skill_ids()
+                            .iter()
+                            .any(|id| id == binding.skill_id.as_str()))
                     && scope.is_some_and(|s| {
                         s.workspace_is_active
                             && s.enabled
@@ -13626,7 +13630,7 @@ impl MessageProcessor {
     }
 }
 
-fn user_message_attachments_from_capabilities_with_lookup<'a>(
+pub(super) fn user_message_attachments_from_capabilities_with_lookup<'a>(
     capabilities: &[pioneer_protocol::TurnCapability],
     mut skill_lookup: impl FnMut(
         &pioneer_protocol::SkillId,

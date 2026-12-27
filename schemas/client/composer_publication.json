@@ -1188,6 +1188,16 @@
         },
         "name": {
           "type": "string"
+        },
+        "runtime_tools": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuntimeTools"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1201,6 +1211,9 @@
       "properties": {
         "machine": {
           "$ref": "#/$defs/Machine"
+        },
+        "resources": {
+          "type": "boolean"
         },
         "status": {
           "$ref": "#/$defs/Status"
@@ -2432,6 +2445,21 @@
         "cli_metadata",
         "config_override",
         "unknown"
+      ]
+    },
+    "RuntimeTools": {
+      "type": "object",
+      "properties": {
+        "mcp": {
+          "type": "boolean"
+        },
+        "skills": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "skills",
+        "mcp"
       ]
     },
     "SafeRouteProvenance": {

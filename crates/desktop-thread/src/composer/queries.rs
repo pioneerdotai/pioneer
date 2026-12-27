@@ -155,7 +155,15 @@ impl ComposerView {
     }
     pub(super) fn effective_composer_capabilities(&self) -> Vec<ComposerCapability> {
         pioneer_client::composer::capabilities::plan_composer_submission(
-            self.composer_domain().selected_provider.as_deref(),
+            self.composer_input
+                .as_ref()
+                .and_then(|d| match &d.targets.saved {
+                    Some(saved) => saved
+                        .destination
+                        .as_ref()
+                        .map(|destination| destination.provider.as_str()),
+                    None => d.domain().selected_provider.as_deref(),
+                }),
             "",
             false,
             &self.composer_domain().capabilities,

@@ -9,6 +9,7 @@ use super::{
 use crate::authorization::{ExecutionAuthorizationContext, ResourceAction};
 use futures_util::future::BoxFuture;
 use pioneer_gateway_links::{Catalog, CatalogSource, Links, Peer, Query, RemoteAgent, Result};
+use pioneer_protocol::linked_tasks::{ResourceRow, ResourceSection};
 use pioneer_protocol::{
     AgentIdentityId, AgentIdentitySourceKind, AgentToolBackendKind, gateway_links::*,
 };
@@ -181,6 +182,176 @@ impl MessageProcessor {
             .ok_or(Problem::Forbidden)
     }
 
+    pub(crate) fn page_task_resources(
+        &self,
+        value: Value,
+        limit: u32,
+        cursor: Option<&str>,
+        scope: &str,
+    ) -> anyhow::Result<Value> {
+        super::thread_launch_pages::catalog_page(
+            value,
+            limit,
+            cursor,
+            &self.thread_read_cursor_codec()?,
+            scope,
+        )
+    }
+    pub(crate) async fn check_runtime_resources(
+        &self,
+        workspace: &str,
+        provider: &str,
+        execution: &[pioneer_protocol::TurnCapability],
+    ) -> anyhow::Result<()> {
+        let Some(runtime) = provider.strip_prefix("cli_runtime:") else {
+            return Ok(());
+        };
+        if execution.is_empty() {
+            return Ok(());
+        }
+        let rows = self
+            .workspace_resource_rows(workspace, &ResourceSection::RuntimeSupport, None)
+            .await?;
+        let flags = runtime_tools(&rows, runtime)
+            .ok_or_else(|| anyhow::anyhow!("CLI runtime unavailable"))?;
+        for cap in execution {
+            use pioneer_protocol::TurnCapabilityKind as K;
+            let supported = match cap.kind {
+                K::Skill { .. } => flags.skills,
+                K::McpTool { .. } | K::McpServer { .. } => flags.mcp,
+                _ => false,
+            };
+            anyhow::ensure!(supported, "selected resource unsupported by CLI runtime");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn workspace_resource_rows(
+        &self,
+        workspace: &str,
+        section: &ResourceSection,
+        options: Option<&pioneer_protocol::AgentToolOptionsProjection>,
+    ) -> anyhow::Result<Vec<ResourceRow>> {
+        use pioneer_protocol::PackageKind;
+        match section {
+            ResourceSection::RuntimeSupport => Ok(self
+                .cli_runtime_readiness_snapshot_or_seed(workspace)
+                .await?
+                .runtimes
+                .into_iter()
+                .filter(|r| r.enabled)
+                .map(|r| ResourceRow::Runtime {
+                    id: r.runtime_id,
+                    skills: r.capabilities.supports_skills,
+                    mcp: r.capabilities.supports_mcp_tools,
+                })
+                .collect()),
+            ResourceSection::Skills => {
+                let inventory = self
+                    .selectable_skill_inventory(workspace, None, true, false)
+                    .await?;
+                let mut rows = Vec::new();
+                let mut packs = std::collections::HashSet::new();
+                for mut skill in inventory.skills {
+                    if skill.is_package_component()
+                        || !skill.policy.allow_implicit_invocation_editable
+                        || !skill.install.installed
+                        || !skill.policy.enabled
+                        || skill.status != "active"
+                    {
+                        continue;
+                    }
+                    if let Some(pack) = &skill.pack {
+                        packs.insert(pack.pack_id.clone());
+                    }
+                    skill.fingerprint.clear();
+                    skill.version = None;
+                    skill.trust_level.clear();
+                    skill.status_reason = None;
+                    rows.push(ResourceRow::Skill(Box::new(skill)));
+                }
+                rows.extend(
+                    inventory
+                        .packs
+                        .into_iter()
+                        .filter(|p| packs.contains(&p.id))
+                        .map(ResourceRow::Pack),
+                );
+                Ok(rows)
+            }
+            ResourceSection::Apps => {
+                self.resource_packages(workspace, PackageKind::App, options)
+                    .await
+            }
+            ResourceSection::Plugins => {
+                self.resource_packages(workspace, PackageKind::Plugin, options)
+                    .await
+            }
+            ResourceSection::McpServers => self.resource_mcp(workspace, None).await,
+            ResourceSection::McpTools { server_id } => {
+                self.resource_mcp(workspace, Some(server_id)).await
+            }
+        }
+    }
+
+    pub(crate) async fn linked_resource_rows(
+        &self,
+        peer: &Peer,
+        local: &str,
+        publication: &str,
+        section: ResourceSection,
+    ) -> Result<Vec<ResourceRow>> {
+        let links = self.gateway_links.as_ref().ok_or(Problem::Unreachable)?;
+        if !peer.resources {
+            return Err(Problem::Incompatible);
+        }
+        let grant = self
+            .grants(&peer.pairing, Some(local))
+            .await?
+            .into_iter()
+            .find(|g| g.remote.as_deref() == Some(publication))
+            .ok_or(Problem::Forbidden)?;
+        let Catalog::Resources(rows) = links
+            .read_catalog(
+                peer,
+                Query::Resources {
+                    publication: publication.to_owned(),
+                    section: section.clone(),
+                },
+            )
+            .await?
+        else {
+            return Err(Problem::Incompatible);
+        };
+        if !self
+            .grants(&peer.pairing, Some(local))
+            .await?
+            .contains(&grant)
+        {
+            return Err(Problem::Forbidden);
+        }
+        for row in &rows {
+            let matches = match (&section, row) {
+                (ResourceSection::RuntimeSupport, ResourceRow::Runtime { .. })
+                | (ResourceSection::Skills, ResourceRow::Skill(_) | ResourceRow::Pack(_))
+                | (ResourceSection::Plugins | ResourceSection::Apps, ResourceRow::Package(_))
+                | (ResourceSection::McpServers, ResourceRow::Mcp { tool: None, .. }) => true,
+                (
+                    ResourceSection::McpTools { server_id },
+                    ResourceRow::Mcp {
+                        server_id: actual,
+                        tool: Some(_),
+                        ..
+                    },
+                ) => actual == server_id,
+                _ => false,
+            };
+            if !matches {
+                return Err(Problem::Incompatible);
+            }
+        }
+        Ok(rows)
+    }
     pub(super) async fn published_catalog(&self, pairing: &str, query: Query) -> Result<Catalog> {
         let presentation = matches!(query, Query::Composer { .. });
         let (publication, identity) = match query {
@@ -205,6 +376,20 @@ impl MessageProcessor {
                         })
                         .collect(),
                 ));
+            }
+            Query::Resources {
+                publication,
+                section,
+            } => {
+                let space = self.published_space(pairing, &publication).await?;
+                let rows = self
+                    .workspace_resource_rows(space.id(), &section, None)
+                    .await
+                    .map_err(|_| Problem::Storage)?;
+                if self.published_space(pairing, &publication).await?.id() != space.id() {
+                    return Err(Problem::Conflict);
+                }
+                return Ok(Catalog::Resources(rows));
             }
             Query::Composer {
                 publication,
@@ -308,7 +493,7 @@ impl MessageProcessor {
         Ok(machines)
     }
 
-    pub(super) async fn linked_resources(
+    pub(crate) async fn linked_resources(
         &self,
         authority: &ExecutionAuthorizationContext,
         gateway: &str,
@@ -497,6 +682,7 @@ impl MessageProcessor {
             .map(|p| ComposerGateway {
                 machine: p.machine.clone(),
                 status: p.status,
+                resources: p.resources && query.model_presentation,
                 supported: p.status == Status::Online && p.composer && p.compatible && p.tasks,
             })
             .collect();
@@ -527,6 +713,40 @@ impl MessageProcessor {
             if !output.workspaces.iter().any(|s| s.id == publication) {
                 return Err(Problem::Forbidden);
             }
+            if let Some(section) = query.resources {
+                let policy = AuthorizationService::new();
+                let allowed = |action| {
+                    !matches!(
+                        policy.authorize_action(c.principal().kind, c.role_key(), action),
+                        ActionGateDecision::Deny { .. }
+                    )
+                };
+                let skills = allowed(ResourceAction::SkillUse);
+                let mcp = allowed(ResourceAction::McpUse);
+                if !match &section {
+                    ResourceSection::Skills | ResourceSection::Apps => skills,
+                    ResourceSection::RuntimeSupport => false,
+                    ResourceSection::McpServers | ResourceSection::McpTools { .. } => mcp,
+                    _ => skills && mcp,
+                } {
+                    return Err(Problem::Forbidden);
+                }
+                output.rows = self
+                    .linked_resource_rows(&peer, local, &publication, section)
+                    .await?;
+                return Ok(output);
+            }
+            let runtimes = if query.model_presentation && peer.resources {
+                self.linked_resource_rows(
+                    &peer,
+                    local,
+                    &publication,
+                    ResourceSection::RuntimeSupport,
+                )
+                .await?
+            } else {
+                vec![]
+            };
             let catalog_query = |identity| {
                 Query::Composer {
                     publication: publication.clone(),
@@ -599,6 +819,10 @@ impl MessageProcessor {
                     }
                     executor.default_model_id = None;
                     output.executors.push(ComposerExecutor {
+                        runtime_tools: executor
+                            .provider_id
+                            .strip_prefix("cli_runtime:")
+                            .and_then(|runtime| runtime_tools(&runtimes, runtime)),
                         identity: agent.identity_id.clone(),
                         name: agent.display_name.clone(),
                         executor,
@@ -622,5 +846,247 @@ impl MessageProcessor {
         }
         links.peer(&peer.revision).await?;
         Ok(output)
+    }
+}
+
+/// A projected continuation can be executed on the consumer. Only its
+/// user-visible selection belongs in this history, never local package data.
+pub(super) fn present_source_selection(
+    launch: &pioneer_protocol::linked_tasks::ForegroundLaunch,
+) -> anyhow::Result<Vec<pioneer_protocol::UserMessageAttachment>> {
+    let mut packs = launch
+        .source_packs
+        .iter()
+        .map(|p| (p.pack_id.clone(), p.label.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+    for p in launch.source_skills.iter().filter_map(|s| s.pack.as_ref()) {
+        packs.insert(p.pack_id.clone(), p.label.clone());
+    }
+    super::agent_runtime::user_message_attachments_from_capabilities_with_lookup(
+        &launch.turn.capabilities,
+        |id| {
+            launch
+                .source_skills
+                .iter()
+                .find(|s| &s.skill_id == id)
+                .map(|s| (s.owner.as_deref(), s.slug.as_str(), s.source_kind.as_str()))
+        },
+        &packs,
+    )
+}
+
+/// Typed rows are shared by the agent and the composer. Only the destination
+/// can turn a row into an executable selection.
+pub(crate) fn runtime_tools(
+    rows: &[ResourceRow],
+    runtime: &str,
+) -> Option<pioneer_protocol::linked_tasks::RuntimeTools> {
+    rows.iter().find_map(|row| match row {
+        ResourceRow::Runtime { id, skills, mcp } if id == runtime => {
+            Some(pioneer_protocol::linked_tasks::RuntimeTools {
+                skills: *skills,
+                mcp: *mcp,
+            })
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn resource_choice(
+    section: &ResourceSection,
+    row: &ResourceRow,
+) -> pioneer_protocol::TurnCapability {
+    use pioneer_protocol::{PackageKind, TurnCapability as Cap, TurnCapabilityKind as Kind};
+    match row {
+        ResourceRow::Runtime { .. } => unreachable!("runtime support is not a selectable resource"),
+        ResourceRow::Skill(s) => Cap {
+            id: pioneer_protocol::skill_capability_key(&s.skill_id),
+            label: Some(s.display_name.clone()),
+            kind: Kind::Skill {
+                skill_id: s.skill_id.clone(),
+                pack_id: s.pack.as_ref().map(|p| p.pack_id.clone()),
+            },
+        },
+        ResourceRow::Pack(p) => Cap {
+            id: pioneer_protocol::skill_pack_capability_key(&p.id),
+            label: Some(p.name.clone()),
+            kind: Kind::SkillPack {
+                pack_id: p.id.clone(),
+            },
+        },
+        ResourceRow::Package(p) => {
+            let mut c = pioneer_protocol::package_capability(
+                if *section == ResourceSection::Apps {
+                    PackageKind::App
+                } else {
+                    PackageKind::Plugin
+                },
+                &p.id,
+                p.revision,
+            );
+            c.label = Some(
+                p.metadata
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| p.name.clone()),
+            );
+            c
+        }
+        ResourceRow::Mcp {
+            name,
+            scope,
+            tool,
+            label,
+            ..
+        } => match tool {
+            None => Cap {
+                id: pioneer_protocol::mcp_server_capability_key(*scope, name),
+                label: Some(label.clone()),
+                kind: Kind::McpServer {
+                    name: name.clone(),
+                    scope_kind: *scope,
+                },
+            },
+            Some(t) => Cap {
+                id: pioneer_protocol::mcp_tool_capability_key(*scope, name, t),
+                label: Some(label.clone()),
+                kind: Kind::McpTool {
+                    server_name: name.clone(),
+                    raw_tool_name: t.clone(),
+                    scope_kind: *scope,
+                },
+            },
+        },
+    }
+}
+impl MessageProcessor {
+    pub(crate) async fn check_resource_request(
+        &self,
+        workspace: &str,
+        request: &pioneer_protocol::linked_tasks::ResourceRequest,
+        remote: Option<(&Peer, &str)>,
+    ) -> anyhow::Result<(
+        Vec<pioneer_protocol::TurnCapability>,
+        Vec<pioneer_protocol::UserMessageAttachment>,
+    )> {
+        use anyhow::{Context, ensure};
+        use pioneer_protocol::TurnCapabilityKind as K;
+        ensure!(
+            request.selected.len() <= pioneer_protocol::TURN_EXECUTION_CAPABILITY_MAX_COUNT,
+            "too many selected resources"
+        );
+        let mut seen = std::collections::HashSet::new();
+        let mut snapshots: Vec<(ResourceSection, Vec<ResourceRow>)> = vec![];
+        let mut verified = Vec::new();
+        let mut pins = std::collections::BTreeMap::new();
+        for selected in &request.selected {
+            ensure!(seen.insert(&selected.id), "duplicate resource");
+            let section = match &selected.kind {
+                K::Skill { .. } | K::SkillPack { .. } => ResourceSection::Skills,
+                K::App { .. } => ResourceSection::Apps,
+                K::Plugin { .. } => ResourceSection::Plugins,
+                K::McpServer { .. } => ResourceSection::McpServers,
+                K::McpTool {
+                    server_name,
+                    scope_kind,
+                    ..
+                } => {
+                    let key = pioneer_protocol::mcp_server_capability_key(*scope_kind, server_name);
+                    ResourceSection::McpTools {
+                        server_id: request
+                            .installations
+                            .get(&key)
+                            .context("missing MCP installation")?
+                            .clone(),
+                    }
+                }
+            };
+            let rows = if let Some(i) = snapshots.iter().position(|(s, _)| s == &section) {
+                &snapshots[i].1
+            } else {
+                let rows = match remote {
+                    Some((peer, publication)) => self
+                        .linked_resource_rows(peer, workspace, publication, section.clone())
+                        .await
+                        .map_err(|_| anyhow::anyhow!("target resource catalog unavailable"))?,
+                    None => {
+                        self.workspace_resource_rows(workspace, &section, None)
+                            .await?
+                    }
+                };
+                snapshots.push((section.clone(), rows));
+                &snapshots.last().unwrap().1
+            };
+            let (row, choice) = rows
+                .iter()
+                .find_map(|r| {
+                    let c = resource_choice(&section, r);
+                    (c.id == selected.id && c.kind == selected.kind).then_some((r, c))
+                })
+                .context("resource no longer available in selected workspace")?;
+            if let ResourceRow::Mcp {
+                server_id,
+                scope,
+                name,
+                ..
+            } = row
+            {
+                pins.insert(
+                    pioneer_protocol::mcp_server_capability_key(*scope, name),
+                    server_id.clone(),
+                );
+            }
+            verified.push(choice);
+        }
+        ensure!(pins == request.installations, "MCP installation changed");
+        let attachments = if remote.is_some() {
+            let rows = || snapshots.iter().flat_map(|(_, rows)| rows.iter());
+            let packs = rows()
+                .filter_map(|r| {
+                    if let ResourceRow::Pack(p) = r {
+                        Some((p.id.clone(), p.name.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            super::agent_runtime::user_message_attachments_from_capabilities_with_lookup(
+                &verified,
+                |id| {
+                    rows().find_map(|r| match r {
+                        ResourceRow::Skill(s) if &s.skill_id == id => {
+                            Some((s.owner.as_deref(), s.slug.as_str(), s.source_kind.as_str()))
+                        }
+                        _ => None,
+                    })
+                },
+                &packs,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok((verified, attachments))
+    }
+    pub(crate) async fn prepare_resource_request(
+        &self,
+        workspace: &str,
+        request: &pioneer_protocol::linked_tasks::ResourceRequest,
+        launch: &mut pioneer_protocol::AgentLaunchSelection,
+    ) -> anyhow::Result<super::turn_handlers::NormalizedTurnCapabilities> {
+        let (verified, _) = self
+            .check_resource_request(workspace, request, None)
+            .await?;
+        let normalized = self
+            .normalize_selected_turn_capabilities(workspace, &verified)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        self.validate_turn_skill_capabilities(workspace, &normalized.execution)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        super::agent_action_tools::pin_immediate_task_capabilities(launch, &normalized.execution)?;
+        if normalized.plugin_selection.is_some() {
+            launch.execution.selected_capabilities = normalized.task_selection();
+        }
+        Ok(normalized)
     }
 }

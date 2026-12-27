@@ -527,7 +527,10 @@ impl MessageProcessor {
                             drop(admission_span);
                             // Large start workflows expose dedicated erased futures so constructing them does
                             // not share one native stack frame with every branch in the dispatch match.
-                            let handler = if request.method == methods::COMPOSER_TARGETS {
+                            let handler = if matches!(
+                                request.method.as_str(),
+                                methods::COMPOSER_TARGETS | methods::TARGET_CAPABILITIES
+                            ) {
                                 self.dispatch_composer_targets(context, request, admission)
                             } else if matches!(
                                 request.method.as_str(),
@@ -1001,7 +1004,10 @@ impl MessageProcessor {
         }
         if matches!(
             request.method.as_str(),
-            methods::TURN_START | methods::TURN_START_LINKED | methods::COMPOSER_TARGETS
+            methods::TURN_START
+                | methods::TURN_START_LINKED
+                | methods::COMPOSER_TARGETS
+                | methods::TARGET_CAPABILITIES
         ) {
             return self
                 .authorize_turn_start_request(context, request, entry, &service)
@@ -3220,7 +3226,10 @@ impl MessageProcessor {
         service: &AuthorizationService,
     ) -> Result<RequestAdmission, JsonRpcErrorResponse> {
         let params = request.params.clone().unwrap_or_else(empty_object_value);
-        let (id, mode) = if request.method == methods::COMPOSER_TARGETS {
+        let (id, mode) = if matches!(
+            request.method.as_str(),
+            methods::COMPOSER_TARGETS | methods::TARGET_CAPABILITIES
+        ) {
             serde_json::from_value::<pioneer_protocol::linked_tasks::ComposerTargetsParams>(params)
                 .map(|p| (p.thread_id, Some(pioneer_protocol::ThreadMode::Agent)))
         } else {
@@ -3364,7 +3373,7 @@ impl MessageProcessor {
                 params_value.clone(),
             )
             .ok()
-            .map(|start| (start.target, start.identity))
+            .map(|start| (start.target, start.identity, start.resources))
         } else {
             None
         };
@@ -3535,7 +3544,7 @@ impl MessageProcessor {
                         .await;
                         return;
                     }
-                    if let Some((target, identity)) = target {
+                    if let Some((target, identity, resources)) = target {
                         self.start_linked_composer(
                             &context,
                             request.id,
@@ -3543,6 +3552,7 @@ impl MessageProcessor {
                             params,
                             target,
                             identity,
+                            resources,
                         )
                         .await;
                     }

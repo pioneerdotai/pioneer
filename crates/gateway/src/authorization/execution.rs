@@ -1288,6 +1288,7 @@ impl ExecutionAuthorizationContext {
             launch.initiator.clone(),
             launch.source_session.clone(),
             &launch.actions,
+            &launch.resources.selected,
             provider,
             model,
             backend,
@@ -1351,6 +1352,7 @@ impl ExecutionAuthorizationContext {
             initiator,
             launch.session,
             &launch.actions,
+            &launch.resources.selected,
             turn.model_provider.as_ref().context("no provider")?,
             turn.model.as_ref().context("no model")?,
             turn.execution_backend.as_ref(),
@@ -1360,6 +1362,72 @@ impl ExecutionAuthorizationContext {
         )
     }
 
+    fn execution_resources(
+        capabilities: &[TurnCapability],
+        principal_kind: PrincipalKind,
+        role_key: Option<RoleKey>,
+        allowed: impl Fn(ResourceAction) -> bool,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> {
+        let policy = AuthorizationService::new();
+        let mut skills = BTreeSet::new();
+        let mut mcp_servers = BTreeSet::new();
+        let mut mcp_server_capability_ids = BTreeSet::new();
+        for capability in capabilities {
+            match &capability.kind {
+                pioneer_protocol::TurnCapabilityKind::Skill { skill_id, .. } => {
+                    if !allowed(ResourceAction::SkillUse)
+                        || !policy.skill_allowed(
+                            principal_kind,
+                            role_key.as_ref(),
+                            skill_id.as_str(),
+                        )
+                    {
+                        bail!("task continuation skill is not granted");
+                    }
+                    skills.insert(skill_id.to_string());
+                }
+                pioneer_protocol::TurnCapabilityKind::McpServer { name, scope_kind } => {
+                    if !allowed(ResourceAction::McpUse)
+                        || !policy.mcp_server_allowed(principal_kind, role_key.as_ref(), name)
+                    {
+                        bail!("task continuation MCP server is not granted");
+                    }
+                    mcp_servers.insert(name.clone());
+                    mcp_server_capability_ids.insert(pioneer_protocol::mcp_server_capability_key(
+                        *scope_kind,
+                        name,
+                    ));
+                }
+                pioneer_protocol::TurnCapabilityKind::McpTool {
+                    server_name,
+                    scope_kind,
+                    ..
+                } => {
+                    if !allowed(ResourceAction::McpUse)
+                        || !policy.mcp_server_allowed(
+                            principal_kind,
+                            role_key.as_ref(),
+                            server_name,
+                        )
+                    {
+                        bail!("task continuation MCP server is not granted");
+                    }
+                    mcp_servers.insert(server_name.clone());
+                    mcp_server_capability_ids.insert(pioneer_protocol::mcp_server_capability_key(
+                        *scope_kind,
+                        server_name,
+                    ));
+                }
+                pioneer_protocol::TurnCapabilityKind::SkillPack { .. }
+                | pioneer_protocol::TurnCapabilityKind::Plugin { .. }
+                | pioneer_protocol::TurnCapabilityKind::App { .. } => {
+                    bail!("unexpanded skill pack reached task continuation admission");
+                }
+            }
+        }
+
+        Ok((skills, mcp_servers, mcp_server_capability_ids))
+    }
     fn linked_execution(
         authority: ExecutionAuthorityEnvelope,
         entry_point: ExecutionAdmissionEntryPoint,
@@ -1369,6 +1437,7 @@ impl ExecutionAuthorizationContext {
         initiator: PrincipalId,
         session: AuthSessionId,
         allowed: &[String],
+        capabilities: &[TurnCapability],
         provider: &String,
         model: &String,
         backend: Option<&AgentExecutionBackend>,
@@ -1393,11 +1462,20 @@ impl ExecutionAuthorizationContext {
             ResourceAction::ProviderUse,
             ResourceAction::CliRuntimeUse,
             ResourceAction::SkillUse,
+            ResourceAction::McpUse,
         ];
-        let actions = action_set
+        let actions: Vec<String> = action_set
             .into_iter()
             .filter(|a| {
-                allowed.iter().any(|s| s == a.safe_name())
+                (*a != ResourceAction::McpUse
+                    || capabilities.iter().any(|c| {
+                        matches!(
+                            c.kind,
+                            pioneer_protocol::TurnCapabilityKind::McpTool { .. }
+                                | pioneer_protocol::TurnCapabilityKind::McpServer { .. }
+                        )
+                    }))
+                    && allowed.iter().any(|s| s == a.safe_name())
                     && matches!(
                         policy.authorize_action(kind, key, *a),
                         super::ActionGateDecision::RequireResource { .. }
@@ -1434,6 +1512,10 @@ impl ExecutionAuthorizationContext {
             }
             _ => bail!("linked executor is not available under destination policy"),
         };
+        let (skills, servers, keys) =
+            Self::execution_resources(capabilities, kind, Some(role.clone()), |a| {
+                actions.iter().any(|s| s == a.safe_name())
+            })?;
         let grant_manifest = ExecutionGrantManifest {
             version: 1,
             entry_point,
@@ -1444,9 +1526,9 @@ impl ExecutionAuthorizationContext {
             actions,
             provider: api,
             cli,
-            skills: vec![],
-            mcp_servers: vec![],
-            mcp_server_capability_ids: vec![],
+            skills: skills.into_iter().collect(),
+            mcp_servers: servers.into_iter().collect(),
+            mcp_server_capability_ids: keys.into_iter().collect(),
             artifacts: vec![],
         };
         grant_manifest.validate()?;
@@ -1469,7 +1551,7 @@ impl ExecutionAuthorizationContext {
                 provider,
                 model,
                 backend,
-                &[],
+                capabilities,
                 &cap,
             )?,
             permission_profile_cap: cap,
@@ -1490,6 +1572,25 @@ impl ExecutionAuthorizationContext {
             skill_projection: None,
             cli_runtime_projection: cli_runtime_projection(backend),
         })
+    }
+
+    async fn verify_linked_installations(
+        &self,
+        store: &CrudStore,
+        resources: &pioneer_protocol::linked_tasks::ResourceRequest,
+    ) -> Result<()> {
+        for (key, expected) in &resources.installations {
+            let name = key
+                .strip_prefix("mcp-server:workspace:")
+                .context("invalid linked installation scope")?;
+            let active = store
+                .find_mcp_server_installation("workspace", &self.workspace_id, name)
+                .await?;
+            if !active.is_some_and(|r| r.enabled && r.id.as_deref() == Some(expected.as_str())) {
+                bail!("linked MCP installation changed or disabled");
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn revalidate_linked(
@@ -1527,6 +1628,10 @@ impl ExecutionAuthorizationContext {
             {
                 bail!("linked turn withdrawn")
             }
+            let launch: pioneer_protocol::linked_tasks::ForegroundLaunch =
+                serde_json::from_str(&b.admission)?;
+            self.verify_linked_installations(store, &launch.resources)
+                .await?;
             Self::linked_turn(
                 &b,
                 generation,
@@ -1560,6 +1665,8 @@ impl ExecutionAuthorizationContext {
             }
             let launch: pioneer_protocol::linked_tasks::TaskLaunch =
                 serde_json::from_str(&origin.admission)?;
+            self.verify_linked_installations(store, &launch.resources)
+                .await?;
             Self::linked_task(
                 &origin,
                 &launch,
@@ -1578,6 +1685,9 @@ impl ExecutionAuthorizationContext {
             || !current.grants_action(action)
             || self.grant_manifest.provider != current.grant_manifest.provider
             || self.grant_manifest.cli != current.grant_manifest.cli
+            || self.grant_manifest.skills != current.grant_manifest.skills
+            || self.grant_manifest.mcp_server_capability_ids
+                != current.grant_manifest.mcp_server_capability_ids
             || self.resource_boundary != ExecutionResourceBoundary::LinkedTask
             || !self.root_route_grants.is_empty()
         {
@@ -3831,63 +3941,10 @@ impl ExecutionAuthorizationContext {
             }
         };
 
-        let mut skills = BTreeSet::new();
-        let mut mcp_servers = BTreeSet::new();
-        let mut mcp_server_capability_ids = BTreeSet::new();
-        for capability in capabilities {
-            match &capability.kind {
-                pioneer_protocol::TurnCapabilityKind::Skill { skill_id, .. } => {
-                    if !self.grant_manifest.allows_action(ResourceAction::SkillUse)
-                        || !policy.skill_allowed(
-                            principal_kind,
-                            role_key.as_ref(),
-                            skill_id.as_str(),
-                        )
-                    {
-                        bail!("task continuation skill is not granted");
-                    }
-                    skills.insert(skill_id.to_string());
-                }
-                pioneer_protocol::TurnCapabilityKind::McpServer { name, scope_kind } => {
-                    if !self.grant_manifest.allows_action(ResourceAction::McpUse)
-                        || !policy.mcp_server_allowed(principal_kind, role_key.as_ref(), name)
-                    {
-                        bail!("task continuation MCP server is not granted");
-                    }
-                    mcp_servers.insert(name.clone());
-                    mcp_server_capability_ids.insert(pioneer_protocol::mcp_server_capability_key(
-                        *scope_kind,
-                        name,
-                    ));
-                }
-                pioneer_protocol::TurnCapabilityKind::McpTool {
-                    server_name,
-                    scope_kind,
-                    ..
-                } => {
-                    if !self.grant_manifest.allows_action(ResourceAction::McpUse)
-                        || !policy.mcp_server_allowed(
-                            principal_kind,
-                            role_key.as_ref(),
-                            server_name,
-                        )
-                    {
-                        bail!("task continuation MCP server is not granted");
-                    }
-                    mcp_servers.insert(server_name.clone());
-                    mcp_server_capability_ids.insert(pioneer_protocol::mcp_server_capability_key(
-                        *scope_kind,
-                        server_name,
-                    ));
-                }
-                pioneer_protocol::TurnCapabilityKind::SkillPack { .. }
-                | pioneer_protocol::TurnCapabilityKind::Plugin { .. }
-                | pioneer_protocol::TurnCapabilityKind::App { .. } => {
-                    bail!("unexpanded skill pack reached task continuation admission");
-                }
-            }
-        }
-
+        let (skills, mcp_servers, mcp_server_capability_ids) =
+            Self::execution_resources(capabilities, principal_kind, role_key, |a| {
+                self.grant_manifest.allows_action(a)
+            })?;
         let manifest = ExecutionGrantManifest {
             version: 1,
             entry_point: ExecutionAdmissionEntryPoint::Task,

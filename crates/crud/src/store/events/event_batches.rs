@@ -229,6 +229,7 @@ impl CrudStore {
             Option<(pioneer_protocol::GatewayId, pioneer_protocol::PrincipalId)>,
         )>,
         reference: crate::LinkedTaskReference,
+        message: Option<pioneer_protocol::TurnItem>,
     ) -> Result<()> {
         let timestamp = write.thread.updated_at;
         if reference.workspace_id != write.thread.workspace_id
@@ -249,7 +250,8 @@ impl CrudStore {
             access_class,
             member,
         });
-        let events = pioneer_crud_conversations::message_completion::linked_composer_events(write)?;
+        let events =
+            pioneer_crud_conversations::message_completion::linked_composer_events(write, message)?;
         let created_at = unix_to_datetime(timestamp);
         let expires = unix_to_datetime(timestamp.saturating_add(TURN_EVENT_PROJECTION_LEASE_SECS));
         self.retry_write_on_conflict(|| {

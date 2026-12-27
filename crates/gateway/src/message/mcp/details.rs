@@ -674,3 +674,84 @@ fn bool_field(value: &JsonValue, keys: &[&str]) -> Option<bool> {
     keys.iter()
         .find_map(|key| value.get(*key).and_then(JsonValue::as_bool))
 }
+
+impl MessageProcessor {
+    pub(in crate::message) async fn resource_mcp(
+        &self,
+        workspace: &str,
+        server: Option<&str>,
+    ) -> anyhow::Result<Vec<pioneer_protocol::linked_tasks::ResourceRow>> {
+        use pioneer_protocol::{McpRuntimeState, linked_tasks::ResourceRow};
+        let rows = self
+            .crud_store
+            .list_mcp_server_installations("workspace", workspace)
+            .await?;
+        let runtime = self
+            .mcp_service
+            .runtime_snapshot("workspace", workspace)
+            .await;
+        let mut result = Vec::new();
+        for row in rows {
+            let Some(id) = row.id.as_deref() else {
+                continue;
+            };
+            if server.is_some_and(|s| s != id)
+                || !row.enabled
+                || self
+                    .crud_store
+                    .native_package_owner("mcp", id)
+                    .await?
+                    .is_some()
+            {
+                continue;
+            }
+            let snapshot = self.crud_store.find_mcp_server_catalog_snapshot(id).await?;
+            let item = list_item_from_record_with_catalog_and_runtime(
+                &row,
+                snapshot.as_ref(),
+                runtime.get(id),
+            )?;
+            if !item.policy.enabled
+                || !item.runtime.live
+                || !matches!(
+                    item.runtime.state,
+                    McpRuntimeState::Ready | McpRuntimeState::Degraded
+                )
+                || item.tools_count == 0
+            {
+                continue;
+            }
+            let label = item.display_name.as_ref().unwrap_or(&item.name);
+            let make = |label: String, tool, description| ResourceRow::Mcp {
+                server_id: item.id.clone(),
+                name: item.name.clone(),
+                scope: item.scope,
+                label,
+                tools_count: item.tools_count,
+                tool,
+                description,
+            };
+            if server.is_none() {
+                result.push(make(label.clone(), None, String::new()));
+                continue;
+            }
+            for tool in catalog_details(snapshot.as_ref(), false).tools {
+                let title = tool
+                    .title
+                    .as_ref()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or(&tool.name);
+                result.push(make(
+                    format!("{label}/{title}"),
+                    Some(tool.name),
+                    tool.description.unwrap_or_default(),
+                ));
+            }
+        }
+        anyhow::ensure!(
+            server.is_none() || !result.is_empty(),
+            "MCP installation unavailable"
+        );
+        Ok(result)
+    }
+}

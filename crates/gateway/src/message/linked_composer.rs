@@ -18,9 +18,10 @@ impl MessageProcessor {
         params: TurnStartParams,
         target: LinkedTaskTarget,
         identity: AgentIdentityId,
+        resources: pioneer_protocol::linked_tasks::ResourceRequest,
     ) {
         match self
-            .submit_linked_composer(c, &admission, params, target, identity)
+            .submit_linked_composer(c, &admission, params, target, identity, resources)
             .await
         {
             Ok(response) => {
@@ -53,6 +54,7 @@ impl MessageProcessor {
         params: TurnStartParams,
         target: LinkedTaskTarget,
         identity: AgentIdentityId,
+        resources: pioneer_protocol::linked_tasks::ResourceRequest,
     ) -> super::MessageFuture<'a, Result<TurnStartResponse>> {
         super::message_future(async move {
             let store = &self.crud_store;
@@ -61,7 +63,8 @@ impl MessageProcessor {
             let mode = params.mode.context("missing mode")?;
             ensure!(
                 mode.uses_text_model()
-                    && params.capabilities.is_empty()
+                    && resources.selected.is_empty()
+                    && (params.capabilities.is_empty() || mode == ThreadMode::Agent)
                     && params.agent_launch.is_none()
                     && params.context_authority.is_none()
                     && params.service_mode.is_none()
@@ -98,9 +101,12 @@ impl MessageProcessor {
                 ))?))
             );
             let id = pioneer_crud::canonical_agent_id('K', &request_id);
-            let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&(
-                &actor, &params, &target, &identity,
-            ))?));
+            let mut digest = Sha256::new();
+            if !resources.is_empty() {
+                digest.update(serde_json::to_vec(&resources)?);
+            }
+            digest.update(serde_json::to_vec(&(&actor, &params, &target, &identity))?);
+            let fingerprint = hex::encode(digest.finalize());
             let _guard = self.linked_dispatch_lock(&id).await.lock_owned().await;
             if let Some(saved) = store.linked_task_reference(&id).await? {
                 ensure!(
@@ -144,6 +150,7 @@ impl MessageProcessor {
                 ResourceAction::ThreadRead,
                 ResourceAction::MessageCreate,
                 ResourceAction::SkillUse,
+                ResourceAction::McpUse,
             ] {
                 if action == ResourceAction::TaskCreate
                     && thread.origin_kind.composer_execution_mode()
@@ -171,6 +178,7 @@ impl MessageProcessor {
                     c,
                     workspace,
                     ComposerTargetsParams {
+                        resources: Default::default(),
                         model_presentation: false,
                         thread_id: params.thread_id.clone(),
                         gateway_id: Some(target.gateway_id.clone()),
@@ -212,6 +220,16 @@ impl MessageProcessor {
                 .into_iter()
                 .find(|g| g.remote.as_ref() == Some(&target.publication_id))
                 .context("grant withdrawn")?;
+            let (_, attachments) = self
+                .check_resource_request(
+                    workspace,
+                    &ResourceRequest {
+                        selected: params.capabilities.clone(),
+                        installations: resources.installations.clone(),
+                    },
+                    Some((&peer, &target.publication_id)),
+                )
+                .await?;
             let scope_id = hex::encode(Sha256::digest(format!(
                 "task-scope\0{}\0{}",
                 grant.id, root
@@ -254,6 +272,7 @@ impl MessageProcessor {
                     )
                     .await?;
                 let launch = ForegroundLaunch {
+                    resources,
                     run_id: None,
                     source_thread: params.thread_id.clone(),
                     source_root: root.to_owned(),
@@ -265,6 +284,8 @@ impl MessageProcessor {
                     permissions: profile,
                     security_cap: crate::turn_security::task_security_cap_from_snapshot(&security),
                     context: crate::task_tools::linked_history(history.messages)?,
+                    source_skills: vec![],
+                    source_packs: vec![],
                     execute_at_source: false,
                 };
                 ensure!(
@@ -341,6 +362,10 @@ impl MessageProcessor {
                 crate::task_tools::linked_history(history.messages)?
             };
             let launch = TaskLaunch {
+                resources: pioneer_protocol::linked_tasks::ResourceRequest {
+                    selected: params.capabilities.clone(),
+                    ..resources
+                },
                 initiator: admission.initiating_principal_id().clone(),
                 source_session: c.principal().session_id.clone(),
                 source_root: root.to_owned(),
@@ -351,7 +376,7 @@ impl MessageProcessor {
                 composer: Some(ComposerSource {
                     author,
                     mode,
-                    input,
+                    input: input.clone(),
                 }),
                 source_depth: 0,
                 context,
@@ -418,6 +443,11 @@ impl MessageProcessor {
                     },
                     draft,
                     reference.clone(),
+                    (!attachments.is_empty()).then(|| TurnItem::UserMessage {
+                        id: super::user_message_item_id(&params.turn_id),
+                        text: input.join("\n"),
+                        attachments,
+                    }),
                 )
                 .await?;
             if let Some(draft) = admission.runtime_draft() {

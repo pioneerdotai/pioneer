@@ -1,4 +1,5 @@
-"chat.composer.target.plain" = "只能向其他网关发送纯文本。"
+"chat.composer.target.plain" = "发送到其他网关前，请移除不支持的附件和提及。"
+"chat.composer.target.model" = "发送消息前请选择模型和提供商。"
 "chat.composer.target.title" = "执行位置"
 "chat.composer.target.gateway" = "网关"
 "chat.composer.target.workspace" = "工作区"

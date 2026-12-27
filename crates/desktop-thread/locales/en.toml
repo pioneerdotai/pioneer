@@ -1,4 +1,5 @@
-"chat.composer.target.plain" = "Only plain text can be sent to another gateway."
+"chat.composer.target.plain" = "Remove unsupported attachments and mentions before sending to another gateway."
+"chat.composer.target.model" = "Select a model and provider before sending a message."
 "chat.composer.target.title" = "Execution destination"
 "chat.composer.target.gateway" = "Gateway"
 "chat.composer.target.workspace" = "Workspace"

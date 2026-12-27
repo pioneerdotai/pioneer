@@ -40,6 +40,8 @@ pub struct LinkIdentity {
     pub composer: bool,
     #[serde(default)]
     pub model_presentation: bool,
+    #[serde(default)]
+    pub resources: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attached: u8,
 }
@@ -51,6 +53,7 @@ fn is_zero(value: &u8) -> bool {
 pub struct Channel {
     pub composer: bool,
     pub model_presentation: bool,
+    pub resources: bool,
     pub attached: u8,
     pub catalog: bool,
     pub catalog_pages: bool,
@@ -313,6 +316,7 @@ impl Channel {
             catalog_pages: false,
             composer: false,
             model_presentation: false,
+            resources: false,
             tasks: false,
             attached: 0,
             cipher: state.into_transport_mode().map_err(err)?,

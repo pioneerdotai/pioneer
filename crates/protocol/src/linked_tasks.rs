@@ -18,6 +18,64 @@ pub struct LinkedTaskView {
     pub run_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct RuntimeTools {
+    pub skills: bool,
+    pub mcp: bool,
+}
+/// A read of a single picker section. Installation IDs are meaningful only
+/// in the workspace resolved from the authenticated publication.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResourceSection {
+    #[schemars(skip)]
+    RuntimeSupport,
+    Skills,
+    Plugins,
+    Apps,
+    McpServers,
+    McpTools {
+        server_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceRow {
+    Runtime {
+        id: String,
+        skills: bool,
+        mcp: bool,
+    },
+    Skill(Box<SkillListItem>),
+    Pack(SkillPackInstallationItem),
+    Package(Box<PluginItem>),
+    Mcp {
+        server_id: String,
+        name: String,
+        scope: McpScopeKind,
+        label: String,
+        tools_count: usize,
+        tool: Option<String>,
+        description: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<TurnCapability>,
+    /// Canonical server key -> installation ID. A reinstall is a new selection.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub installations: std::collections::BTreeMap<String, String>,
+}
+impl ResourceRequest {
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty() && self.installations.is_empty()
+    }
+}
+
 /// Discovery is scoped to an authorized conversation, including an unmaterialized draft.
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ComposerTargetsParams {
@@ -29,6 +87,8 @@ pub struct ComposerTargetsParams {
     /// Older clients decode model options strictly. Opt in only for the picker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub model_presentation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceSection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -36,10 +96,14 @@ pub struct ComposerGateway {
     pub machine: gateway_links::Machine,
     pub status: gateway_links::Status,
     pub supported: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resources: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ComposerExecutor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_tools: Option<RuntimeTools>,
     pub identity: AgentIdentityId,
     pub name: String,
     pub executor: AgentToolExecutorModels,
@@ -50,12 +114,16 @@ pub struct ComposerTargets {
     pub gateways: Vec<ComposerGateway>,
     pub workspaces: Vec<gateway_links::Space>,
     pub executors: Vec<ComposerExecutor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<ResourceRow>,
 }
 
 /// A distinct RPC method prevents legacy peers from ignoring the destination
 /// and accidentally executing a request locally.
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LinkedComposerStart {
+    #[serde(default, skip_serializing_if = "ResourceRequest::is_empty")]
+    pub resources: ResourceRequest,
     pub target: LinkedTaskTarget,
     pub identity: AgentIdentityId,
     #[serde(flatten)]
@@ -76,6 +144,8 @@ pub struct TaskAddress {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskLaunch {
+    #[serde(default, skip_serializing_if = "ResourceRequest::is_empty")]
+    pub resources: ResourceRequest,
     pub initiator: PrincipalId,
     pub source_session: AuthSessionId,
     pub source_root: String,
@@ -355,6 +425,8 @@ impl TaskLaunch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForegroundLaunch {
+    #[serde(default, skip_serializing_if = "ResourceRequest::is_empty")]
+    pub resources: ResourceRequest,
     pub run_id: Option<String>,
     pub source_thread: String,
     pub source_root: String,
@@ -366,6 +438,10 @@ pub struct ForegroundLaunch {
     pub permissions: TurnPermissionProfileSnapshot,
     pub security_cap: TaskAgentSecurityCap,
     pub context: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_skills: Vec<TurnSkillCapabilitySummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_packs: Vec<TurnSkillPackCapabilitySummary>,
     pub execute_at_source: bool,
 }
 

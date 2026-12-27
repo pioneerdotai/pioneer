@@ -102,6 +102,10 @@ impl ComposerOperationIdentity {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ComposerOperationPlan {
+    #[serde(skip)]
+    pub(super) captured_skills: Option<super::skill_selection::ComposerSkillPickerProjection>,
+    #[serde(skip)]
+    pub(super) installations: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub destination: Option<super::target::Destination>,
     pub steer_target: Option<super::steer::ComposerSteerTarget>,
@@ -242,6 +246,9 @@ impl ComposerPreparingSend {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ComposerPublication {
+    // Pins belong to the confirmed draft. Never reconstruct one from a later refresh.
+    #[serde(skip)]
+    pub(super) resource_installations: BTreeMap<String, String>,
     #[serde(default)]
     pub targets: super::target::TargetState,
     #[serde(default)]
@@ -256,7 +263,7 @@ pub struct ComposerPublication {
     thread_id: String,
     draft_id: DraftId,
     pub(super) revision: u64,
-    draft: ComposerDomainDraft,
+    pub(super) draft: ComposerDomainDraft,
     message_edit: Option<super::message_edit::ComposerMessageEditTarget>,
     authorization_fingerprint: Option<String>,
     reconciliation: Option<super::reconciliation::ExecutionDraftReconciliation>,
@@ -693,6 +700,7 @@ impl ClientCore {
             next.draft.domain.selected_mentions.clear();
         }
         let result = super::reconciliation::reconcile_composer_policy(
+            next.targets.saved.is_some(),
             &mut next.draft.domain,
             &mut next.authorization_fingerprint,
             &policy,
@@ -719,6 +727,10 @@ impl ClientCore {
         next: &mut ComposerPublication,
         target: super::capabilities::ComposerCapabilityTarget,
     ) {
+        // Local runtime discovery can finish after a remote destination was saved.
+        if next.targets.saved.is_some() {
+            return;
+        }
         let reduction = reduce_composer_domain_state(
             &next.draft.domain,
             ComposerDomainAction::SyncCapabilityTarget {
@@ -752,6 +764,9 @@ impl ClientCore {
         if current.targets.saved.is_some() {
             let mut next = (*current).clone();
             if next.targets.apply_model(selection) {
+                if let Some(support) = next.targets.published_support() {
+                    next.draft.domain.capability_target = support;
+                }
                 self.publish_composer_model_display(store, next);
             }
             return;
@@ -782,6 +797,7 @@ impl ClientCore {
         next.execution_capabilities_removed = reduction.execution_capabilities_removed;
         if let Some(policy) = store.policies.get(&identity.thread_id) {
             next.reconciliation = Some(super::reconciliation::reconcile_composer_policy(
+                next.targets.saved.is_some(),
                 &mut next.draft.domain,
                 &mut next.authorization_fingerprint,
                 policy,
@@ -1154,6 +1170,7 @@ impl ClientCore {
                     GatewayNotification::VoiceSessionResult(result) => Some(result),
                     _ => None,
                 },
+                None,
             );
             if transition.outcome() == crate::core::ClientTransitionOutcome::Changed {
                 self.refresh_composer_voice_readiness(&thread);
@@ -1185,7 +1202,7 @@ impl ClientCore {
             }
             _ => None,
         };
-        let transition = self.composer_intent_observed(intent);
+        let transition = self.composer_intent_observed(intent, None);
         if let Some(thread) = refresh
             && let Some(draft) = self.composer_snapshot(&thread)
         {
@@ -1198,7 +1215,11 @@ impl ClientCore {
         self.observe_opening_core();
         transition
     }
-    fn composer_intent_observed(&self, intent: ComposerIntent) -> ClientTransition {
+    pub(super) fn composer_intent_observed(
+        &self,
+        intent: ComposerIntent,
+        expected: Option<&Arc<ComposerPublication>>,
+    ) -> ClientTransition {
         let intent = match intent {
             ComposerIntent::Activate { thread_id } => {
                 let store = self.composer_store.lock().expect("composer store poisoned");
@@ -1390,7 +1411,7 @@ impl ClientCore {
                 .map(|op| (op.identity, false)),
             _ => None,
         };
-        let transition = self.composer_intent_with_voice_result(intent, None);
+        let transition = self.composer_intent_with_voice_result(intent, None, expected);
         if transition.outcome() == crate::core::ClientTransitionOutcome::Changed {
             if let Some((identity, sent)) = retiring_voice {
                 self.retire_voice_operation(&identity, sent);
@@ -1437,6 +1458,7 @@ impl ClientCore {
         &self,
         intent: ComposerIntent,
         voice_result: Option<&pioneer_protocol::VoiceSessionResultNotification>,
+        expected: Option<&Arc<ComposerPublication>>,
     ) -> ClientTransition {
         if let ComposerIntent::SubmitMessageEdit {
             thread_id,
@@ -1505,6 +1527,14 @@ impl ClientCore {
         if self.is_stopped() {
             return self.reject_intent();
         }
+        if let Some(expected) = expected
+            && store
+                .drafts
+                .get(&expected.thread_id)
+                .is_none_or(|d| !Arc::ptr_eq(d, expected))
+        {
+            return self.reject_intent();
+        }
         let (thread_id, mut next) = match intent {
             ComposerIntent::Open {
                 thread_id,
@@ -1549,6 +1579,7 @@ impl ClientCore {
                     defaults
                 };
                 let next = ComposerPublication {
+                    resource_installations: Default::default(),
                     targets: Default::default(),
                     mode_policy: defaults.mode_policy(),
                     preparing_send: None,
@@ -1847,7 +1878,49 @@ impl ClientCore {
                             }
                             Some(_) => return self.reject_intent(),
                         };
+                        let catalog = store
+                            .catalogs
+                            .get(&next.thread_id)
+                            .filter(|c| c.draft_id == next.draft_id);
+                        let captured_skills = if destination.is_some() {
+                            catalog.map(|c| {
+                                super::skill_selection::project_composer_skill_picker(&c.skills, "")
+                            })
+                        } else {
+                            None
+                        };
+                        let mut installations = std::collections::BTreeMap::new();
+                        if destination.is_some() {
+                            for cap in &next.draft.domain.capabilities {
+                                use super::capabilities::ComposerCapabilityKind::*;
+                                if matches!(cap.kind, McpServer { .. } | McpTool { .. }) {
+                                    let Some(id) = next.resource_installations.get(&cap.id) else {
+                                        return self.reject_intent();
+                                    };
+                                    let key = match &cap.kind {
+                                        McpServer { name, scope_kind }
+                                        | McpTool {
+                                            server_name: name,
+                                            scope_kind,
+                                            ..
+                                        } => pioneer_protocol::mcp_server_capability_key(
+                                            *scope_kind,
+                                            name,
+                                        ),
+                                        _ => unreachable!(),
+                                    };
+                                    if installations
+                                        .insert(key, id.clone())
+                                        .is_some_and(|old| old != *id)
+                                    {
+                                        return self.reject_intent();
+                                    }
+                                }
+                            }
+                        }
                         let plan = ComposerOperationPlan {
+                            captured_skills,
+                            installations,
                             destination,
                             steer_target,
                             message_edit: next.message_edit.clone(),
@@ -2129,6 +2202,7 @@ impl ClientCore {
                         if let Some(policy) = store.policies.get(&next.thread_id) {
                             next.reconciliation =
                                 Some(super::reconciliation::reconcile_composer_policy(
+                                    next.targets.saved.is_some(),
                                     &mut next.draft.domain,
                                     &mut next.authorization_fingerprint,
                                     policy,
@@ -2167,6 +2241,31 @@ impl ClientCore {
                 (next.thread_id.clone(), next)
             }
         };
+        next.resource_installations.retain(|key, _| {
+            next.targets.saved.is_some()
+                && next.draft.domain.capabilities.iter().any(|c| &c.id == key)
+        });
+        if next.targets.saved.is_some()
+            && let Some(catalog) = store
+                .catalogs
+                .get(&thread_id)
+                .filter(|c| c.draft_id == next.draft_id)
+        {
+            for row in catalog.mcp_servers.iter().chain(&catalog.mcp_tools) {
+                if row.selectable
+                    && next
+                        .draft
+                        .domain
+                        .capabilities
+                        .iter()
+                        .any(|c| c.id == row.key)
+                {
+                    next.resource_installations
+                        .entry(row.key.clone())
+                        .or_insert_with(|| row.server_id.clone());
+                }
+            }
+        }
         next.refresh_runtime_readiness();
         next.refresh_preparing_send();
         let next = Arc::new(next);

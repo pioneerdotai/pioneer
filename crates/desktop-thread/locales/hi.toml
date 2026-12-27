@@ -1,4 +1,5 @@
-"chat.composer.target.plain" = "दूसरे गेटवे पर केवल सादा टेक्स्ट भेज सकते हैं।"
+"chat.composer.target.plain" = "दूसरे गेटवे पर भेजने से पहले असमर्थित अटैचमेंट और उल्लेख हटाएँ।"
+"chat.composer.target.model" = "संदेश भेजने से पहले model और provider चुनें."
 "chat.composer.target.title" = "निष्पादन स्थान"
 "chat.composer.target.gateway" = "गेटवे"
 "chat.composer.target.workspace" = "वर्कस्पेस"

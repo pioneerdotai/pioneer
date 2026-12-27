@@ -662,7 +662,7 @@ impl MessageProcessor {
                 provider: provider.clone(),
             }
         };
-        let (selection, binding) = agent_action_tools::resolve_workspace_task_launch(
+        let (mut selection, binding) = agent_action_tools::resolve_workspace_task_launch(
             self,
             workspace.id(),
             provider,
@@ -690,8 +690,39 @@ impl MessageProcessor {
         )?;
         let cap = task_permission_cap_from_snapshot(&effective);
         spec.permission_cap = Some(cap.clone());
+        // Never accept a pre-expanded grant or execution snapshot from the peer.
+        ensure!(
+            selection.execution.selected_capabilities.is_empty()
+                && selection.execution.skill_ids.is_empty()
+                && selection.execution.mcp_server_ids.is_empty(),
+            "untrusted launch grants"
+        );
+        if !launch.resources.is_empty() {
+            ensure!(
+                launch
+                    .composer
+                    .as_ref()
+                    .is_none_or(|c| c.mode == ThreadMode::Agent),
+                "tool-free mode"
+            );
+            let prepared = self
+                .prepare_resource_request(workspace.id(), &launch.resources, &mut selection)
+                .await?;
+            self.check_runtime_resources(workspace.id(), provider, &prepared.execution)
+                .await?;
+            launch.resources.selected = prepared.execution;
+        }
         let ceiling = ChildAgentLaunchGrantSet::new(vec![identity.clone()])
-            .and_then(|g| g.with_policy(false, false, false, vec![], vec![], cap))
+            .and_then(|g| {
+                g.with_policy(
+                    false,
+                    false,
+                    false,
+                    selection.execution.skill_ids.clone(),
+                    selection.execution.mcp_server_ids.clone(),
+                    cap,
+                )
+            })
             .map_err(|_| anyhow::anyhow!("invalid task ceiling"))?;
         let task_id = pioneer_crud::canonical_agent_id(
             'K',
@@ -2246,7 +2277,10 @@ impl MessageProcessor {
                 .await?;
             return Ok(JsonRpcResponse::from_result(rid, &response)?);
         }
-        if request.method == methods::COMPOSER_TARGETS {
+        if matches!(
+            request.method.as_str(),
+            methods::COMPOSER_TARGETS | methods::TARGET_CAPABILITIES
+        ) {
             self.authorize_linked_view(c, &r, ResourceAction::AgentTurnStart)
                 .await?;
             let data = self

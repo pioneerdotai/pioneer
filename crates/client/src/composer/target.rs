@@ -96,6 +96,53 @@ impl TargetState {
         self.reset();
         self.saved = saved;
     }
+    pub(super) fn published_support(
+        &self,
+    ) -> Option<super::capabilities::ComposerCapabilityTarget> {
+        use super::capabilities::{
+            ComposerCapabilityPolicy as Policy, ComposerCapabilityTarget as Target,
+        };
+        let saved = self.saved.as_ref()?;
+        let Some(dest) = &saved.destination else {
+            return Some(Target::cli(Policy::unsupported_cli()));
+        };
+        if !dest.provider.starts_with("cli_runtime:") {
+            return Some(Target::native());
+        }
+        let flags = saved
+            .executors
+            .iter()
+            .find(|e| e.identity == dest.identity && e.executor.provider_id == dest.provider)
+            .and_then(|e| e.runtime_tools);
+        Some(Target::cli(
+            flags.map_or_else(Policy::unsupported_cli, |p| Policy::cli(p.skills, p.mcp)),
+        ))
+    }
+    pub fn resources_supported(&self) -> bool {
+        self.saved.as_ref().is_none_or(|s| {
+            s.destination.is_some()
+                && self
+                    .gateways
+                    .iter()
+                    .any(|g| g.machine.id == s.pair.gateway_id && g.supported && g.resources)
+        })
+    }
+    pub fn selection_supported(&self, d: &ComposerDomainState) -> bool {
+        use super::capabilities::{
+            ComposerCapabilityKind, composer_capability_is_eligible_for_target,
+        };
+        let Some(target) = self.published_support() else {
+            return true;
+        };
+        let policy = target.policy();
+        (policy.supports_skills || d.skill_selections.is_empty())
+            && d.capabilities.iter().all(|cap| match &cap.kind {
+                ComposerCapabilityKind::Plugin { .. } => {
+                    policy.supports_skills && policy.supports_mcp_tools
+                }
+                _ => composer_capability_is_eligible_for_target(cap, target),
+            })
+    }
     pub fn ready(&self, d: &ComposerDomainState) -> bool {
         self.saved
             .as_ref()
@@ -103,8 +150,10 @@ impl TargetState {
             .is_some()
             && d.selected_mode.uses_text_model()
             && d.attachments.is_empty()
-            && d.capabilities.is_empty()
-            && d.skill_selections.is_empty()
+            && ((d.capabilities.is_empty() && d.skill_selections.is_empty())
+                || (self.resources_supported()
+                    && self.selection_supported(d)
+                    && d.selected_mode == pioneer_protocol::ThreadMode::Agent))
             && d.selected_mentions.is_empty()
             && !d.has_workflow_target()
     }
@@ -340,12 +389,32 @@ impl ClientCore {
             generation: t.generation,
             auth,
             params: ComposerTargetsParams {
+                resources: Default::default(),
                 model_presentation: true,
                 thread_id: composer_target_thread(thread).into(),
                 gateway_id: t.gateway.clone(),
                 publication_id: t.workspace.clone(),
             },
         };
+        if t.saved.as_ref().map(|s| &s.pair) != current.targets.saved.as_ref().map(|s| &s.pair) {
+            // Retire all request generations and the open picker under the same lock.
+            // New requests use the global operation counter, including after A -> B -> A.
+            next.resource_installations.clear();
+            next.draft.domain.capabilities.clear();
+            next.draft.domain.skill_selections.clear();
+            self.publish_composer_catalog(
+                &mut store,
+                super::catalog::ComposerCatalogPublication::new(thread, draft),
+            );
+        }
+        if let Some(support) = t.published_support() {
+            next.draft.domain.capability_target = support
+        } else if current.targets.saved.is_some() {
+            next.draft.domain.capability_target =
+                super::capabilities::composer_submission_target_for_provider(
+                    next.draft.domain.selected_provider.as_deref(),
+                );
+        }
         let transition = self.publish_composer_model_display(&mut store, next);
         drop(store);
         if query && !self.enqueue_target(work.clone()) {
@@ -441,6 +510,7 @@ mod tests {
             active_workspace: "source-workspace".into(),
             editing: true,
             gateways: vec![ComposerGateway {
+                resources: Default::default(),
                 machine: Machine {
                     id: "remote".into(),
                     name: "remote".into(),
@@ -456,6 +526,7 @@ mod tests {
                 name: "published".into(),
             }],
             executors: vec![ComposerExecutor {
+                runtime_tools: None,
                 identity: AgentIdentityId::new("A0000000000000000000A").unwrap(),
                 name: "agent".into(),
                 executor: AgentToolExecutorModels {

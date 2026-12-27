@@ -149,6 +149,7 @@ struct Invitation {
 }
 #[derive(Default)]
 struct Presence {
+    resources: std::collections::HashSet<u64>,
     tasks: HashMap<u64, (u8, bool, tokio::sync::mpsc::Sender<tasks::Call>)>,
     catalogs: HashMap<u64, tokio::sync::mpsc::Sender<catalog::Call>>,
     connections: HashMap<u64, Option<usize>>,
@@ -366,6 +367,7 @@ impl Links {
             catalog: 1,
             catalog_pages: true,
             model_presentation: true,
+            resources: true,
             tasks: u8::from(self.task_source.get().is_some()),
             composer: self.task_source.get().is_some(),
             attached: if self.task_source.get().is_some() {
@@ -384,6 +386,7 @@ impl Links {
         ch.catalog = peer.catalog == 1;
         ch.catalog_pages = ch.catalog && peer.catalog_pages;
         ch.model_presentation = ch.catalog && peer.model_presentation;
+        ch.resources = ch.catalog && peer.resources;
         self.validate_peer(&peer.machine)?;
         Ok(peer.machine)
     }

@@ -596,18 +596,20 @@ impl ClientCore {
             .filter(|plan| plan.kind == ComposerOperationKind::Send)
             .ok_or_else(|| anyhow::anyhow!("Composer send cancelled"))?;
         let thread_id = Some(operation.target_thread_id().to_owned());
+        let skill_picker = plan.captured_skills.unwrap_or(skill_picker);
         let text = plan.draft.text;
         let mut domain = plan.draft.domain;
         if let Some(destination) = &plan.destination {
             anyhow::ensure!(
                 domain.selected_mode.uses_text_model()
+                    && !text.trim().is_empty()
                     && app_context.is_none()
                     && domain.attachments.is_empty()
-                    && domain.capabilities.is_empty()
-                    && domain.skill_selections.is_empty()
+                    && (domain.selected_mode == ThreadMode::Agent
+                        || (domain.capabilities.is_empty() && domain.skill_selections.is_empty()))
                     && domain.selected_mentions.is_empty()
                     && !domain.has_workflow_target(),
-                "Only conversation text can be sent to another gateway"
+                "Unsupported content for the selected gateway"
             );
             domain.selected_model = Some(destination.model.clone());
             domain.selected_provider = Some(destination.provider.clone());
@@ -970,10 +972,11 @@ impl ClientCore {
         sender: T,
         app_context: Option<AppContextSend>,
     ) -> anyhow::Result<crate::timeline::semantic::SemanticTimelineCachePatch> {
-        let destination = self
+        let plan = self
             .composer_operation_plan(&identity)
-            .ok_or_else(|| anyhow::anyhow!("Composer send cancelled"))?
-            .destination;
+            .ok_or_else(|| anyhow::anyhow!("Composer send cancelled"))?;
+        let destination = plan.destination;
+        let installations = plan.installations;
         let patch = self
             .commit_composer_send(&identity, &workspace_id, &reduction)
             .ok_or_else(|| anyhow::anyhow!("Composer send cancelled or already submitted"))?;
@@ -1019,6 +1022,10 @@ impl ClientCore {
                         ws_commands::linked_composer_start(
                             &observed,
                             pioneer_protocol::linked_tasks::LinkedComposerStart {
+                                resources: pioneer_protocol::linked_tasks::ResourceRequest {
+                                    installations,
+                                    ..Default::default()
+                                },
                                 turn: params,
                                 target: destination.target,
                                 identity: destination.identity,
@@ -1343,7 +1350,12 @@ impl ClientCore {
                 == ClientTransitionOutcome::Changed,
             "Composer send already prepared"
         );
-        let domain = plan.draft.domain;
+        let mut domain = plan.draft.domain;
+        if let Some(destination) = plan.destination {
+            domain.selected_provider = Some(destination.provider);
+            domain.selected_model = Some(destination.model);
+            domain.selected_reasoning_effort = destination.effort;
+        }
         let submission = plan_composer_submission(
             domain.selected_provider.as_deref(),
             plan.draft.text.trim(),

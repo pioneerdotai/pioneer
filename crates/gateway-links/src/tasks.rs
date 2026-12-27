@@ -64,8 +64,17 @@ impl Links {
                 }
                 _ => 0,
             };
+            let resources = match &request.operation {
+                Op::Create(l) => !l.resources.is_empty(),
+                Op::Foreground(op) => {
+                    matches!(op.as_ref(),pioneer_protocol::linked_tasks::ForegroundOperation::Start(l) if !l.turn.capabilities.is_empty() || !l.resources.is_empty())
+                }
+                _ => false,
+            };
             live.tasks
-                .values()
+                .iter()
+                .filter(|(id, _)| !resources || live.resources.contains(*id))
+                .map(|(_, value)| value)
                 .filter(|(level, supported, _)| *level >= required && (!composer || *supported))
                 .max_by_key(|(level, _, _)| *level)
                 .ok_or(Problem::Incompatible)?

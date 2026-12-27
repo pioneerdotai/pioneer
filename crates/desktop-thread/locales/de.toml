@@ -1,4 +1,5 @@
-"chat.composer.target.plain" = "An ein anderes Gateway kann nur einfacher Text gesendet werden."
+"chat.composer.target.plain" = "Entferne nicht unterstützte Anhänge und Erwähnungen vor dem Senden an ein anderes Gateway."
+"chat.composer.target.model" = "Wähle Modell und Provider, bevor du eine Nachricht sendest."
 "chat.composer.target.title" = "Ausführungsziel"
 "chat.composer.target.gateway" = "Gateway"
 "chat.composer.target.workspace" = "Arbeitsbereich"

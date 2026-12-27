@@ -134,6 +134,7 @@ impl MessageProcessor {
 }
 
 pub(super) struct PreparedApiProviderTurnStart {
+    hook_context: pioneer_agent::AgentTurnHookRuntimeContext,
     outcome: crate::thread::TurnStartOutcome,
     user_message_capability_attachments: Vec<pioneer_protocol::UserMessageAttachment>,
     workspace_skill_policies:
@@ -976,11 +977,34 @@ pub(super) fn new_turn_execution(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NormalizedTurnCapabilities {
-    pub(super) plugin_selection: Option<pioneer_protocol::PluginSelectionSnapshot>,
-    plugin_capability_ids: HashSet<String>,
+    pub(crate) plugin_selection: Option<pioneer_protocol::PluginSelectionSnapshot>,
+    pub(crate) plugin_capability_ids: HashSet<String>,
     pub(crate) presentation: Vec<pioneer_protocol::TurnCapability>,
     pub(crate) execution: Vec<pioneer_protocol::TurnCapability>,
     pub(super) pack_names: HashMap<pioneer_protocol::SkillPackId, String>,
+}
+
+impl NormalizedTurnCapabilities {
+    /// Keep versioned package parents, but pin the exact selected skill pack
+    /// members. Pack membership in the display projection is not a Task grant.
+    pub(crate) fn task_selection(&self) -> Vec<pioneer_protocol::TurnCapability> {
+        use pioneer_protocol::TurnCapabilityKind;
+        self.presentation
+            .iter()
+            .filter(|cap| {
+                matches!(
+                    cap.kind,
+                    TurnCapabilityKind::Plugin { .. } | TurnCapabilityKind::App { .. }
+                )
+            })
+            .chain(
+                self.execution
+                    .iter()
+                    .filter(|cap| !self.plugin_capability_ids.contains(&cap.id)),
+            )
+            .cloned()
+            .collect()
+    }
 }
 
 fn native_grant_capability_key(capability: &pioneer_protocol::TurnCapability) -> String {
@@ -1001,7 +1025,7 @@ pub(super) struct PreparedCliRuntimeNativeTurnStart {
     pub(super) task_subscription_dispatch: Option<(String, String)>,
     plugin_launch_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
     outcome: crate::thread::TurnStartOutcome,
-    user_message_capability_attachments: Vec<pioneer_protocol::UserMessageAttachment>,
+    pub(super) user_message_capability_attachments: Vec<pioneer_protocol::UserMessageAttachment>,
     session_instance: crate::cli_runtime::session_instance::CliSessionInstanceId,
     cli_session: std::sync::Arc<dyn crate::cli_runtime::manager::CLIAgentRuntimeSession>,
     native_thread_id: String,
@@ -1599,7 +1623,7 @@ impl MessageProcessor {
             .await
     }
 
-    pub(super) async fn validate_turn_skill_capabilities(
+    pub(crate) async fn validate_turn_skill_capabilities(
         &self,
         workspace_id: &str,
         capabilities: &[pioneer_protocol::TurnCapability],
@@ -1705,7 +1729,7 @@ impl MessageProcessor {
             &normalized.execution,
         )?;
         if normalized.plugin_selection.is_some() {
-            launch.execution.selected_capabilities = normalized.presentation.clone();
+            launch.execution.selected_capabilities = normalized.task_selection();
         }
         Ok(normalized)
     }
@@ -1881,7 +1905,7 @@ impl MessageProcessor {
             .await
     }
 
-    async fn normalize_selected_turn_capabilities(
+    pub(crate) async fn normalize_selected_turn_capabilities(
         &self,
         workspace_id: &str,
         capabilities: &[pioneer_protocol::TurnCapability],
@@ -4334,6 +4358,7 @@ impl MessageProcessor {
         pioneer_observability::turn_startup::inputs_ready(&outcome.started_notification.turn.id);
         Ok(ApiProviderTurnAdmission::New(
             PreparedApiProviderTurnStart {
+                hook_context: Default::default(),
                 outcome,
                 user_message_capability_attachments,
                 workspace_skill_policies,
@@ -4448,10 +4473,11 @@ impl MessageProcessor {
         };
         let start_result = self
             .agent_manager
-            .start_turn_with_resolved_artifacts_environment_reasoning_permission_profile_security_snapshot_and_agent_skill_overlay(
+            .start_prepared_turn_with_hook_context(
                 outcome.started_notification.thread_id.as_str(),
                 outcome.started_notification.turn.id.as_str(),
                 outcome.materialization.turn.mode,
+                prepared.hook_context,
                 &outcome.materialization.thread.model,
                 &outcome.materialization.thread.model_provider,
                 prepared.workspace_skill_policies,
@@ -4734,6 +4760,11 @@ impl MessageProcessor {
             artifacts: resolved_artifacts,
             environment: runtime_environment,
         } = inputs?;
+        let hook_context = if authority.linked_foreground().is_some() {
+            super::linked_foreground::continuation_hooks()
+        } else {
+            Default::default()
+        };
         let mut agent_skill_overlay = Vec::new();
         let mut retried = false;
         loop {
@@ -4743,7 +4774,7 @@ impl MessageProcessor {
                     outcome.started_notification.workspace_id.as_str(),
                     outcome.started_notification.turn.id.as_str(),
                     outcome.materialization.turn.mode,
-                    &pioneer_agent::AgentTurnHookRuntimeContext::default(),
+                    &hook_context,
                     &outcome.materialization.thread.model,
                     &outcome.materialization.thread.model_provider,
                     effective_reasoning_effort.as_deref(),
@@ -4775,6 +4806,7 @@ impl MessageProcessor {
             .map_err(|_| Failure::InvalidStart)?;
 
         Ok(PreparedApiProviderTurnStart {
+            hook_context,
             outcome,
             user_message_capability_attachments: Vec::new(),
             workspace_skill_policies,
@@ -5198,6 +5230,7 @@ impl MessageProcessor {
     async fn persist_cli_task_runtime_snapshot(
         &self,
         inputs: &ProviderInputs,
+        linked_continuation: bool,
         outcome: &crate::thread::TurnStartOutcome,
         reasoning_effort: Option<&str>,
         context_thread_id: &str,
@@ -5239,7 +5272,11 @@ impl MessageProcessor {
                     .await?
             }
         };
-        let mut hook_context = pioneer_agent::AgentTurnHookRuntimeContext::default();
+        let mut hook_context = if linked_continuation {
+            super::linked_foreground::continuation_hooks()
+        } else {
+            pioneer_agent::AgentTurnHookRuntimeContext::default()
+        };
         if let Some(run_turn) = processor
             .crud_store
             .get_task_run_turn_by_turn(thread_id, turn_id)
@@ -5336,7 +5373,8 @@ impl MessageProcessor {
                         .await?
                 }
                 TurnExecutionAuthority::Durable { context, .. } => {
-                    context.grants_action(crate::authorization::ResourceAction::McpUse)
+                    !context.is_linked()
+                        && context.grants_action(crate::authorization::ResourceAction::McpUse)
                 }
             };
             if allowed {
@@ -6192,6 +6230,8 @@ impl MessageProcessor {
             // separate heap-backed futures. Combining this entire lifecycle in one
             // async state machine creates a poll frame large enough to exhaust a
             // standard Tokio worker stack before ordinary callees can run.
+            let linked_continuation = matches!(&execution_authority,
+                TurnExecutionAuthority::Durable { context, .. } if context.linked_foreground().is_some());
             let admission_phase = message_future(scope_current_stage(Stage::CliAdmission, async {
 
             let Some(thread) = self
@@ -6216,13 +6256,17 @@ impl MessageProcessor {
                     Err(error) => { send_turn_start_failure!(load_plugin_selection, format!("durable plugin selection unavailable: {error:#}")); return None; }
                 }
             }
-            let mut normalized_capabilities = match self
-                .normalize_turn_skill_capabilities(
-                    thread.workspace_id.as_str(),
-                    params.capabilities.as_slice(),
-                )
-                .await
-            {
+            // Durable launches already carry the admitted package parents and exact
+            // leaf ceiling. Only a fresh turn may pick up new implicit installations.
+            let normalized = match &execution_authority {
+                TurnExecutionAuthority::Fresh(_) => self
+                    .normalize_turn_skill_capabilities(&thread.workspace_id, &params.capabilities)
+                    .await,
+                TurnExecutionAuthority::Durable { .. } => self
+                    .normalize_selected_turn_capabilities(&thread.workspace_id, &params.capabilities)
+                    .await,
+            };
+            let mut normalized_capabilities = match normalized {
                 Ok(normalized) => normalized,
                 Err(message) => {
                     send_turn_start_failure!(normalize_skills, message);
@@ -7316,8 +7360,6 @@ impl MessageProcessor {
                     || manager.existing_session(&session_key).await.is_none_or(|handle| !handle.session().is_usable()));
             // A linked child may have advanced on a different executor since
             // this CLI session last ran. Rebuild from its authorized owner.
-            let linked_continuation = matches!(&execution_authority,
-                TurnExecutionAuthority::Durable { context, .. } if context.linked_foreground().is_some());
             let bootstrap_provider_context = bootstrap_provider_context || fresh_revision_execution || fresh_acp_connection || linked_continuation;
             let continuation_context_basis = if fresh_revision_execution || fresh_acp_connection {
                 None
@@ -8625,7 +8667,7 @@ impl MessageProcessor {
                 let publication = delivery.prepared_history.as_ref().map(|(prepared, _)| prepared.publication.clone());
                 if let Some(inputs) = snapshot_inputs.as_ref() {
                     if let Err(error) = self.persist_cli_task_runtime_snapshot(
-                        inputs, &outcome,
+                        inputs, linked_continuation, &outcome,
                         effective_cli_runtime_effort.as_deref(),
                         success_response.context_thread_id(outcome.materialization.thread.id.as_str()),
                         task_history.take(),
@@ -8862,7 +8904,7 @@ impl MessageProcessor {
                             ).await?;
                             let proof = delivery.prepared_history.as_ref().map(|(p, _)| p.publication.clone());
                             if let Some(inputs) = snapshot_inputs.as_ref() {
-                                self.persist_cli_task_runtime_snapshot(inputs, &outcome, effective_cli_runtime_effort.as_deref(),
+                                self.persist_cli_task_runtime_snapshot(inputs, linked_continuation, &outcome, effective_cli_runtime_effort.as_deref(),
                                     success_response.context_thread_id(&outcome.materialization.thread.id),
                                     None,
                                     delivery.prepared_history.take(),
@@ -13782,6 +13824,17 @@ impl MessageProcessor {
         outcome: &crate::thread::TurnStartOutcome,
         user_message_capability_attachments: &[pioneer_protocol::UserMessageAttachment],
     ) -> bool {
+        self.publish_materialized_turn_start(outcome, Some(user_message_capability_attachments))
+            .await
+    }
+
+    /// A linked projection may already have committed the typed user message
+    /// atomically with TurnStarted. Never replace it with a second lifecycle.
+    pub(super) async fn publish_materialized_turn_start(
+        &self,
+        outcome: &crate::thread::TurnStartOutcome,
+        pending_input: Option<&[pioneer_protocol::UserMessageAttachment]>,
+    ) -> bool {
         // Use the committed/materialized visibility before adding dirty IDs:
         // hidden execution children are not members of the canonical sidebar.
         // Their timeline still publishes below; Run lifecycle owns root activity.
@@ -13797,7 +13850,8 @@ impl MessageProcessor {
                 None,
             );
         }
-        if publishes_user_message_on_start(outcome)
+        if let Some(user_message_capability_attachments) = pending_input
+            && publishes_user_message_on_start(outcome)
             && let Err(error) = message_future(self.emit_user_message_item_lifecycle(
                 outcome.started_notification.workspace_id.as_str(),
                 outcome.started_notification.thread_id.as_str(),

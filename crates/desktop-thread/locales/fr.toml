@@ -1,4 +1,5 @@
-"chat.composer.target.plain" = "Seul le texte brut peut être envoyé à une autre passerelle."
+"chat.composer.target.plain" = "Retirez les pièces jointes et mentions non prises en charge avant l’envoi à une autre passerelle."
+"chat.composer.target.model" = "Sélectionnez un modèle et un fournisseur avant d’envoyer un message."
 "chat.composer.target.title" = "Destination d’exécution"
 "chat.composer.target.gateway" = "Passerelle"
 "chat.composer.target.workspace" = "Espace de travail"

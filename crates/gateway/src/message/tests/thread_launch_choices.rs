@@ -7606,6 +7606,7 @@ async fn start_linked_native_task(
     let launch = {
         let adapter = binding.adapter.lock().await;
         TaskLaunch {
+            resources: Default::default(),
             creator: Some(adapter.presentation_snapshot()),
             composer: None,
             creator_graph_root: Some(adapter.work_graph_root_execution_id().clone()),

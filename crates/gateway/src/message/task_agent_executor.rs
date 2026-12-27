@@ -2877,6 +2877,11 @@ impl TaskAgentExecutor {
                 .await;
             return Err(error).context("failed to persist hidden task turn");
         }
+        if let Some(snapshot)=normalized_composer_capabilities.as_ref().or(normalized_selected_capabilities.as_ref()).and_then(|n|n.plugin_selection.as_ref()) {
+            close_admitted_task_turn_on_error(processor, &child_thread_id, &child_turn_id,
+                processor.crud_store.prepare_plugin_selection(&child_turn_id,snapshot).await.context("failed to persist task package selection")
+            ).await?;
+        }
         // The execution lease revalidator proves the child against durable
         // lineage. Turn, authority, security snapshot and response are already
         // one atomic write; link the runtime before registering its live lease.

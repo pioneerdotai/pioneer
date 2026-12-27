@@ -11792,6 +11792,7 @@ mod tests {
             [
                 "task_start_options",
                 "task_identity_models_list",
+                "task_capabilities_list",
                 "task_create",
                 "task_wait",
                 "task_result",

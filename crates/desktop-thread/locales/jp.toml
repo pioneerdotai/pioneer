@@ -1,4 +1,5 @@
-"chat.composer.target.plain" = "別のゲートウェイに送信できるのはプレーンテキストのみです。"
+"chat.composer.target.plain" = "別のゲートウェイに送信する前に、サポートされていない添付ファイルとメンションを削除してください。"
+"chat.composer.target.model" = "メッセージ送信前に model と provider を選択してください。"
 "chat.composer.target.title" = "実行先"
 "chat.composer.target.gateway" = "ゲートウェイ"
 "chat.composer.target.workspace" = "ワークスペース"

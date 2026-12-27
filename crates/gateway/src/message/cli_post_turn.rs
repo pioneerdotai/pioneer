@@ -53,7 +53,9 @@ impl MessageProcessor {
         if authority.workspace_id() != binding.workspace_id {
             bail!("CLI post-turn authority workspace differs from turn binding");
         }
-        let runtime_context = if let Some(task_turn) = self
+        let runtime_context = if authority.linked_foreground().is_some() {
+            super::linked_foreground::continuation_hooks()
+        } else if let Some(task_turn) = self
             .crud_store
             .get_task_run_turn_by_turn(&binding.thread_id, &binding.turn_id)
             .await?

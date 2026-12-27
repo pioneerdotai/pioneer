@@ -1471,6 +1471,7 @@ mod tests {
         open(&core, true);
         let mut picker = (*core.composer_model_picker_snapshot("a").unwrap()).clone();
         let executor = ComposerExecutor {
+            runtime_tools: None,
             identity: AgentIdentityId::new("A0000000000000000000A").unwrap(),
             name: "Codex".into(),
             executor: AgentToolExecutorModels {

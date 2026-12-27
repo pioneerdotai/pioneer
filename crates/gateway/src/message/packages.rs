@@ -39,7 +39,7 @@ struct PluginNativeInventory {
     metadata: Option<std::collections::HashMap<String, (i64, PluginMetadata)>>,
     links: Option<std::collections::HashMap<String, Vec<pioneer_entity::package_component::Model>>>,
     skills: Option<std::collections::HashMap<String, (bool, String)>>,
-    mcp: Option<std::collections::HashMap<String, (bool, Option<String>)>>,
+    mcp: Option<std::collections::HashMap<String, (bool, Option<String>, String)>>,
 }
 
 const APP_INSTALL_MARKER: &str = ".app-installing";
@@ -671,7 +671,7 @@ impl MessageProcessor {
                 };
                 for parent in parents {
                     plugins.push(
-                        self.plugin_item_with_inventory(context, &parent, &mut inventory)
+                        self.plugin_item_with_inventory(Some(context), &parent, &mut inventory)
                             .await
                             .map_err(|_| plugin_error(id, "plugins.inventory_failed"))?,
                     );
@@ -1638,13 +1638,92 @@ impl MessageProcessor {
         context: &RequestContext,
         parent: &pioneer_crud::PackageRecord,
     ) -> anyhow::Result<PluginItem> {
-        self.plugin_item_with_inventory(context, parent, &mut PluginNativeInventory::default())
-            .await
+        self.plugin_item_with_inventory(
+            Some(context),
+            parent,
+            &mut PluginNativeInventory::default(),
+        )
+        .await
     }
 
+    pub(super) async fn resource_packages(
+        &self,
+        workspace: &str,
+        kind: PackageKind,
+        options: Option<&AgentToolOptionsProjection>,
+    ) -> anyhow::Result<Vec<pioneer_protocol::linked_tasks::ResourceRow>> {
+        let mut inventory = PluginNativeInventory::default();
+        let mut rows = Vec::new();
+        for parent in self
+            .crud_store
+            .list_package_installations(workspace, kind)
+            .await?
+        {
+            if !parent.enabled || !parent.execution_committed() || super::apps::dev::is_dev(&parent)
+            {
+                continue;
+            }
+            let mut item = self
+                .plugin_item_with_inventory(None, &parent, &mut inventory)
+                .await?;
+            // Local delegation is bounded by the caller's existing launch options.
+            // Match native component identities before stripping them from the reply.
+            if let Some(options) = options
+                && !item
+                    .components
+                    .iter()
+                    .all(|child| match child.kind.as_str() {
+                        "skill" => child
+                            .skill_id
+                            .as_ref()
+                            .is_some_and(|id| options.allowed_skill_ids.contains(id)),
+                        "mcp" => child
+                            .mcp_installation_id
+                            .as_ref()
+                            .and_then(|id| inventory.mcp.as_ref()?.get(id))
+                            .is_some_and(|(_, _, key)| {
+                                options.allowed_mcp_server_ids.contains(key)
+                            }),
+                        _ => true,
+                    })
+            {
+                continue;
+            }
+            item.diagnostics.clear();
+            item.auto_unload = None;
+            item.runtime_status = None;
+            item.resource_usage = None;
+            for component in &mut item.components {
+                component.diagnostic = None;
+                component.skill_id = None;
+                component.mcp_installation_id = None;
+                component.member_key.clear();
+                component.runtime_status = None;
+            }
+            let meta = item.metadata;
+            let app = meta.app.map(|mut a| {
+                a.icon = None;
+                a.composer_icon = None;
+                a.developer_logo = None;
+                a.developer_url = None;
+                a
+            });
+            item.metadata = PluginMetadata {
+                display_name: meta.display_name,
+                description: meta.description,
+                short_description: meta.short_description,
+                app,
+                ..Default::default()
+            };
+            rows.push(pioneer_protocol::linked_tasks::ResourceRow::Package(
+                Box::new(item),
+            ));
+        }
+        Ok(rows)
+    }
     async fn plugin_item_with_inventory(
         &self,
-        context: &RequestContext,
+        context: Option<&RequestContext>,
         parent: &pioneer_crud::PackageRecord,
         inventory: &mut PluginNativeInventory,
     ) -> anyhow::Result<PluginItem> {
@@ -1652,10 +1731,12 @@ impl MessageProcessor {
             Some(links) => links.remove(&parent.id).unwrap_or_default(),
             None => self.crud_store.list_plugin_components(&parent.id).await?,
         };
-        let member = crate::authorization::AuthorizationService::new().role_disclosure_policy(
-            context.principal().kind,
-            context.principal().role_key.as_ref(),
-        ) != Some(crate::authorization::RoleDisclosurePolicy::Administrative);
+        let member = context.is_none_or(|context| {
+            crate::authorization::AuthorizationService::new().role_disclosure_policy(
+                context.principal().kind,
+                context.principal().role_key.as_ref(),
+            ) != Some(crate::authorization::RoleDisclosurePolicy::Administrative)
+        });
         if inventory.skills.is_none() && links.iter().any(|l| l.kind == "skill") {
             let mut skills = std::collections::HashMap::new();
             let runtime = self.skills_runtime_context(&parent.workspace_id)?;
@@ -1689,11 +1770,20 @@ impl MessageProcessor {
                 let installed = installations.iter().any(|i| {
                     i.scope_key == parent.workspace_id && i.skill_id == skill.identity.skill_id
                 });
-                let visible = super::skills::skill_is_disclosed(
-                    context.principal(),
-                    skill,
-                    &policy,
-                    installed,
+                let visible = context.map_or_else(
+                    || {
+                        super::skills::member_skill_is_operationally_visible(
+                            skill, &policy, installed,
+                        )
+                    },
+                    |context| {
+                        super::skills::skill_is_disclosed(
+                            context.principal(),
+                            skill,
+                            &policy,
+                            installed,
+                        )
+                    },
                 );
                 let status = if !skill.is_available() {
                     "unavailable"
@@ -1726,15 +1816,17 @@ impl MessageProcessor {
                 .mcp_service
                 .runtime_snapshot("workspace", &parent.workspace_id)
                 .await;
-            let projection: std::collections::HashMap<String, (bool, Option<String>)> = mcp
+            let projection = mcp
                 .into_iter()
                 .filter_map(|row| {
                     let id = row.id.as_ref()?;
-                    let visible = super::mcp::mcp_installation_is_disclosed(
-                        context.principal(),
-                        id,
-                        row.enabled,
-                    );
+                    let visible = context.map_or(row.enabled, |context| {
+                        super::mcp::mcp_installation_is_disclosed(
+                            context.principal(),
+                            id,
+                            row.enabled,
+                        )
+                    });
                     let status = if !row.enabled {
                         Some("disabled".into())
                     } else {
@@ -1742,7 +1834,8 @@ impl MessageProcessor {
                             .get(id)
                             .map(|state| format!("{:?}", state.state).to_ascii_lowercase())
                     };
-                    Some((id.clone(), (visible, status)))
+                    let capability = mcp_server_capability_key(McpScopeKind::Workspace, &row.name);
+                    Some((id.clone(), (visible, status, capability)))
                 })
                 .collect();
             inventory.mcp = Some(projection);

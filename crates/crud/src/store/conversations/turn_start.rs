@@ -939,6 +939,7 @@ impl CrudStore {
         turn: &Turn,
         input: &[UserInput],
         audit: pioneer_protocol::TurnPermissionAuditEvent,
+        message: Option<pioneer_protocol::TurnItem>,
     ) -> Result<()> {
         let binding = self
             .linked_turn_binding(&turn.id)
@@ -968,11 +969,20 @@ impl CrudStore {
             reasoning_effort: None,
             work_owner: TurnWorkOwner::Turn,
         });
-        self.materialize_turn_events_atomically(
-            vec![started, TurnEventPayload::TurnPermissionAudit(audit)],
-            thread.updated_at,
-        )
-        .await
+        let mut events = vec![started];
+        if let Some(item) = message {
+            events.extend(
+                pioneer_crud_conversations::message_completion::linked_message_events(
+                    &thread.workspace_id,
+                    &thread.id,
+                    &turn.id,
+                    item,
+                )?,
+            );
+        }
+        events.push(TurnEventPayload::TurnPermissionAudit(audit));
+        self.materialize_turn_events_atomically(events, thread.updated_at)
+            .await
     }
 
     pub async fn finish_linked_projection(

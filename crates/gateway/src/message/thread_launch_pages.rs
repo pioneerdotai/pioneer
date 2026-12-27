@@ -285,6 +285,22 @@ fn append_record(page: &mut Value, field: &str, record: Value) {
 mod tests {
     use super::*;
     #[test]
+    fn linked_resources_cursor_is_bound_to_the_target_query_and_revision() {
+        let codec = ThreadReadCursorCodec::new(&[7; 64]).unwrap();
+        let mut source =
+            json!({"resources":[{"id":"first","revision":1},{"id":"second","revision":1}]});
+        let first =
+            catalog_page(source.clone(), 1, None, &codec, "turn/B/project/plugins").unwrap();
+        let cursor = Some(first["nextCursor"].as_str().unwrap());
+        let second =
+            catalog_page(source.clone(), 1, cursor, &codec, "turn/B/project/plugins").unwrap();
+        assert_eq!(second["resources"][0]["id"], "second");
+        assert!(catalog_page(source.clone(), 1, cursor, &codec, "turn/B/other/plugins").is_err());
+        source["resources"][1]["revision"] = json!(2);
+        assert!(catalog_page(source, 1, cursor, &codec, "turn/B/project/plugins").is_err());
+    }
+
+    #[test]
     fn every_identity_profile_and_destination_is_reachable_and_changes_are_explicit() {
         let codec = ThreadReadCursorCodec::new(&[7; 64]).unwrap();
         let source = json!({"identities":(0..140).map(|n| json!({"id":n})).collect::<Vec<_>>(),
