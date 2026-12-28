@@ -16524,7 +16524,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_root_launch_accepts_only_server_derived_grants_and_preserves_public_limit() {
+    fn plugin_root_launch_accepts_only_server_derived_grants() {
         let skill_id = pioneer_protocol::SkillId::new("S".repeat(21)).unwrap();
         let leaf = pioneer_protocol::TurnCapability {
             id: pioneer_protocol::skill_capability_key(&skill_id),
@@ -16542,10 +16542,36 @@ mod tests {
             params.agent_launch.as_ref().unwrap().execution.skill_ids,
             vec![skill_id.clone()]
         );
-        let mut forged = root_agent_launch_params(vec![leaf.clone()], vec![skill_id], vec![]);
+        let mut forged = root_agent_launch_params(vec![leaf], vec![skill_id], vec![]);
         assert!(project_plugin_root_launch(&mut forged, &keys).is_err());
-        let raw = root_agent_launch_params(vec![leaf; 65], vec![], vec![]);
-        assert!(pioneer_protocol::validate_turn_execution_envelope(&raw).is_err());
+    }
+
+    #[test]
+    fn root_launch_accepts_more_than_64_skills_within_the_request_byte_budget() {
+        let skill_ids = (0..65)
+            .map(|i| pioneer_protocol::SkillId::new(format!("S{i:020}")).unwrap())
+            .collect::<Vec<_>>();
+        let capabilities = skill_ids
+            .iter()
+            .map(|skill_id| pioneer_protocol::TurnCapability {
+                id: pioneer_protocol::skill_capability_key(skill_id),
+                label: None,
+                kind: pioneer_protocol::TurnCapabilityKind::Skill {
+                    skill_id: skill_id.clone(),
+                    pack_id: None,
+                },
+            })
+            .collect();
+        let mut params = root_agent_launch_params(capabilities, skill_ids, vec![]);
+        pioneer_protocol::validate_turn_execution_envelope(&params).unwrap();
+        validate_root_agent_launch_capabilities(&params).unwrap();
+
+        params.capabilities[0].label =
+            Some("x".repeat(pioneer_protocol::TURN_EXECUTION_REQUEST_MAX_BYTES));
+        assert_eq!(
+            pioneer_protocol::validate_turn_execution_envelope(&params),
+            Err("Turn request exceeds the byte limit")
+        );
     }
 
     fn root_agent_launch_params(
