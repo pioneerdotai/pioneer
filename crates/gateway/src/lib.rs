@@ -308,13 +308,21 @@ async fn run_gateway_until_shutdown_inner(
         }
     };
 
+    let index_maintenance = postgres
+        .as_ref()
+        .filter(|_| config.gateway.database.index_maintenance)
+        .map(|pg| (pg.connect_options(1), database.clone()));
+
     // Retire previous executions before any package recovery or network admission.
     let secrets = gateway_secrets.clone();
     let mut resources = pioneer_app_resources::Manager::new(
         runtime_home.join("app-services"),
-        postgres
-            .as_ref()
-            .map(|pg| pg.app_databases(config.gateway.database.max_connections)),
+        postgres.as_ref().map(|pg| {
+            pg.app_databases(
+                config.gateway.database.max_connections,
+                config.gateway.database.index_maintenance,
+            )
+        }),
         move || secrets.kividb_admin_key(),
     );
     resources.recover_postgres().await?;
@@ -1145,10 +1153,17 @@ async fn run_gateway_until_shutdown_inner(
                     }
                     post_readiness.set_status(GatewayReadinessStatus::Operational);
 
-                    // Phase 2: post-startup maintenance is best-effort and
-                    // cooperative. It runs only after the operational runtime
-                    // exists and is the sole owner of periodic database
-                    // maintenance afterwards.
+                    // Physical work on the bundled server is independent of the
+                    // initial application refill. Shutdown joins both owners.
+                    if let Some((options, control)) = index_maintenance {
+                        scope.spawn(database::maintenance::physical_maintenance::run(
+                            options,
+                            control,
+                            post_runtime_home.join("postgres"),
+                            cancellation.clone(),
+                        ));
+                    }
+
                     // Poll cooperative maintenance through its FS join. Dropping
                     // this future on cancellation would finish the refill lease
                     // while its blocking capsule write is still running.

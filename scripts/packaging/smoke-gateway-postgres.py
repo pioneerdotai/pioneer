@@ -153,7 +153,7 @@ def access_token(binary, env, state):
     return grant["access_token"]
 
 
-def verify_vector(runtime, pid_file, port):
+def verify_extensions(runtime, pid_file, port):
     # Use the client shipped in the same archive. Feed the private credential
     # to the child's environment so it never enters argv or runner output.
     env = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
@@ -167,18 +167,32 @@ def verify_vector(runtime, pid_file, port):
         "'[1,2]'::vector <-> '[1,2]'::vector, extversion "
         "FROM pg_extension WHERE extname='vector'"
     )
-    result = subprocess.check_output(
-        [program(runtime, "psql"), "-XAt", "-w", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
-         "-p", str(port), "-U", "pioneer", "-d", "pioneer", "-c", query],
-        env=env, text=True, timeout=15,
-    )
+    def sql(statement):
+        return subprocess.check_output(
+            [program(runtime, "psql"), "-XAt", "-w", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
+             "-p", str(port), "-U", "pioneer", "-d", "pioneer", "-c", statement],
+            env=env, text=True, timeout=15,
+        ).strip()
+
+    result = sql(query)
     postgres_version = POSTGRES["PG_VERSION"]
     vector_version = POSTGRES["VECTOR_VERSION"]
     major, minor = map(int, postgres_version.split("."))
-    if result.strip() != f"{major * 10000 + minor}|0|{vector_version}":
+    if result != f"{major * 10000 + minor}|0|{vector_version}":
         raise RuntimeError("Packaged PostgreSQL or pgvector version or distance is incorrect")
     print(f"Bundled PostgreSQL {postgres_version} with pgvector {vector_version} "
           "returned the expected distance", flush=True)
+
+    # The background task starts only after the Gateway is operational.
+    deadline = time.monotonic() + 60
+    while sql("SELECT count(*) FROM pg_extension WHERE extname='pgstattuple'") != "1":
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Gateway did not prepare pgstattuple")
+        time.sleep(0.5)
+    if sql("SELECT version > 0 FROM pioneer_maintenance.pgstatindex("
+           "'pg_catalog.pg_class_oid_index'::regclass)") != "t":
+        raise RuntimeError("Packaged pgstatindex did not return a B-tree version")
+    print("Bundled pgstatindex inspected a B-tree", flush=True)
 
 
 def stop(binary, env, pid, pid_file):
@@ -272,7 +286,7 @@ def smoke(binary, desktop):
         created = rpc(state, token, "workspace/create", {"workspace_id": workspace, "name": name})
         if created["workspace"]["id"] != workspace:
             raise RuntimeError("Gateway did not commit the requested workspace")
-        verify_vector(runtime, pid_file, port)
+        verify_extensions(runtime, pid_file, port)
         stop(binary, env, pid, pid_file)
         if not desktop:
             cli(binary, env, "start")

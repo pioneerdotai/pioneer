@@ -3,6 +3,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 mod database;
+pub mod physical;
 mod query_scope;
 mod reader;
 mod statement_route;
