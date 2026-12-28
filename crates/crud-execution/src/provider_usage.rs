@@ -411,6 +411,7 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
             .one(self.connection)
             .await?
             .ok_or_else(|| anyhow::anyhow!("native usage attempt was not prepared durably"))?;
+        let source = pioneer_crud_payloads::observation::hydrate(source)?;
         let prepared: serde_json::Value = serde_json::from_str(&source.facts_json)?;
         ensure!(
             !compact || prepared["provider_source_item_id"].as_str() == Some(id),
@@ -550,6 +551,7 @@ async fn find_usage_causal_parent<C: sea_orm::ConnectionTrait>(
             .one(db)
             .await?;
         if let Some(item) = item {
+            let item = pioneer_crud_payloads::observation::hydrate(item)?;
             let facts: serde_json::Value = serde_json::from_str(&item.facts_json)?;
             ensure!(
                 item.kind == "tool_invocation"

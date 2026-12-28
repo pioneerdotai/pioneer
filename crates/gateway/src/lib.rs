@@ -292,6 +292,22 @@ async fn run_gateway_until_shutdown_inner(
     secrets_open_stage.succeed();
     let (database, mut postgres) = initialize_database(&runtime_home, &config, startup).await?;
 
+    // Restore every dictionary generation before bootstrap or recovery can
+    // consume a stored frame. The guard lives until Gateway shutdown.
+    let _payload_dictionaries = match CrudStore::new(database.clone())
+        .load_payload_dictionaries()
+        .await
+    {
+        Ok(binding) => binding,
+        Err(error) => {
+            let _ = database.close().await;
+            if let Some(instance) = postgres.take() {
+                let _ = instance.stop().await;
+            }
+            return Err(error).context("load portable payload dictionaries");
+        }
+    };
+
     let index_maintenance = postgres
         .as_ref()
         .filter(|_| config.gateway.database.index_maintenance)

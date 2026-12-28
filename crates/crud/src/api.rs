@@ -26,5 +26,9 @@ pub use timeline::*;
 pub use workflows::*;
 
 pub use crate::store::connection::CrudStore;
+pub use crate::store::payloads::PAYLOAD_DICTIONARY_WORK;
+pub use pioneer_crud_payloads::{
+    dictionary::Dictionaries as PayloadDictionaries, maintenance::Pass as PayloadDictionaryPass,
+};
 
 pub use pioneer_postgres_pools::{WorkSignal, WorkSubscription};

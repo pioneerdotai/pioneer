@@ -3,6 +3,7 @@
 use crate::retry::retry_write_on_conflict;
 use anyhow::{Context, Result, ensure};
 use pioneer_crud_conversations::{events::TurnEventPayload, turn_context::NewTurnLlmContextEntry};
+use pioneer_crud_payloads::{BLOCK_BYTES, Family, Frame, observation::hydrate};
 use pioneer_entity::{
     agent_execution, execution_observation as fact, execution_tariff as tariff, task, thread, turn,
     workspace,
@@ -100,6 +101,7 @@ impl TimingInput {
 pub struct PreparedExecutionObservation {
     input: ExecutionObservationInput,
     facts: String,
+    frame: Frame,
     tariff: Option<(String, String)>,
     tariff_reference: Option<String>,
     expected_previous_sequence: Option<i64>,
@@ -161,11 +163,13 @@ impl ExecutionObservationInput {
                 serde_json::json!({"content_hash":hash,"storage":"execution_tariff"});
         }
         let facts = serde_json::to_string(&self.facts)?;
-        ensure!(facts.len() <= 64 * 1024, "observation facts exceed bound");
+        ensure!(facts.len() <= BLOCK_BYTES, "observation facts exceed bound");
+        let frame = Frame::encode_for(Family::Observation, &facts)?;
         let timing = TimingInput::from_facts(&self);
         Ok(PreparedExecutionObservation {
             input: self,
             facts,
+            frame,
             tariff,
             tariff_reference,
             expected_previous_sequence: None,
@@ -293,8 +297,17 @@ async fn commit_revision_inner<C: ConnectionTrait>(
                     .one(db)
                     .await?
                     .context("original producer revision missing")?;
+                // The same JSON can have several physical representations. The
+                // checksum is over the original UTF-8, computed before admission.
+                let same_facts = match original.facts_sha256.as_deref() {
+                    Some(hash) => {
+                        hash == prepared.frame.sha256.as_slice()
+                            && original.facts_bytes == Some(prepared.frame.original_bytes as i64)
+                    }
+                    None => original.facts_json == prepared.facts,
+                };
                 ensure!(
-                    original.facts_json == prepared.facts && original.status == i.status,
+                    same_facts && original.status == i.status,
                     "observation source revision conflict"
                 );
             }
@@ -504,7 +517,16 @@ async fn commit_revision_inner<C: ConnectionTrait>(
         process_run_id: Set(timing.process),
         start_process_run_id: Set(start_process),
         tariff_hash: Set(hash),
-        facts_json: Set(prepared.facts.clone()),
+        facts_json: Set("{}".to_owned()),
+        facts_body: Set(Some(prepared.frame.bytes.clone())),
+        facts_codec: Set(Some(prepared.frame.encoding as i16)),
+        facts_bytes: Set(Some(prepared.frame.original_bytes.try_into()?)),
+        facts_chars: Set(Some(prepared.frame.original_chars.try_into()?)),
+        facts_sha256: Set(Some(prepared.frame.sha256.to_vec())),
+        provider_source_item_id: Set(pioneer_crud_payloads::observation::source_item(
+            &i.operation_id,
+            &i.facts,
+        )),
     }
     .insert(db)
     .await?;
@@ -607,11 +629,14 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
         if latest_only {
             query = query.filter(latest_at_frontier(through));
         }
-        Ok(query
+        query
             .order_by_asc(fact::Column::Sequence)
             .limit(limit)
             .all(self.connection)
-            .await?)
+            .await?
+            .into_iter()
+            .map(hydrate)
+            .collect()
     }
     pub async fn workspace_owned_execution_observation_page(
         &self,
@@ -624,7 +649,7 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
             (1..=100).contains(&limit) && after >= 0 && through >= after,
             "invalid observation page"
         );
-        Ok(fact::Entity::find()
+        fact::Entity::find()
             .filter(fact::Column::WorkspaceId.eq(workspace))
             .filter(fact::Column::ThreadId.is_null())
             .filter(fact::Column::Sequence.gt(after))
@@ -633,7 +658,10 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
             .order_by_asc(fact::Column::Sequence)
             .limit(limit)
             .all(self.connection)
-            .await?)
+            .await?
+            .into_iter()
+            .map(hydrate)
+            .collect()
     }
     pub async fn execution_observation_latest(
         &self,
@@ -641,26 +669,30 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
         thread: &str,
         operation: &str,
     ) -> Result<Option<fact::Model>> {
-        Ok(fact::Entity::find()
+        fact::Entity::find()
             .filter(fact::Column::WorkspaceId.eq(workspace))
             .filter(fact::Column::ThreadId.eq(thread))
             .filter(fact::Column::OperationId.eq(operation))
             .order_by_desc(fact::Column::Revision)
             .one(self.connection)
-            .await?)
+            .await?
+            .map(hydrate)
+            .transpose()
     }
     pub async fn workspace_owned_execution_observation_latest(
         &self,
         workspace: &str,
         operation: &str,
     ) -> Result<Option<fact::Model>> {
-        Ok(fact::Entity::find()
+        fact::Entity::find()
             .filter(fact::Column::WorkspaceId.eq(workspace))
             .filter(fact::Column::ThreadId.is_null())
             .filter(fact::Column::OperationId.eq(operation))
             .order_by_desc(fact::Column::Revision)
             .one(self.connection)
-            .await?)
+            .await?
+            .map(hydrate)
+            .transpose()
     }
     /// Verified task ancestry only; no title/goal/model metadata participates.
     /// None is incomplete/cyclic legacy ownership, never an invented match.
@@ -757,11 +789,14 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
         } else {
             query.filter(fact::Column::ThreadId.is_null())
         };
-        Ok(query
+        query
             .order_by_asc(fact::Column::Sequence)
             .limit(limit)
             .all(self.connection)
-            .await?)
+            .await?
+            .into_iter()
+            .map(hydrate)
+            .collect()
     }
     pub async fn execution_operation_at_frontier(
         &self,
@@ -779,10 +814,12 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
         } else {
             query.filter(fact::Column::ThreadId.is_null())
         };
-        Ok(query
+        query
             .order_by_desc(fact::Column::Sequence)
             .one(self.connection)
-            .await?)
+            .await?
+            .map(hydrate)
+            .transpose()
     }
     pub async fn execution_tariff(
         &self,
@@ -1162,6 +1199,7 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
             .context("provider phase parent unavailable")?;
         // Parent identity is runtime supplied and its owner was durably checked
         // before dispatch. Deletion cannot reattribute late facts to workspace.
+        let source = hydrate(source)?;
         let source_facts: Value = serde_json::from_str(&source.facts_json)?;
         ensure!(
             source.owner_id == owner || source_facts["legacy_owner_id"].as_str() == Some(owner),

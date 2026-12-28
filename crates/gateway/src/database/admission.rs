@@ -198,6 +198,11 @@ impl Default for GatewayPostgresWriteObserver {
 
 impl PostgresWriteObserver for GatewayPostgresWriteObserver {
     fn observe_admission(&self, event: PostgresWriteEvent, snapshot: PostgresAdmissionSnapshot) {
+        // Independent of telemetry consent. Only a new training-sized sample
+        // can wake the dictionary owner, after releasing the writer.
+        if matches!(event, PostgresWriteEvent::Released { .. }) {
+            pioneer_crud::PayloadDictionaries::writer_released();
+        }
         if pioneer_observability::telemetry_consent_snapshot()
             != (true, snapshot.consent_generation)
         {

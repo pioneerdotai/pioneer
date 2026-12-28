@@ -276,6 +276,7 @@ fn read_function(name: &ObjectName) -> bool {
             "octet_length",
             "pg_backend_pid",
             "pg_blocking_pids",
+            "pg_column_size",
             "pg_current_snapshot",
             "pg_get_constraintdef",
             "pg_get_functiondef",
