@@ -137,6 +137,7 @@ pub fn provider_list_refresh_matches_connection(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderModelSelectorProviderKind {
+    Published,
     ApiProvider {
         provider: String,
     },
@@ -156,6 +157,8 @@ pub struct ProviderModelSelectorProvider {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProviderModelSelectorState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    published: Vec<(String, String)>,
     providers: Vec<ProviderSummary>,
     cli_runtimes: Vec<RuntimeSummary>,
     models: Vec<ProviderModelInfo>,
@@ -318,6 +321,7 @@ impl ProviderModelSelectorState {
         mode: ProviderModelSelectorMode,
     ) -> Self {
         Self {
+            published: Vec::new(),
             providers: Vec::new(),
             cli_runtimes: Vec::new(),
             models: Vec::new(),
@@ -339,7 +343,33 @@ impl ProviderModelSelectorState {
         &self.providers
     }
 
+    pub(crate) fn set_published_providers(&mut self, rows: Vec<(String, String)>) {
+        self.published = rows;
+    }
+
+    /// A published selection is scoped to an identity. Only the underlying
+    /// provider ID belongs in the same catalog lookup as a local selection.
+    pub fn provider_catalog_key<'a>(&self, key: &'a str) -> &'a str {
+        if !self.published.is_empty()
+            && let Some((_, provider)) = key.split_once('/')
+        {
+            return provider;
+        }
+        key
+    }
+
     pub fn provider_rows(&self) -> Vec<ProviderModelSelectorProvider> {
+        if !self.published.is_empty() {
+            return self
+                .published
+                .iter()
+                .map(|(id, label)| ProviderModelSelectorProvider {
+                    id: id.clone(),
+                    label: label.clone(),
+                    kind: ProviderModelSelectorProviderKind::Published,
+                })
+                .collect();
+        }
         let mut rows = self
             .providers
             .iter()
@@ -495,7 +525,7 @@ impl ProviderModelSelectorState {
         self.cli_runtimes.iter().any(|runtime| {
             runtime.runtime_id == runtime_id
                 && self.includes_cli_runtime(runtime)
-                && cli_runtime_visible_in_model_selector(runtime)
+                && runtime.visible_in_model_selector()
         })
     }
 
@@ -614,9 +644,9 @@ pub fn provider_ready_for_model_selector(
         return true;
     };
 
-    runtimes.iter().any(|runtime| {
-        runtime.runtime_id == runtime_id && cli_runtime_visible_in_model_selector(runtime)
-    })
+    runtimes
+        .iter()
+        .any(|runtime| runtime.runtime_id == runtime_id && runtime.visible_in_model_selector())
 }
 
 pub fn resolve_cli_runtime_execution_backend(
@@ -689,7 +719,7 @@ pub fn provider_models_response_from_cli_runtime_models_response(
 }
 
 fn cli_runtime_provider_row(runtime: &RuntimeSummary) -> Option<ProviderModelSelectorProvider> {
-    if !cli_runtime_visible_in_model_selector(runtime) {
+    if !runtime.visible_in_model_selector() {
         return None;
     }
 
@@ -701,12 +731,6 @@ fn cli_runtime_provider_row(runtime: &RuntimeSummary) -> Option<ProviderModelSel
             runtime_kind: runtime.kind,
         },
     })
-}
-
-fn cli_runtime_visible_in_model_selector(runtime: &RuntimeSummary) -> bool {
-    runtime.enabled
-        && runtime.capabilities.supports_threads
-        && runtime.capabilities.supports_model_list
 }
 
 fn provider_model_from_runtime_model(

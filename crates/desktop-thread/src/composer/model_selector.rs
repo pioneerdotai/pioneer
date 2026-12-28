@@ -10,7 +10,19 @@ use pioneer_client::providers::presentation::ProviderModelDisplayState;
 
 impl ComposerView {
     pub(super) fn render_composer_model_selector(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let display_state = self.composer_model_display_state();
+        let saved = self
+            .composer_input
+            .as_ref()
+            .and_then(|d| d.targets.saved.as_ref())
+            .filter(|_| self.composer_domain().selected_mode.uses_text_model());
+        let display_state = match saved {
+            Some(s) => s
+                .destination
+                .as_ref()
+                .map(|d| ProviderModelDisplayState::Label(d.label.clone()))
+                .unwrap_or(ProviderModelDisplayState::Missing),
+            None => self.composer_model_display_state(),
+        };
         let display_label = match &display_state {
             ProviderModelDisplayState::Label(label) => label.clone(),
             ProviderModelDisplayState::Loading => String::new(),
@@ -19,15 +31,13 @@ impl ComposerView {
             }
         };
         let effort_label = match &display_state {
-            ProviderModelDisplayState::Label(_) => self
-                .composer_domain()
-                .selected_reasoning_effort
-                .as_deref()
-                .and_then(provider_presentation::normalize_reasoning_effort)
-                .map(|effort| {
-                    provider_presentation::reasoning_effort_display_label(effort.as_str())
-                })
-                .filter(|label| !label.is_empty()),
+            ProviderModelDisplayState::Label(_) => match saved {
+                Some(s) => s.destination.as_ref().and_then(|d| d.effort.as_deref()),
+                None => self.composer_domain().selected_reasoning_effort.as_deref(),
+            }
+            .and_then(provider_presentation::normalize_reasoning_effort)
+            .map(|effort| provider_presentation::reasoning_effort_display_label(effort.as_str()))
+            .filter(|label| !label.is_empty()),
             ProviderModelDisplayState::Loading | ProviderModelDisplayState::Missing => None,
         };
         let loading = matches!(display_state, ProviderModelDisplayState::Loading);

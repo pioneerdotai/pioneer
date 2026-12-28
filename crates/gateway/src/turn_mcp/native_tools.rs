@@ -203,6 +203,7 @@ impl NativeToolFamily {
     }
 
     fn legacy_definitions(self, name: &str) -> impl Iterator<Item = &'static ToolSpec> {
+        static PRE_RESOURCES: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
         static TASK_OPTIONS: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
         static TASK_CREATE_MODES: std::sync::OnceLock<[ToolSpec; 3]> = std::sync::OnceLock::new();
         static TASK_UPDATE_MODES: std::sync::OnceLock<[ToolSpec; 3]> = std::sync::OnceLock::new();
@@ -340,6 +341,13 @@ impl NativeToolFamily {
         definitions
             .into_iter()
             .flatten()
+            .chain((self == Self::Tasks && name == "task_create").then(|| {
+                PRE_RESOURCES.get_or_init(|| {
+                    let mut s = current_spec();
+                    s.parameters = crate::task_tools::pre_resource_task_create_schema();
+                    s
+                })
+            }))
             .chain(legacy_modes.into_iter().flatten())
             .chain(prior)
     }
@@ -623,6 +631,20 @@ mod tests {
                 .spec;
             let mut pre_links = current.clone();
             crate::task_tools::restore_pre_linked_task_catalog(&mut pre_links);
+            if name == "task_create" {
+                let definition = |spec: &ToolSpec| {
+                    spec.parameters["$defs"]["AgentToolLaunchSelection"]["properties"]
+                        .get("capabilities")
+                        .is_some()
+                };
+                assert!(definition(current));
+                assert!(!definition(&pre_links));
+                assert!(family.legacy_definitions(name).any(|spec| {
+                    !definition(spec)
+                        && spec.parameters["properties"].get("gatewayId").is_some()
+                        && spec.parameters["properties"].get("publicationId").is_some()
+                }));
+            }
             assert_eq!(
                 pre_links.parameters["$defs"]["TaskDeliveryMode"]["enum"],
                 json!(["none", "thread", "user_notification", "webhook"])

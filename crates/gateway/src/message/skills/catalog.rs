@@ -558,174 +558,41 @@ impl MessageProcessor {
         Ok(selected)
     }
 
-    pub(crate) async fn skills_list(
+    pub(in crate::message) async fn selectable_skill_inventory(
         &self,
-        request_context: &RequestContext,
-        request_id: RequestId,
-        params: SkillListParams,
-    ) {
-        let connection_id = request_context.connection_id();
-        let member = crate::authorization::AuthorizationService::new().role_disclosure_policy(
-            request_context.principal().kind,
-            request_context.principal().role_key.as_ref(),
-        ) == Some(crate::authorization::RoleDisclosurePolicy::Collaborator);
-        let workspace_id = match self
-            .validate_skills_workspace(
-                connection_id,
-                request_id.clone(),
-                params.workspace_id,
-                methods::SKILLS_LIST,
-            )
-            .await
-        {
-            Ok(workspace_id) => workspace_id,
-            Err(error) => {
-                self.send_error(connection_id, error).await;
-                return;
-            }
-        };
-
-        let context = match self.skills_runtime_context(workspace_id.as_str()) {
-            Ok(context) => context,
-            Err(error) => {
-                self.send_error(
-                    connection_id,
-                    skills_error(
-                        Some(request_id.clone()),
-                        INVALID_REQUEST_CODE,
-                        SKILLS_ERROR_INTERNAL,
-                        "failed to resolve skills runtime context",
-                        if member {
-                            json!({})
-                        } else {
-                            json!({"error": format!("{error:#}")})
-                        },
-                    ),
-                )
-                .await;
-                return;
-            }
-        };
-
-        let catalog = match self
-            .load_skills_catalog(workspace_id.as_str(), &context)
-            .await
-        {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                self.send_error(
-                    connection_id,
-                    skills_error(
-                        Some(request_id.clone()),
-                        INVALID_REQUEST_CODE,
-                        SKILLS_ERROR_INTERNAL,
-                        "failed to load skills catalog",
-                        if member {
-                            json!({})
-                        } else {
-                            json!({"error": format!("{error:#}")})
-                        },
-                    ),
-                )
-                .await;
-                return;
-            }
-        };
-
-        let installations = match self.crud_store.list_skill_installations().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                self.send_error(
-                    connection_id,
-                    skills_error(
-                        Some(request_id.clone()),
-                        INVALID_REQUEST_CODE,
-                        SKILLS_ERROR_INTERNAL,
-                        "failed to load skill installations",
-                        if member {
-                            json!({})
-                        } else {
-                            json!({"error": format!("{error:#}")})
-                        },
-                    ),
-                )
-                .await;
-                return;
-            }
-        };
-
-        let installation_by_id = installations
+        workspace_id: &str,
+        principal: Option<&crate::auth::AuthenticatedSessionPrincipal>,
+        member: bool,
+        include_health: bool,
+    ) -> anyhow::Result<SkillListResponse> {
+        let context = self.skills_runtime_context(workspace_id)?;
+        let catalog = self.load_skills_catalog(workspace_id, &context).await?;
+        let installation_by_id = self
+            .crud_store
+            .list_skill_installations()
+            .await?
             .into_iter()
-            .filter(|row| row.scope_key.as_str() == workspace_id.as_str())
+            .filter(|row| row.scope_key == workspace_id)
             .map(|row| (row.skill_id.clone(), row))
             .collect::<HashMap<_, _>>();
-
-        let mut pack_items: Vec<SkillPackInstallationItem> = match self
+        let mut pack_items: Vec<_> = self
             .crud_store
-            .list_skill_pack_installations(workspace_id.as_str())
-            .await
-        {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|row| SkillPackInstallationItem {
-                    id: row.pack_id,
-                    name: row.name,
-                    source_kind: row.source_kind,
-                    created_at: row.created_at_unix,
-                    updated_at: row.updated_at_unix,
-                })
-                .collect(),
-            Err(error) => {
-                self.send_error(
-                    connection_id,
-                    skills_error(
-                        Some(request_id.clone()),
-                        INVALID_REQUEST_CODE,
-                        SKILLS_ERROR_INTERNAL,
-                        "failed to load skill pack installations",
-                        if member {
-                            json!({})
-                        } else {
-                            json!({"error": format!("{error:#}")})
-                        },
-                    ),
-                )
-                .await;
-                return;
-            }
-        };
-
-        let workspace_policies = match self
+            .list_skill_pack_installations(workspace_id)
+            .await?
+            .into_iter()
+            .map(|row| SkillPackInstallationItem {
+                id: row.pack_id,
+                name: row.name,
+                source_kind: row.source_kind,
+                created_at: row.created_at_unix,
+                updated_at: row.updated_at_unix,
+            })
+            .collect();
+        let workspace_policies = self
             .crud_store
-            .list_workspace_skill_policies(workspace_id.as_str())
-            .await
-        {
-            Ok(rows) => rows,
-            Err(error) => {
-                self.send_error(
-                    connection_id,
-                    skills_error(
-                        Some(request_id.clone()),
-                        INVALID_REQUEST_CODE,
-                        SKILLS_ERROR_INTERNAL,
-                        "failed to load workspace skill policies",
-                        if member {
-                            json!({})
-                        } else {
-                            json!({"error": format!("{error:#}")})
-                        },
-                    ),
-                )
-                .await;
-                return;
-            }
-        };
-        let policy_set = self.build_policy_set(
-            catalog.skills.as_slice(),
-            workspace_policies.as_slice(),
-            &context,
-        );
-
+            .list_workspace_skill_policies(workspace_id)
+            .await?;
+        let policy_set = self.build_policy_set(&catalog.skills, &workspace_policies, &context);
         let explicit_inputs = catalog
             .skills
             .iter()
@@ -760,18 +627,29 @@ impl MessageProcessor {
             .skills
             .iter()
             .filter(|skill| {
-                skill_is_disclosed(
-                    request_context.principal(),
-                    skill,
-                    &effective_policy_for_skill(skill, &policy_set),
-                    installation_by_id.contains_key(&skill.identity.skill_id),
+                principal.map_or_else(
+                    || {
+                        member_skill_is_operationally_visible(
+                            skill,
+                            &effective_policy_for_skill(skill, &policy_set),
+                            installation_by_id.contains_key(&skill.identity.skill_id),
+                        )
+                    },
+                    |who| {
+                        skill_is_disclosed(
+                            who,
+                            skill,
+                            &effective_policy_for_skill(skill, &policy_set),
+                            installation_by_id.contains_key(&skill.identity.skill_id),
+                        )
+                    },
                 )
             })
             .map(|skill| {
                 let installation = installation_by_id.get(&skill.identity.skill_id);
                 let is_system = matches!(&skill.identity.source_kind, SkillSourceKind::System);
                 let effective_policy = effective_policy_for_skill(skill, &policy_set);
-                let health = if params.include_health && !member {
+                let health = if include_health && !member {
                     self.compute_skill_health_summary(skill, &context)
                 } else {
                     SkillHealthSummary {
@@ -864,35 +742,24 @@ impl MessageProcessor {
             .iter()
             .map(|item| item.skill_id.as_str().to_owned())
             .collect::<Vec<_>>();
-        let owners = match self.crud_store.skill_plugin_owners(&ids).await {
-            Ok(owners) => owners
-                .into_iter()
-                .filter_map(|(owner, parent)| {
-                    owner.skill_id.clone().zip(parent).map(|(id, parent)| {
-                        (
-                            id,
-                            pioneer_protocol::PackageOwner {
-                                kind: parent.kind,
-                                package_id: owner.package_id,
-                                member_key: owner.member_key,
-                            },
-                        )
-                    })
+        let owners = self
+            .crud_store
+            .skill_plugin_owners(&ids)
+            .await?
+            .into_iter()
+            .filter_map(|(owner, parent)| {
+                owner.skill_id.clone().zip(parent).map(|(id, parent)| {
+                    (
+                        id,
+                        pioneer_protocol::PackageOwner {
+                            kind: parent.kind,
+                            package_id: owner.package_id,
+                            member_key: owner.member_key,
+                        },
+                    )
                 })
-                .collect::<std::collections::HashMap<_, _>>(),
-            Err(_) => {
-                self.send_error(
-                    connection_id,
-                    JsonRpcErrorResponse::new(
-                        Some(request_id.clone()),
-                        INVALID_REQUEST_CODE,
-                        "skill ownership unavailable",
-                    ),
-                )
-                .await;
-                return;
-            }
-        };
+            })
+            .collect::<HashMap<_, _>>();
         for item in &mut response_items {
             item.package_owner = owners.get(item.skill_id.as_str()).cloned();
             item.plugin_owner = item
@@ -907,6 +774,60 @@ impl MessageProcessor {
             packs: pack_items,
         };
 
+        Ok(response_payload)
+    }
+    pub(crate) async fn skills_list(
+        &self,
+        request_context: &RequestContext,
+        request_id: RequestId,
+        params: SkillListParams,
+    ) {
+        let connection_id = request_context.connection_id();
+        let member = crate::authorization::AuthorizationService::new().role_disclosure_policy(
+            request_context.principal().kind,
+            request_context.principal().role_key.as_ref(),
+        ) == Some(crate::authorization::RoleDisclosurePolicy::Collaborator);
+        let workspace_id = match self
+            .validate_skills_workspace(
+                connection_id,
+                request_id.clone(),
+                params.workspace_id,
+                methods::SKILLS_LIST,
+            )
+            .await
+        {
+            Ok(workspace_id) => workspace_id,
+            Err(error) => {
+                self.send_error(connection_id, error).await;
+                return;
+            }
+        };
+
+        let response_payload = match self
+            .selectable_skill_inventory(
+                &workspace_id,
+                Some(request_context.principal()),
+                member,
+                params.include_health,
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => {
+                self.send_error(
+                    connection_id,
+                    skills_error(
+                        Some(request_id),
+                        INVALID_REQUEST_CODE,
+                        SKILLS_ERROR_INTERNAL,
+                        "failed to load skills catalog",
+                        json!({}),
+                    ),
+                )
+                .await;
+                return;
+            }
+        };
         let response = match JsonRpcResponse::from_result(request_id, &response_payload) {
             Ok(response) => response,
             Err(error) => {

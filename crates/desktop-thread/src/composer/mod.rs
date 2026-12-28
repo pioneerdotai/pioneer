@@ -9,6 +9,7 @@ mod permission_selector;
 mod queries;
 mod speech_settings;
 mod startup;
+mod target;
 mod view;
 mod voice;
 mod voice_owner;
@@ -57,7 +58,12 @@ impl ComposerView {
                     || !self.composer_domain().attachments.is_empty());
         }
         let app_context = self.app_context_state();
-        if app_context.blocks_send()
+        if (app_context.attachment().is_some()
+            && self
+                .composer_input
+                .as_ref()
+                .is_some_and(|d| d.targets.saved.is_some()))
+            || app_context.blocks_send()
             || self.ask_runtime_unavailable()
             || self.composer_domain().has_unsupported_attachments()
             || (self.composer_domain().selected_mode.is_media()

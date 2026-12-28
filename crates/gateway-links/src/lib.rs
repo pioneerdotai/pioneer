@@ -149,7 +149,8 @@ struct Invitation {
 }
 #[derive(Default)]
 struct Presence {
-    tasks: HashMap<u64, (u8, tokio::sync::mpsc::Sender<tasks::Call>)>,
+    resources: std::collections::HashSet<u64>,
+    tasks: HashMap<u64, (u8, bool, tokio::sync::mpsc::Sender<tasks::Call>)>,
     catalogs: HashMap<u64, tokio::sync::mpsc::Sender<catalog::Call>>,
     connections: HashMap<u64, Option<usize>>,
     seen: Option<u64>,
@@ -365,7 +366,10 @@ impl Links {
             machine: self.local.clone(),
             catalog: 1,
             catalog_pages: true,
+            model_presentation: true,
+            resources: true,
             tasks: u8::from(self.task_source.get().is_some()),
+            composer: self.task_source.get().is_some(),
             attached: if self.task_source.get().is_some() {
                 2
             } else {
@@ -377,9 +381,12 @@ impl Links {
             return Err(Problem::Incompatible);
         };
         ch.tasks = peer.tasks == 1 && self.task_source.get().is_some();
+        ch.composer = ch.tasks && peer.composer;
         ch.attached = if ch.tasks { peer.attached.min(2) } else { 0 };
         ch.catalog = peer.catalog == 1;
         ch.catalog_pages = ch.catalog && peer.catalog_pages;
+        ch.model_presentation = ch.catalog && peer.model_presentation;
+        ch.resources = ch.catalog && peer.resources;
         self.validate_peer(&peer.machine)?;
         Ok(peer.machine)
     }

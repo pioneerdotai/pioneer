@@ -952,7 +952,7 @@ pub fn commit_prepared_skill_retained(
 }
 
 fn publish_staged_skill(source: &Path, target: &Path, app_owned: bool) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if app_owned {
         use rustix::fs::{Mode, OFlags, fchmod, fstat, open};
 
@@ -982,7 +982,7 @@ fn publish_staged_skill(source: &Path, target: &Path, app_owned: bool) -> std::i
             return Ok(());
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = app_owned;
     fs::rename(source, target)
 }
@@ -2011,6 +2011,27 @@ mod tests {
         assert!(legacy.join("payload").is_file());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn publishing_readonly_app_skill_across_directories_preserves_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        let source = staging.join("skill");
+        let target = root.path().join("published");
+        fs::create_dir_all(&source).unwrap();
+        write_skill(&source, "Dev Skill", "readonly source");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o555)).unwrap();
+        super::publish_staged_skill(&source, &target, true).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert!(target.join("SKILL.md").is_file());
+        super::remove_owned_package_tree(&target).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn readonly_app_copies_are_cleaned_on_drop_and_recovery() {
@@ -2042,7 +2063,7 @@ mod tests {
             0o555
         );
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let target = install_root.join("missing-slot").join("skill");
             let error =

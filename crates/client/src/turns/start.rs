@@ -258,6 +258,14 @@ pub fn apply_prepared_turn_to_thread_snapshot(
             .filter(|effort| !effort.is_empty())
             .map(str::to_owned);
     }
+    apply_prepared_turn_preview(thread, user_text, updated_at_unix);
+}
+
+pub(crate) fn apply_prepared_turn_preview(
+    thread: &mut Thread,
+    user_text: &str,
+    updated_at_unix: i64,
+) {
     if thread.preview.trim().is_empty() {
         thread.preview = user_text.to_owned();
     }

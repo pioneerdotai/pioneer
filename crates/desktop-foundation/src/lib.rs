@@ -69,5 +69,6 @@ pub use catalog_list::reconcile_catalog_list;
 
 mod model_picker;
 pub use model_picker::{
-    ApiProviderTitle, ModelPicker, ModelPickerChange, ModelPickerInput, SearchablePicker,
+    ApiProviderTitle, ChoicePopover, ModelPicker, ModelPickerChange, ModelPickerInput,
+    PickerOption, SearchablePicker,
 };

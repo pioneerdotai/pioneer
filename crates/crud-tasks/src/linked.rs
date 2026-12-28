@@ -184,7 +184,11 @@ pub async fn close_unadmitted(db: &impl ConnectionTrait, id: &str) -> Result<()>
     reference::Entity::update_many()
         .filter(C::Id.eq(id))
         .filter(C::RemoteTaskId.is_null())
-        .filter(C::Attached.eq(true))
+        .filter(
+            sea_orm::Condition::any()
+                .add(C::Attached.eq(true))
+                .add(C::RequestId.starts_with("composer-")),
+        )
         .col_expr(C::Attached, Expr::value(false))
         .col_expr(C::ParentCancelPending, Expr::value(false))
         .col_expr(C::Revoked, Expr::value(true))
@@ -440,4 +444,205 @@ pub fn shared_scope(a: &Origin, b: &Origin) -> bool {
         && a.publication == b.publication
         && a.scope_id == b.scope_id
         && a.grant_id == b.grant_id
+}
+
+use pioneer_entity::linked_turn as turn_binding;
+use pioneer_entity::linked_turn_author as turn_author;
+use pioneer_protocol::TurnAuthorSnapshot;
+
+pub fn prepare_turn_author(
+    turn_id: &str,
+    author: &TurnAuthorSnapshot,
+) -> Result<turn_author::Model> {
+    ensure!(author.is_execution_author(), "invalid linked executor");
+    Ok(turn_author::Model {
+        turn_id: turn_id.to_owned(),
+        execution_author: serde_json::to_string(author)?,
+    })
+}
+
+pub async fn remember_turn_author(
+    db: &impl ConnectionTrait,
+    author: turn_author::Model,
+) -> Result<bool> {
+    let inserted = turn_author::Entity::insert(author.into_active_model())
+        .on_conflict(
+            OnConflict::column(turn_author::Column::TurnId)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+    Ok(inserted > 0)
+}
+
+pub async fn turn_authors(
+    db: &impl ConnectionTrait,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, TurnAuthorSnapshot>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    turn_author::Entity::find()
+        .filter(turn_author::Column::TurnId.is_in(ids.iter().cloned()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| Ok((row.turn_id, serde_json::from_str(&row.execution_author)?)))
+        .collect()
+}
+
+pub use turn_binding::Model as TurnBinding;
+
+pub async fn turn_binding(db: &impl ConnectionTrait, turn_id: &str) -> Result<Option<TurnBinding>> {
+    Ok(turn_binding::Entity::find_by_id(turn_id).one(db).await?)
+}
+
+// A negative receipt is scoped to the same authenticated peer and
+// publication as the matching start. Ordinary Task IDs cannot collide.
+fn turn_receipt_key(publication: &str, id: &str) -> String {
+    format!("foreground:{}:{publication}:{id}", publication.len())
+}
+
+pub async fn close_unseen_turn(
+    db: &DatabaseTransaction,
+    pair: &str,
+    workspace: &str,
+    publication: &str,
+    id: &str,
+) -> Result<bool> {
+    use grant::Column as C;
+    grant::Entity::find()
+        .filter(C::Pairing.eq(pair))
+        .filter(C::WorkspaceId.eq(workspace))
+        .filter(C::Remote.eq(""))
+        .filter(C::GrantId.eq(publication))
+        .lock_exclusive()
+        .one(db)
+        .await?
+        .context("inactive publication")?;
+    if turn_binding(db, id).await?.is_some() {
+        return Ok(false);
+    }
+    closed::Entity::insert(
+        closed::Model {
+            pairing: pair.to_owned(),
+            request_id: turn_receipt_key(publication, id),
+        }
+        .into_active_model(),
+    )
+    .on_conflict(
+        OnConflict::columns([closed::Column::Pairing, closed::Column::RequestId])
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .await?;
+    Ok(true)
+}
+
+pub async fn reserve_turn(db: &DatabaseTransaction, binding: TurnBinding) -> Result<TurnBinding> {
+    ensure!(
+        !binding.revoked
+            && !binding.settled
+            && (binding.executor || binding.history_owner)
+            && !binding.scope_id.is_empty()
+            && !binding.request_id.is_empty()
+            && !binding.thread_id.is_empty()
+            && binding.fingerprint.len() == 64,
+        "invalid linked turn"
+    );
+    let (remote, grant) = if binding.consumer {
+        (binding.publication.as_str(), binding.grant_id.as_str())
+    } else {
+        ("", binding.publication.as_str())
+    };
+    lock_grant(db, &binding.pairing, &binding.workspace_id, remote, grant).await?;
+    if !binding.consumer {
+        ensure!(
+            closed::Entity::find_by_id((
+                binding.pairing.clone(),
+                turn_receipt_key(&binding.publication, &binding.turn_id)
+            ))
+            .one(db)
+            .await?
+            .is_none(),
+            "foreground admission already closed"
+        );
+    }
+    turn_binding::Entity::insert(binding.clone().into_active_model())
+        .on_conflict(
+            OnConflict::column(turn_binding::Column::TurnId)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+    let winner = turn_binding(db, &binding.turn_id)
+        .await?
+        .context("missing linked turn receipt")?;
+    ensure!(
+        winner.pairing == binding.pairing
+            && winner.workspace_id == binding.workspace_id
+            && winner.thread_id == binding.thread_id
+            && winner.publication == binding.publication
+            && winner.scope_id == binding.scope_id
+            && winner.grant_id == binding.grant_id
+            && winner.fingerprint == binding.fingerprint
+            && winner.run_id == binding.run_id
+            && winner.request_id == binding.request_id
+            && winner.consumer == binding.consumer
+            && winner.executor == binding.executor
+            && winner.history_owner == binding.history_owner
+            && !winner.revoked,
+        "linked turn replay conflict"
+    );
+    Ok(winner)
+}
+
+pub async fn unsettled_turns(
+    db: &impl ConnectionTrait,
+    pairing: &str,
+    after: &str,
+) -> Result<Vec<TurnBinding>> {
+    use turn_binding::Column as C;
+    Ok(turn_binding::Entity::find()
+        .filter(C::Pairing.eq(pairing))
+        .filter(C::Settled.eq(false))
+        .filter(C::TurnId.gt(after))
+        .order_by_asc(C::TurnId)
+        .limit(64)
+        .all(db)
+        .await?)
+}
+
+pub async fn settle_turn(
+    db: &impl ConnectionTrait,
+    binding: &TurnBinding,
+    revoke: bool,
+) -> Result<()> {
+    use turn_binding::Column as C;
+    // Retire the request body and session, keeping only immutable remote
+    // attribution for the Gateway identity check on the next startup.
+    let attribution = if binding.consumer {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(&binding.admission)
+            .ok()
+            .and_then(|v| v.pointer("/author/actor/id")?.as_str().map(str::to_owned))
+    };
+    let retained = attribution
+        .map(|id| serde_json::json!({"author":{"actor":{"id":id}}}).to_string())
+        .unwrap_or_else(|| "{}".to_owned());
+    let mut stmt = turn_binding::Entity::update_many()
+        .filter(C::TurnId.eq(&binding.turn_id))
+        .filter(C::Fingerprint.eq(&binding.fingerprint))
+        .filter(C::Pairing.eq(&binding.pairing))
+        .col_expr(C::Settled, Expr::value(true))
+        .col_expr(C::Admission, Expr::value(retained));
+    if revoke {
+        stmt = stmt.col_expr(C::Revoked, Expr::value(true));
+    }
+    stmt.exec(db).await?;
+    Ok(())
 }

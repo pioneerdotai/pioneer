@@ -1161,6 +1161,11 @@ fn native_api_provider_requires_artifacts(request: &ExecutionAdmissionRequest) -
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ExecutionAuthorityEnvelope {
+    LinkedTurn {
+        turn_id: String,
+        thread_id: String,
+        fingerprint: String,
+    },
     LinkedTask {
         task_id: String,
         fingerprint: String,
@@ -1254,10 +1259,6 @@ impl ExecutionAuthorizationContext {
         policy_revision: u64,
         provider_fingerprint: Option<String>,
     ) -> Result<Self> {
-        let policy = AuthorizationService::new();
-        let kind = PrincipalKind::User;
-        let role = RoleKey::member();
-        let key = Some(&role);
         let spec = launch
             .params
             .agent_spec
@@ -1275,6 +1276,179 @@ impl ExecutionAuthorizationContext {
                 .as_ref()
                 .context("missing task security cap")?,
         )?;
+        Self::linked_execution(
+            ExecutionAuthorityEnvelope::LinkedTask {
+                task_id: origin.id.clone(),
+                fingerprint: origin.fingerprint.clone(),
+            },
+            ExecutionAdmissionEntryPoint::DetachedTask,
+            &origin.workspace_id,
+            &origin.id,
+            &launch.source_root,
+            launch.initiator.clone(),
+            launch.source_session.clone(),
+            &launch.actions,
+            &launch.resources.selected,
+            provider,
+            model,
+            backend,
+            effective,
+            policy_revision,
+            provider_fingerprint,
+        )
+    }
+
+    pub(crate) fn is_linked(&self) -> bool {
+        matches!(
+            self.authority,
+            ExecutionAuthorityEnvelope::LinkedTurn { .. }
+                | ExecutionAuthorityEnvelope::LinkedTask { .. }
+        )
+    }
+
+    pub(crate) fn linked_foreground(&self) -> Option<(&str, &str)> {
+        if let ExecutionAuthorityEnvelope::LinkedTurn {
+            turn_id, thread_id, ..
+        } = &self.authority
+        {
+            Some((thread_id, turn_id))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn linked_turn(
+        binding: &pioneer_crud::LinkedTurnBinding,
+        policy_revision: u64,
+        provider_fingerprint: Option<String>,
+    ) -> Result<Self> {
+        let launch: pioneer_protocol::linked_tasks::ForegroundLaunch =
+            serde_json::from_str(&binding.admission)?;
+        let pioneer_protocol::PersistedActorRef::Principal(initiator) = launch.author.actor else {
+            bail!("principal required")
+        };
+        let turn = launch.turn;
+        if binding.revoked
+            || !binding.executor
+            || binding.turn_id != turn.turn_id
+            || binding.thread_id != turn.thread_id
+        {
+            bail!("wrong linked turn binding");
+        }
+        let effective = crate::turn_security::linked_task_permission_profile(
+            &launch.permissions,
+            &launch.security_cap,
+        )?;
+        Self::linked_execution(
+            ExecutionAuthorityEnvelope::LinkedTurn {
+                turn_id: binding.turn_id.clone(),
+                thread_id: binding.thread_id.clone(),
+                fingerprint: binding.fingerprint.clone(),
+            },
+            ExecutionAdmissionEntryPoint::InteractiveTurn,
+            &binding.workspace_id,
+            &binding.thread_id,
+            &binding.thread_id,
+            initiator,
+            launch.session,
+            &launch.actions,
+            &launch.resources.selected,
+            turn.model_provider.as_ref().context("no provider")?,
+            turn.model.as_ref().context("no model")?,
+            turn.execution_backend.as_ref(),
+            effective,
+            policy_revision,
+            provider_fingerprint,
+        )
+    }
+
+    fn execution_resources(
+        capabilities: &[TurnCapability],
+        principal_kind: PrincipalKind,
+        role_key: Option<RoleKey>,
+        allowed: impl Fn(ResourceAction) -> bool,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> {
+        let policy = AuthorizationService::new();
+        let mut skills = BTreeSet::new();
+        let mut mcp_servers = BTreeSet::new();
+        let mut mcp_server_capability_ids = BTreeSet::new();
+        for capability in capabilities {
+            match &capability.kind {
+                pioneer_protocol::TurnCapabilityKind::Skill { skill_id, .. } => {
+                    if !allowed(ResourceAction::SkillUse)
+                        || !policy.skill_allowed(
+                            principal_kind,
+                            role_key.as_ref(),
+                            skill_id.as_str(),
+                        )
+                    {
+                        bail!("task continuation skill is not granted");
+                    }
+                    skills.insert(skill_id.to_string());
+                }
+                pioneer_protocol::TurnCapabilityKind::McpServer { name, scope_kind } => {
+                    if !allowed(ResourceAction::McpUse)
+                        || !policy.mcp_server_allowed(principal_kind, role_key.as_ref(), name)
+                    {
+                        bail!("task continuation MCP server is not granted");
+                    }
+                    mcp_servers.insert(name.clone());
+                    mcp_server_capability_ids.insert(pioneer_protocol::mcp_server_capability_key(
+                        *scope_kind,
+                        name,
+                    ));
+                }
+                pioneer_protocol::TurnCapabilityKind::McpTool {
+                    server_name,
+                    scope_kind,
+                    ..
+                } => {
+                    if !allowed(ResourceAction::McpUse)
+                        || !policy.mcp_server_allowed(
+                            principal_kind,
+                            role_key.as_ref(),
+                            server_name,
+                        )
+                    {
+                        bail!("task continuation MCP server is not granted");
+                    }
+                    mcp_servers.insert(server_name.clone());
+                    mcp_server_capability_ids.insert(pioneer_protocol::mcp_server_capability_key(
+                        *scope_kind,
+                        server_name,
+                    ));
+                }
+                pioneer_protocol::TurnCapabilityKind::SkillPack { .. }
+                | pioneer_protocol::TurnCapabilityKind::Plugin { .. }
+                | pioneer_protocol::TurnCapabilityKind::App { .. } => {
+                    bail!("unexpanded skill pack reached task continuation admission");
+                }
+            }
+        }
+
+        Ok((skills, mcp_servers, mcp_server_capability_ids))
+    }
+    fn linked_execution(
+        authority: ExecutionAuthorityEnvelope,
+        entry_point: ExecutionAdmissionEntryPoint,
+        workspace: &str,
+        scope: &str,
+        root: &str,
+        initiator: PrincipalId,
+        session: AuthSessionId,
+        allowed: &[String],
+        capabilities: &[TurnCapability],
+        provider: &String,
+        model: &String,
+        backend: Option<&AgentExecutionBackend>,
+        effective: TurnPermissionProfileSnapshot,
+        policy_revision: u64,
+        provider_fingerprint: Option<String>,
+    ) -> Result<Self> {
+        let policy = AuthorizationService::new();
+        let kind = PrincipalKind::User;
+        let role = RoleKey::member();
+        let key = Some(&role);
         let cap = pioneer_protocol::task_permission_cap_from_snapshot(&effective);
         let action_set = [
             ResourceAction::TaskCreate,
@@ -1288,11 +1462,20 @@ impl ExecutionAuthorizationContext {
             ResourceAction::ProviderUse,
             ResourceAction::CliRuntimeUse,
             ResourceAction::SkillUse,
+            ResourceAction::McpUse,
         ];
-        let actions = action_set
+        let actions: Vec<String> = action_set
             .into_iter()
             .filter(|a| {
-                launch.actions.iter().any(|s| s == a.safe_name())
+                (*a != ResourceAction::McpUse
+                    || capabilities.iter().any(|c| {
+                        matches!(
+                            c.kind,
+                            pioneer_protocol::TurnCapabilityKind::McpTool { .. }
+                                | pioneer_protocol::TurnCapabilityKind::McpServer { .. }
+                        )
+                    }))
+                    && allowed.iter().any(|s| s == a.safe_name())
                     && matches!(
                         policy.authorize_action(kind, key, *a),
                         super::ActionGateDecision::RequireResource { .. }
@@ -1329,32 +1512,33 @@ impl ExecutionAuthorizationContext {
             }
             _ => bail!("linked executor is not available under destination policy"),
         };
+        let (skills, servers, keys) =
+            Self::execution_resources(capabilities, kind, Some(role.clone()), |a| {
+                actions.iter().any(|s| s == a.safe_name())
+            })?;
         let grant_manifest = ExecutionGrantManifest {
             version: 1,
-            entry_point: ExecutionAdmissionEntryPoint::DetachedTask,
+            entry_point,
             operational_projection_fingerprint: policy
-                .operational_projection(kind, key, &origin.workspace_id, policy_revision)
+                .operational_projection(kind, key, workspace, policy_revision)
                 .context("projection missing")?
                 .fingerprint,
             actions,
             provider: api,
             cli,
-            skills: vec![],
-            mcp_servers: vec![],
-            mcp_server_capability_ids: vec![],
+            skills: skills.into_iter().collect(),
+            mcp_servers: servers.into_iter().collect(),
+            mcp_server_capability_ids: keys.into_iter().collect(),
             artifacts: vec![],
         };
         grant_manifest.validate()?;
         Ok(Self {
             version: EXECUTION_AUTHORIZATION_CONTEXT_VERSION,
-            authority: ExecutionAuthorityEnvelope::LinkedTask {
-                task_id: origin.id.clone(),
-                fingerprint: origin.fingerprint.clone(),
-            },
-            initiating_principal_id: launch.initiator.clone(),
-            initiating_session_id: launch.source_session.clone(),
-            workspace_id: origin.workspace_id.clone(),
-            root_thread_id: launch.source_root.clone(),
+            authority,
+            initiating_principal_id: initiator,
+            initiating_session_id: session,
+            workspace_id: workspace.to_owned(),
+            root_thread_id: root.to_owned(),
             policy_revision,
             role_key: policy
                 .resolved_role_key(kind, key)
@@ -1362,12 +1546,12 @@ impl ExecutionAuthorizationContext {
                 .to_owned(),
             policy_fingerprint: super::RoleDefinitionRegistry::new().policy_fingerprint(),
             capability_projection_fingerprint: capability_projection_fingerprint(
-                &origin.workspace_id,
-                &origin.id,
+                workspace,
+                scope,
                 provider,
                 model,
                 backend,
-                &[],
+                capabilities,
                 &cap,
             )?,
             permission_profile_cap: cap,
@@ -1390,53 +1574,120 @@ impl ExecutionAuthorizationContext {
         })
     }
 
+    async fn verify_linked_installations(
+        &self,
+        store: &CrudStore,
+        resources: &pioneer_protocol::linked_tasks::ResourceRequest,
+    ) -> Result<()> {
+        for (key, expected) in &resources.installations {
+            let name = key
+                .strip_prefix("mcp-server:workspace:")
+                .context("invalid linked installation scope")?;
+            let active = store
+                .find_mcp_server_installation("workspace", &self.workspace_id, name)
+                .await?;
+            if !active.is_some_and(|r| r.enabled && r.id.as_deref() == Some(expected.as_str())) {
+                bail!("linked MCP installation changed or disabled");
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn revalidate_linked(
         &self,
         store: &CrudStore,
         action: ResourceAction,
         generation: u64,
     ) -> Result<RevalidatedExecutionAuthorization> {
-        let ExecutionAuthorityEnvelope::LinkedTask {
-            task_id,
+        let current = if let ExecutionAuthorityEnvelope::LinkedTurn {
+            turn_id,
             fingerprint,
+            thread_id,
         } = &self.authority
-        else {
-            bail!("expected a linked origin")
-        };
-        let origin = store
-            .linked_task_origin(task_id)
-            .await?
-            .context("missing delegation")?;
-        if origin.workspace_id != self.workspace_id
-            || origin.revoked
-            || origin.fingerprint != *fingerprint
-            || !store
-                .link_grants(&origin.pairing, Some(&self.workspace_id))
-                .await?
-                .iter()
-                .any(|g| g.remote.is_none() && g.id == origin.publication)
         {
-            bail!("delegation withdrawn");
-        }
-        let launch: pioneer_protocol::linked_tasks::TaskLaunch =
-            serde_json::from_str(&origin.admission)?;
-        let current = Self::linked_task(
-            &origin,
-            &launch,
-            generation,
-            self.grant_manifest
-                .provider
-                .as_ref()
-                .map(|g| g.authority_fingerprint.clone()),
-        )?;
-        if self.initiating_principal_id != launch.initiator
-            || self.initiating_session_id != launch.source_session
-            || self.root_thread_id != launch.source_root
+            let b = store
+                .linked_turn_binding(turn_id)
+                .await?
+                .context("linked turn missing")?;
+            if b.revoked
+                || b.settled
+                || b.fingerprint != *fingerprint
+                || b.thread_id != *thread_id
+                || b.workspace_id != self.workspace_id
+                || !store
+                    .link_grants(&b.pairing, Some(&b.workspace_id))
+                    .await?
+                    .iter()
+                    .any(|g| {
+                        if b.consumer {
+                            g.remote.as_deref() == Some(&b.publication) && g.id == b.grant_id
+                        } else {
+                            g.remote.is_none() && g.id == b.publication
+                        }
+                    })
+            {
+                bail!("linked turn withdrawn")
+            }
+            let launch: pioneer_protocol::linked_tasks::ForegroundLaunch =
+                serde_json::from_str(&b.admission)?;
+            self.verify_linked_installations(store, &launch.resources)
+                .await?;
+            Self::linked_turn(
+                &b,
+                generation,
+                self.grant_manifest
+                    .provider
+                    .as_ref()
+                    .map(|g| g.authority_fingerprint.clone()),
+            )?
+        } else {
+            let ExecutionAuthorityEnvelope::LinkedTask {
+                task_id,
+                fingerprint,
+            } = &self.authority
+            else {
+                bail!("expected a linked origin")
+            };
+            let origin = store
+                .linked_task_origin(task_id)
+                .await?
+                .context("missing delegation")?;
+            if origin.workspace_id != self.workspace_id
+                || origin.revoked
+                || origin.fingerprint != *fingerprint
+                || !store
+                    .link_grants(&origin.pairing, Some(&self.workspace_id))
+                    .await?
+                    .iter()
+                    .any(|g| g.remote.is_none() && g.id == origin.publication)
+            {
+                bail!("delegation withdrawn");
+            }
+            let launch: pioneer_protocol::linked_tasks::TaskLaunch =
+                serde_json::from_str(&origin.admission)?;
+            self.verify_linked_installations(store, &launch.resources)
+                .await?;
+            Self::linked_task(
+                &origin,
+                &launch,
+                generation,
+                self.grant_manifest
+                    .provider
+                    .as_ref()
+                    .map(|g| g.authority_fingerprint.clone()),
+            )?
+        };
+        if self.initiating_principal_id != current.initiating_principal_id
+            || self.initiating_session_id != current.initiating_session_id
+            || self.root_thread_id != current.root_thread_id
             || self.role_key != current.role_key
             || !self.grants_action(action)
             || !current.grants_action(action)
             || self.grant_manifest.provider != current.grant_manifest.provider
             || self.grant_manifest.cli != current.grant_manifest.cli
+            || self.grant_manifest.skills != current.grant_manifest.skills
+            || self.grant_manifest.mcp_server_capability_ids
+                != current.grant_manifest.mcp_server_capability_ids
             || self.resource_boundary != ExecutionResourceBoundary::LinkedTask
             || !self.root_route_grants.is_empty()
         {
@@ -1610,7 +1861,8 @@ impl ExecutionAuthorizationContext {
                     bail!("execution principal grant differs from its durable principal row");
                 }
             }
-            ExecutionAuthorityEnvelope::LinkedTask { .. } => {
+            ExecutionAuthorityEnvelope::LinkedTurn { .. }
+            | ExecutionAuthorityEnvelope::LinkedTask { .. } => {
                 bail!("linked task authority is bound by TaskRunTurn")
             }
             ExecutionAuthorityEnvelope::SystemGrant { .. } => {
@@ -2029,6 +2281,20 @@ impl ExecutionAuthorizationContext {
         }
         validate_root_route_grants(&context)?;
         match &context.authority {
+            ExecutionAuthorityEnvelope::LinkedTurn {
+                turn_id,
+                thread_id,
+                fingerprint,
+            } => {
+                if turn_id.is_empty()
+                    || thread_id != &context.root_thread_id
+                    || fingerprint.len() != 64
+                    || context.resource_boundary != ExecutionResourceBoundary::LinkedTask
+                    || !context.root_route_grants.is_empty()
+                {
+                    bail!("invalid linked turn authority")
+                }
+            }
             ExecutionAuthorityEnvelope::LinkedTask {
                 task_id,
                 fingerprint,
@@ -2210,6 +2476,14 @@ impl ExecutionAuthorizationContext {
         store: &CrudStore,
         turn_id: &str,
     ) -> Result<Option<String>> {
+        if let Some((thread, expected)) = self.linked_foreground() {
+            if expected != turn_id {
+                bail!("wrong foreground turn")
+            }
+            self.verify_turn_scope(store, &self.workspace_id, thread, turn_id)
+                .await?;
+            return Ok(None);
+        }
         if let Some(task) = self.linked_task_id() {
             let (id, thread) = store
                 .linked_task_turn(turn_id)
@@ -3667,63 +3941,10 @@ impl ExecutionAuthorizationContext {
             }
         };
 
-        let mut skills = BTreeSet::new();
-        let mut mcp_servers = BTreeSet::new();
-        let mut mcp_server_capability_ids = BTreeSet::new();
-        for capability in capabilities {
-            match &capability.kind {
-                pioneer_protocol::TurnCapabilityKind::Skill { skill_id, .. } => {
-                    if !self.grant_manifest.allows_action(ResourceAction::SkillUse)
-                        || !policy.skill_allowed(
-                            principal_kind,
-                            role_key.as_ref(),
-                            skill_id.as_str(),
-                        )
-                    {
-                        bail!("task continuation skill is not granted");
-                    }
-                    skills.insert(skill_id.to_string());
-                }
-                pioneer_protocol::TurnCapabilityKind::McpServer { name, scope_kind } => {
-                    if !self.grant_manifest.allows_action(ResourceAction::McpUse)
-                        || !policy.mcp_server_allowed(principal_kind, role_key.as_ref(), name)
-                    {
-                        bail!("task continuation MCP server is not granted");
-                    }
-                    mcp_servers.insert(name.clone());
-                    mcp_server_capability_ids.insert(pioneer_protocol::mcp_server_capability_key(
-                        *scope_kind,
-                        name,
-                    ));
-                }
-                pioneer_protocol::TurnCapabilityKind::McpTool {
-                    server_name,
-                    scope_kind,
-                    ..
-                } => {
-                    if !self.grant_manifest.allows_action(ResourceAction::McpUse)
-                        || !policy.mcp_server_allowed(
-                            principal_kind,
-                            role_key.as_ref(),
-                            server_name,
-                        )
-                    {
-                        bail!("task continuation MCP server is not granted");
-                    }
-                    mcp_servers.insert(server_name.clone());
-                    mcp_server_capability_ids.insert(pioneer_protocol::mcp_server_capability_key(
-                        *scope_kind,
-                        server_name,
-                    ));
-                }
-                pioneer_protocol::TurnCapabilityKind::SkillPack { .. }
-                | pioneer_protocol::TurnCapabilityKind::Plugin { .. }
-                | pioneer_protocol::TurnCapabilityKind::App { .. } => {
-                    bail!("unexpanded skill pack reached task continuation admission");
-                }
-            }
-        }
-
+        let (skills, mcp_servers, mcp_server_capability_ids) =
+            Self::execution_resources(capabilities, principal_kind, role_key, |a| {
+                self.grant_manifest.allows_action(a)
+            })?;
         let manifest = ExecutionGrantManifest {
             version: 1,
             entry_point: ExecutionAdmissionEntryPoint::Task,
@@ -3868,6 +4089,29 @@ impl ExecutionAuthorizationContext {
         thread_id: &str,
         turn_id: &str,
     ) -> Result<()> {
+        if let ExecutionAuthorityEnvelope::LinkedTurn {
+            turn_id: expected,
+            thread_id: local,
+            fingerprint,
+        } = &self.authority
+        {
+            let b = store
+                .linked_turn_binding(turn_id)
+                .await?
+                .context("missing linked turn")?;
+            if b.revoked
+                || !b.executor
+                || b.thread_id != thread_id
+                || b.workspace_id != workspace_id
+                || expected != turn_id
+                || local != thread_id
+                || b.fingerprint != *fingerprint
+                || self.workspace_id != workspace_id
+            {
+                bail!("invalid linked turn scope")
+            }
+            return Ok(());
+        }
         if let Some(id) = self.linked_task_id() {
             let turn = store
                 .get_task_run_turn_by_turn(thread_id, turn_id)
@@ -4345,7 +4589,7 @@ impl ExecutionAuthorizationAdmission {
         Ok(admission)
     }
 
-    fn from_revalidated_thread(
+    pub(crate) fn from_revalidated_thread(
         request: &RequestContext,
         workspace_id: &str,
         target_thread_id: &str,

@@ -60,6 +60,7 @@ pub struct ExecutionDraftReconciliation {
 }
 
 pub(crate) fn reconcile_composer_policy(
+    linked: bool,
     domain: &mut super::state_machine::ComposerDomainState,
     fingerprint: &mut Option<String>,
     policy: &AuthorizationExecutionDraftPolicyProjection,
@@ -86,27 +87,29 @@ pub(crate) fn reconcile_composer_policy(
     });
     let mut skill_ids = Vec::new();
     let mut mcp_server_ids = Vec::new();
-    for capability in &domain.capabilities {
-        match &capability.kind {
-            ComposerCapabilityKind::Plugin { .. } | ComposerCapabilityKind::App { .. } => {}
-            ComposerCapabilityKind::Skill { skill_id, .. } => {
-                skill_ids.push(skill_id.as_str().to_owned());
-            }
-            ComposerCapabilityKind::McpServer { name, .. } => {
-                mcp_server_ids.push(name.clone());
-            }
-            ComposerCapabilityKind::McpTool { server_name, .. } => {
-                mcp_server_ids.push(server_name.clone());
+    if !linked {
+        for capability in &domain.capabilities {
+            match &capability.kind {
+                ComposerCapabilityKind::Plugin { .. } | ComposerCapabilityKind::App { .. } => {}
+                ComposerCapabilityKind::Skill { skill_id, .. } => {
+                    skill_ids.push(skill_id.as_str().to_owned());
+                }
+                ComposerCapabilityKind::McpServer { name, .. } => {
+                    mcp_server_ids.push(name.clone());
+                }
+                ComposerCapabilityKind::McpTool { server_name, .. } => {
+                    mcp_server_ids.push(server_name.clone());
+                }
             }
         }
-    }
-    for selection in &domain.skill_selections {
-        match selection {
-            ComposerSkillSelection::Skill { skill_id, .. } => {
-                skill_ids.push(skill_id.as_str().to_owned());
-            }
-            ComposerSkillSelection::SkillPack { pack_id } => {
-                skill_ids.push(pack_id.as_str().to_owned());
+        for selection in &domain.skill_selections {
+            match selection {
+                ComposerSkillSelection::Skill { skill_id, .. } => {
+                    skill_ids.push(skill_id.as_str().to_owned());
+                }
+                ComposerSkillSelection::SkillPack { pack_id } => {
+                    skill_ids.push(pack_id.as_str().to_owned());
+                }
             }
         }
     }
@@ -143,24 +146,30 @@ pub(crate) fn reconcile_composer_policy(
         .iter()
         .map(String::as_str)
         .collect::<std::collections::HashSet<_>>();
-    domain
-        .capabilities
-        .retain(|capability| match &capability.kind {
-            ComposerCapabilityKind::Plugin { .. } | ComposerCapabilityKind::App { .. } => true,
-            ComposerCapabilityKind::Skill { skill_id, .. } => {
+    if !linked {
+        domain
+            .capabilities
+            .retain(|capability| match &capability.kind {
+                ComposerCapabilityKind::Plugin { .. } | ComposerCapabilityKind::App { .. } => true,
+                ComposerCapabilityKind::Skill { skill_id, .. } => {
+                    allowed_skills.contains(skill_id.as_str())
+                }
+                ComposerCapabilityKind::McpServer { name, .. } => {
+                    allowed_mcp.contains(name.as_str())
+                }
+                ComposerCapabilityKind::McpTool { server_name, .. } => {
+                    allowed_mcp.contains(server_name.as_str())
+                }
+            });
+        domain.skill_selections.retain(|selection| match selection {
+            ComposerSkillSelection::Skill { skill_id, .. } => {
                 allowed_skills.contains(skill_id.as_str())
             }
-            ComposerCapabilityKind::McpServer { name, .. } => allowed_mcp.contains(name.as_str()),
-            ComposerCapabilityKind::McpTool { server_name, .. } => {
-                allowed_mcp.contains(server_name.as_str())
+            ComposerSkillSelection::SkillPack { pack_id } => {
+                allowed_skills.contains(pack_id.as_str())
             }
         });
-    domain.skill_selections.retain(|selection| match selection {
-        ComposerSkillSelection::Skill { skill_id, .. } => {
-            allowed_skills.contains(skill_id.as_str())
-        }
-        ComposerSkillSelection::SkillPack { pack_id } => allowed_skills.contains(pack_id.as_str()),
-    });
+    }
     if !reconciliation.draft.has_attachments {
         domain.attachments.clear();
     }
@@ -176,7 +185,7 @@ pub(crate) fn reconcile_composer_policy(
     if let Some(mode) = reconciliation.draft.permission_mode {
         domain.selected_permission_mode = mode;
     }
-    if domain.selected_provider.is_none() {
+    if !linked && domain.selected_provider.is_none() {
         domain.capability_target = super::capabilities::ComposerCapabilityTarget::native();
     }
     if domain.selected_provider.is_none() || domain.selected_model.is_none() {

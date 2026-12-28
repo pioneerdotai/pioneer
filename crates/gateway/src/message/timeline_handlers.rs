@@ -2060,6 +2060,13 @@ impl MessageProcessor {
                 authors.insert(turn_id.clone(), author);
             }
         }
+        // Remote presentation never participates in execution/authority resolution.
+        let missing = turn_ids
+            .iter()
+            .filter(|id| !authors.contains_key(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        authors.extend(self.crud_store.linked_turn_authors(&missing).await?);
         Ok(authors)
     }
 
@@ -2491,6 +2498,11 @@ impl MessageProcessor {
                 "timeline block `{}` points to non-task item `{item_id}`",
                 row.block_id
             ));
+        };
+        let author = if task.linked.is_some() {
+            task.execution_author.clone()
+        } else {
+            author
         };
         Ok(TimelineBlockKind::DetachedTaskRun {
             task,
@@ -3263,6 +3275,17 @@ mod timeline_handler_unit_tests {
     }
 
     #[test]
+    fn linked_execution_author_requires_the_matching_agent_snapshot() {
+        let mut author = agent_authored_turn().author.unwrap();
+        assert!(author.is_execution_author());
+        author.agent.as_mut().unwrap().agent_execution_id =
+            pioneer_protocol::AgentExecutionId::new("E0000000000000000000B").unwrap();
+        assert!(!author.is_execution_author());
+        author.agent = None;
+        assert!(!author.is_execution_author());
+    }
+
+    #[test]
     fn exact_agent_input_author_is_available_before_execution_graph_projection() {
         let turn = agent_authored_turn();
 
@@ -3358,16 +3381,35 @@ impl MessageProcessor {
         );
         let thread_id = binding.thread_id;
         let workspace_id = o.workspace_id.clone();
+        let mut continuation = None;
         if let Some(id) = turn {
-            let link = self
+            if let Some(link) = self
                 .crud_store
                 .get_task_run_turn_by_turn(&thread_id, id)
                 .await?
-                .context("unknown turn")?;
-            anyhow::ensure!(
-                link.task_id == o.id && link.run_id == binding.run_id,
-                "turn outside delegation"
-            );
+            {
+                anyhow::ensure!(
+                    link.task_id == o.id && link.run_id == binding.run_id,
+                    "turn outside delegation"
+                );
+            } else {
+                let b = self
+                    .crud_store
+                    .linked_turn_binding(id)
+                    .await?
+                    .context("unknown turn")?;
+                anyhow::ensure!(
+                    b.run_id.as_deref() == Some(run.as_str())
+                        && b.thread_id == thread_id
+                        && b.workspace_id == workspace_id
+                        && b.pairing == o.pairing
+                        && b.request_id == o.request_id
+                        && b.history_owner
+                        && !b.revoked,
+                    "wrong continuation"
+                );
+                continuation = Some(b);
+            }
         }
         let projection_version = SEMANTIC_TIMELINE_PROJECTION_VERSION;
         match op {
@@ -3387,8 +3429,12 @@ impl MessageProcessor {
             }
             Op::ReadTurn { ref turn_id, .. } | Op::StopTurn { ref turn_id, .. } => {
                 if matches!(op, Op::StopTurn { .. }) {
-                    self.stop_linked_run(o, &binding.run_id, &thread_id, turn_id)
-                        .await?;
+                    if let Some(b) = continuation {
+                        self.stop_foreground(&b).await?
+                    } else {
+                        self.stop_linked_run(o, &binding.run_id, &thread_id, turn_id)
+                            .await?
+                    }
                 }
                 let (_, turn) = self
                     .crud_store

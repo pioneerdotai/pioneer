@@ -35,6 +35,8 @@ pub struct Model {
     #[sea_orm(has_many)]
     pub linked_task_references: HasMany<super::linked_task_reference::Entity>,
     #[sea_orm(has_many)]
+    pub linked_turns: HasMany<super::linked_turn::Entity>,
+    #[sea_orm(has_many)]
     pub native_agent_configs: HasMany<super::native_agent_config::Entity>,
     #[sea_orm(has_many)]
     pub package_installations: HasMany<super::package_installation::Entity>,

@@ -276,6 +276,15 @@ const INTERNAL_TOOL_RECORDS: &[AuthorizationCatalogRecord] = &[
     ),
     record(
         AuthorizationCatalogSurface::InternalTool,
+        "task_capabilities_list",
+        "child_observe",
+        "execution_agent_options",
+        "not_found",
+        "read",
+        true,
+    ),
+    record(
+        AuthorizationCatalogSurface::InternalTool,
         pioneer_tools::WORKFLOW_START_OPTIONS_TOOL,
         "child_observe",
         "execution_agent_options",

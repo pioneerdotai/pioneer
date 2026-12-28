@@ -168,3 +168,62 @@ impl CrudStore {
         link_access::forget(&self.connection, pairing).await
     }
 }
+
+impl CrudStore {
+    pub async fn linked_turn_authors(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, pioneer_protocol::TurnAuthorSnapshot>> {
+        linked::turn_authors(&self.connection, ids).await
+    }
+    pub async fn remember_linked_turn_author(
+        &self,
+        binding: &linked::TurnBinding,
+        author: &pioneer_protocol::TurnAuthorSnapshot,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            binding.history_owner && !binding.executor && !binding.revoked,
+            "not a linked history projection"
+        );
+        let row = linked::prepare_turn_author(&binding.turn_id, author)?;
+        linked::remember_turn_author(&self.connection, row).await
+    }
+    pub async fn linked_turn_binding(&self, id: &str) -> Result<Option<linked::TurnBinding>> {
+        linked::turn_binding(&self.connection, id).await
+    }
+    pub async fn close_unseen_linked_turn(
+        &self,
+        pair: &str,
+        workspace: &str,
+        publication: &str,
+        id: &str,
+    ) -> Result<bool> {
+        let tx = self.connection.begin().await?;
+        let closed = linked::close_unseen_turn(&tx, pair, workspace, publication, id).await?;
+        tx.commit().await?;
+        Ok(closed)
+    }
+    pub async fn reserve_linked_turn(
+        &self,
+        binding: linked::TurnBinding,
+    ) -> Result<linked::TurnBinding> {
+        let tx = self.connection.begin().await?;
+        let result = linked::reserve_turn(&tx, binding).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub async fn unsettled_linked_turns(
+        &self,
+        pair: &str,
+        after: &str,
+    ) -> Result<Vec<linked::TurnBinding>> {
+        linked::unsettled_turns(&self.connection, pair, after).await
+    }
+    pub async fn settle_linked_turn(
+        &self,
+        binding: &linked::TurnBinding,
+        revoke: bool,
+    ) -> Result<()> {
+        linked::settle_turn(&self.connection, binding, revoke).await
+    }
+}

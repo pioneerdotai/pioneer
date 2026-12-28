@@ -1379,7 +1379,7 @@ fn sort_selectable_skill_capability_rows(rows: &mut [SelectableSkillCapability])
     });
 }
 
-fn sort_selectable_mcp_capability_rows(rows: &mut [SelectableMcpCapability]) {
+pub(super) fn sort_selectable_mcp_capability_rows(rows: &mut [SelectableMcpCapability]) {
     rows.sort_by(|left, right| {
         left.label
             .to_ascii_lowercase()

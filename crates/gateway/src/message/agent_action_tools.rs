@@ -184,6 +184,33 @@ impl AgentActionRuntimeBinding {
         let authority = processor
             .load_turn_execution_authorization_context(turn_id)
             .await?;
+        if let Some((thread, expected)) = authority.linked_foreground() {
+            // The peer granted execution of one Turn, never enumeration of
+            // the executor's own collaborations or creation of local threads.
+            let response = pioneer_crud::load_agent_turn_response(&database, turn_id)
+                .await?
+                .context("missing linked foreground response")?;
+            anyhow::ensure!(
+                expected == turn_id
+                    && response.execution_id == execution.id
+                    && execution.home_root_thread_id.as_deref() == Some(thread)
+                    && execution.parent_task_id.is_none()
+                    && execution.linked_task_id.is_none(),
+                "launch catalog belongs to a different linked Turn"
+            );
+            authority
+                .verify_turn_scope(
+                    &processor.crud_store,
+                    &execution.workspace_id,
+                    thread,
+                    turn_id,
+                )
+                .await?;
+            self.capabilities.clear();
+            self.options.target_options.clear();
+            self.options.thread_creation_options.clear();
+            return Ok(());
+        }
         if let Some(task_id) = authority.linked_task_id() {
             // A delegated execution has a local work graph but no local
             // collaboration from which to enumerate targets or start agents.
@@ -775,6 +802,41 @@ pub(super) enum CatalogReader<'a> {
         bool,
     ),
     Published(&'a super::linked_catalog::PublishedSpace),
+    Composer(&'a super::linked_catalog::PublishedSpace),
+}
+
+fn catalog_model(
+    model: pioneer_protocol::ProviderModelInfo,
+    presentation: bool,
+) -> pioneer_protocol::AgentToolModelOption {
+    pioneer_protocol::AgentToolModelOption {
+        display_name: model
+            .name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| model.id.clone()),
+        id: model.id,
+        description: if presentation {
+            model.description
+        } else {
+            None
+        },
+        reasoning: model.capabilities.reasoning,
+    }
+}
+
+fn order_catalog_models(
+    models: &mut Vec<pioneer_protocol::AgentToolModelOption>,
+    presentation: bool,
+) {
+    if presentation {
+        // The provider ranks models for the picker. Keep the first allowed row for each ID.
+        let mut seen = std::collections::HashSet::new();
+        models.retain(|model| seen.insert(model.id.clone()));
+    } else {
+        // Tool catalogs need canonical ordering for their fingerprints and cursors.
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+        models.dedup_by(|a, b| a.id == b.id);
+    }
 }
 
 pub(super) async fn models_for_reader(
@@ -783,13 +845,15 @@ pub(super) async fn models_for_reader(
     source_id: &str,
     reader: CatalogReader<'_>,
 ) -> anyhow::Result<Vec<pioneer_protocol::AgentToolExecutorModels>> {
+    let presentation = matches!(reader, CatalogReader::Composer(_));
     let (workspace_id, authority, selectable_only) = match reader {
         CatalogReader::Execution(id, authority, selectable) => (id, Some(authority), selectable),
-        CatalogReader::Published(space) => (space.id(), None, true),
+        CatalogReader::Published(space) | CatalogReader::Composer(space) => {
+            (space.id(), None, true)
+        }
     };
     use pioneer_protocol::{
         AgentIdentitySourceKind, AgentToolBackendKind, AgentToolExecutorModels,
-        AgentToolModelOption,
     };
     let mut executors = Vec::new();
     match identity.source_kind {
@@ -846,14 +910,7 @@ pub(super) async fn models_for_reader(
                                         )
                                     })
                             })
-                            .map(|model| AgentToolModelOption {
-                                display_name: model
-                                    .name
-                                    .filter(|name| !name.trim().is_empty())
-                                    .unwrap_or_else(|| model.id.clone()),
-                                id: model.id,
-                                reasoning: model.capabilities.reasoning,
-                            })
+                            .map(|model| catalog_model(model, presentation))
                             .collect();
                     }
                     Err(_) => {
@@ -885,8 +942,7 @@ pub(super) async fn models_for_reader(
                         && authority.is_none_or(|a|a.child_launch_model_allowed(source_id, &model.id, true)))
                     .map(|model| {
                         let model = super::turn_handlers::provider_model_from_runtime_model_for_reasoning_lookup(&provider_id, model);
-                        AgentToolModelOption { display_name: model.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| model.id.clone()), id: model.id,
-                            reasoning: model.capabilities.reasoning }
+                        catalog_model(model, presentation)
                     }).collect(),
                 Err(_) => executor.unavailable_reason = Some("CLI readiness model catalog is unavailable".to_owned()),
             }
@@ -894,8 +950,7 @@ pub(super) async fn models_for_reader(
         }
     }
     for executor in &mut executors {
-        executor.models.sort_by(|a, b| a.id.cmp(&b.id));
-        executor.models.dedup_by(|a, b| a.id == b.id);
+        order_catalog_models(&mut executor.models, presentation);
     }
     Ok(executors)
 }
@@ -934,10 +989,19 @@ pub(super) async fn workspace_identities(
     processor: &MessageProcessor,
     workspace_id: &str,
 ) -> anyhow::Result<Vec<pioneer_protocol::AgentIdentityProjection>> {
+    workspace_identities_in_order(processor, workspace_id, None).await
+}
+
+pub(super) async fn workspace_identities_in_order(
+    processor: &MessageProcessor,
+    workspace_id: &str,
+    picker_runtimes: Option<&[pioneer_protocol::RuntimeSummary]>,
+) -> anyhow::Result<Vec<pioneer_protocol::AgentIdentityProjection>> {
     let database = processor.crud_store.database_connection();
     let cli_runtimes = processor.load_cli_runtime_instances()?;
     let cli_identity_catalog = cli_identity_catalog(processor, cli_runtimes.as_slice())?;
     let mut projected_identities = Vec::new();
+    let mut runtime_order = std::collections::HashMap::new();
 
     let mut identity_after = None;
     loop {
@@ -997,7 +1061,7 @@ pub(super) async fn workspace_identities(
             else {
                 continue;
             };
-            let projection = pioneer_protocol::AgentIdentityProjection::new(
+            let mut projection = pioneer_protocol::AgentIdentityProjection::new(
                 pioneer_protocol::AgentIdentityId::new(identity.id.clone()).map_err(|error| {
                     anyhow::anyhow!("workspace agent identity has invalid id: {error:?}")
                 })?,
@@ -1013,6 +1077,23 @@ pub(super) async fn workspace_identities(
             .map_err(|error| {
                 anyhow::anyhow!("workspace identity projection is invalid: {error:?}")
             })?;
+            if let Some(runtimes) = picker_runtimes
+                && projection.source_kind
+                    == pioneer_protocol::AgentIdentitySourceKind::CliRuntimeInstance
+            {
+                let Some((index, runtime)) = runtimes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, runtime)| runtime.runtime_id == identity.source_id)
+                else {
+                    continue;
+                };
+                if !runtime.visible_in_model_selector() {
+                    continue;
+                }
+                runtime_order.insert(projection.id.clone(), index);
+                projection.display_name.clone_from(&runtime.display_name);
+            }
             projected_identities.push(projection);
         }
         if done {
@@ -1020,6 +1101,9 @@ pub(super) async fn workspace_identities(
         }
     }
 
+    if picker_runtimes.is_some() {
+        projected_identities.sort_by_key(|agent| runtime_order.get(&agent.id).copied());
+    }
     Ok(projected_identities)
 }
 
@@ -1390,14 +1474,7 @@ pub(crate) async fn resolve_workspace_task_launch(
             anyhow::bail!("Task model is unavailable");
         }
 
-        let model = pioneer_protocol::AgentToolModelOption {
-            display_name: model
-                .name
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| model.id.clone()),
-            id: model.id,
-            reasoning: model.capabilities.reasoning,
-        };
+        let model = catalog_model(model, false);
         apply_launch_model_metadata(&mut profile, &model);
         if matches!(
             profile.backend,
@@ -1838,6 +1915,7 @@ async fn selected_launch_profile(
             pioneer_protocol::AgentToolModelOption {
                 display_name: model.name.unwrap_or_else(|| model.id.clone()),
                 id: model.id,
+                description: None,
                 reasoning: model.capabilities.reasoning,
             },
         )
@@ -2728,7 +2806,30 @@ pub(crate) async fn prepare_root_agent_execution_admission(
             .access_class
         }
     };
-    if context.thread_id == home_root_thread_id {
+    if authority.linked_foreground().is_some() {
+        // A linked foreground turn has no local collaboration root. Its exact
+        // executor binding scopes this response to the existing TaskRun or its
+        // hidden execution copy. Internal threads alone confer no authority.
+        if runtime_draft_access.is_some()
+            || context.thread_id != home_root_thread_id
+            || thread.sidebar_visibility != pioneer_protocol::ThreadSidebarVisibility::Hidden
+            || !matches!(
+                thread.origin_kind,
+                pioneer_protocol::ThreadOriginKind::TaskRun
+                    | pioneer_protocol::ThreadOriginKind::System
+            )
+        {
+            anyhow::bail!("linked Agent admission differs from its execution thread");
+        }
+        authority
+            .verify_turn_scope(
+                &processor.crud_store,
+                &context.workspace_id,
+                &context.thread_id,
+                &context.turn_id,
+            )
+            .await?;
+    } else if context.thread_id == home_root_thread_id {
         if current_access_class == pioneer_crud::PersistedThreadAccessClass::Internal
             || (runtime_draft_access.is_none()
                 && processor
@@ -7030,6 +7131,41 @@ fn denied_output(outcome: AgentPublicOutcome, message: &str) -> Box<dyn ToolOutp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_preserves_provider_order_and_descriptions_without_changing_tool_catalogs() {
+        let catalog = |presentation| {
+            let mut models = [("z", "Recommended"), ("a", "Earlier"), ("z", "Duplicate")]
+                .into_iter()
+                .map(|(id, description)| {
+                    let model = serde_json::from_value(serde_json::json!({
+                        "id": id, "name": format!("Model {id}"), "description": description
+                    })).unwrap();
+                    let provider_model = super::super::turn_handlers::provider_model_from_runtime_model_for_reasoning_lookup("cli_runtime:codex", model);
+                    catalog_model(provider_model, presentation)
+                })
+                .collect();
+            order_catalog_models(&mut models, presentation);
+            models
+        };
+
+        let picker = catalog(true);
+        assert_eq!(picker.len(), 2);
+        assert_eq!(picker[0].id, "z");
+        assert_eq!(picker[0].display_name, "Model z");
+        assert_eq!(picker[0].description.as_deref(), Some("Recommended"));
+        assert_eq!(picker[1].id, "a");
+        let tools = catalog(false);
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].id, "a");
+        assert_eq!(tools[1].id, "z");
+        assert!(tools.iter().all(|model| {
+            serde_json::to_value(model)
+                .unwrap()
+                .get("description")
+                .is_none()
+        }));
+    }
 
     fn identity(id: &str, revision: u64) -> pioneer_protocol::AgentIdentityProjection {
         pioneer_protocol::AgentIdentityProjection::new(

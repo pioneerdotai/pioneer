@@ -405,12 +405,21 @@ pub(crate) fn project_messages_matching(
         && provider == "deepseek"
         && thinking_override
             .unwrap_or_else(|| deepseek_thinking_required(model, false, &projected));
-    if !deepseek_thinking {
+    // Responses can preserve a user item while a tool call is pending. Chat
+    // APIs require a contiguous block of results. A completed approval or
+    // task update in that block is still real history and must stay in place.
+    if profile == ProjectionProfile::Responses
+        || (!deepseek_thinking
+            && !projected
+                .windows(2)
+                .any(|pair| pair[0].role == Role::User && pair[1].role == Role::Tool))
+    {
         return Ok(projected);
     }
 
     for (index, message) in projected.iter_mut().enumerate() {
-        if completed.contains(&index)
+        if deepseek_thinking
+            && completed.contains(&index)
             && message.role == Role::Assistant
             && message
                 .tool_calls
@@ -469,18 +478,27 @@ pub(crate) fn project_messages_matching(
                 .reasoning_content
                 .as_deref()
                 .is_none_or(|reasoning| reasoning.trim().is_empty());
-        if transcript {
-            collapse.insert(index);
-        }
+        let mut matched = Vec::with_capacity(calls.len());
         for call in calls {
             let identity = (key.clone(), call.id.clone(), call.name.clone());
             let ordinal = call_ordinals.entry(identity.clone()).or_default();
-            if transcript
-                && let Some(result_index) = results.get(&identity).and_then(|v| v.get(*ordinal))
-            {
-                collapse.insert(*result_index);
+            if let Some(result) = results.get(&identity).and_then(|v| v.get(*ordinal)) {
+                matched.push(*result);
             }
             *ordinal += 1;
+        }
+        // Only project complete, attributed rounds. Leave incomplete, protected
+        // and provider-owned continuations to the ordinary strict wire checks.
+        let interrupted = matched.len() == calls.len()
+            && matched.iter().all(|&result| result > index)
+            && matched.iter().max().is_some_and(|&last| {
+                projected[index + 1..last]
+                    .iter()
+                    .any(|item| item.role == Role::User)
+            });
+        if transcript && (deepseek_thinking || interrupted) {
+            collapse.insert(index);
+            collapse.extend(matched);
         }
     }
     if collapse.is_empty() {
@@ -851,6 +869,62 @@ mod tests {
                     .contains("opaque-one")
             );
         }
+    }
+
+    #[test]
+    fn chat_projects_only_the_completed_round_interrupted_by_approval() {
+        let mut history = vec![
+            ChatMessage::assistant_tool_calls_with_provider_state(
+                None::<String>,
+                None::<String>,
+                ["a", "b"]
+                    .map(|id| ProviderToolCall {
+                        id: id.into(),
+                        name: "inspect".into(),
+                        arguments: "{}".into(),
+                    })
+                    .to_vec(),
+                None,
+            ),
+            ChatMessage::tool_result("b", "inspect", "first"),
+            ChatMessage::user("approval resolved"),
+            ChatMessage::tool_result("a", "inspect", "second"),
+            ChatMessage::assistant("finished"),
+        ];
+        for item in &mut history {
+            complete(item, "task");
+        }
+        let chat = |messages: &[ChatMessage]| {
+            project_messages_for_provider("openrouter", "model", messages).unwrap()
+        };
+        let mut projected = chat(&history);
+        assert_eq!(projected[2], history[2]);
+        assert_eq!(projected[4], history[4]);
+        for i in [0, 1, 3] {
+            assert!(projected[i].content.starts_with(PORTABLE_TOOL_ROUND_PREFIX));
+            assert_eq!(projected[i].provenance, history[i].provenance);
+        }
+        assert_eq!(chat(&projected), projected);
+        crate::tools::policy::prepare_history("openrouter", &mut projected).unwrap();
+        assert_eq!(
+            project_messages_matching(
+                "openai",
+                "model",
+                None,
+                &history,
+                ProjectionProfile::Responses,
+                |_| true
+            )
+            .unwrap(),
+            history
+        );
+        let mut contiguous = history.clone();
+        contiguous.remove(2);
+        assert_eq!(chat(&contiguous), contiguous);
+        assert_eq!(chat(&history[..3]), history[..3]);
+        history[2].provenance.as_mut().unwrap().protected_input = true;
+        assert_eq!(chat(&history), history);
+        assert!(crate::tools::policy::prepare_history("openrouter", &mut chat(&history)).is_err());
     }
 
     #[test]

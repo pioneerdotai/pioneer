@@ -300,28 +300,8 @@ pub(super) async fn accepted_history_scopes_prepared(
 /// Hydrate only the explicit own imports admitted with this Task basis. The
 /// caller binds the new execution ID through Task admission/lineage; model or
 /// client references cannot select it. H retains its original context owner.
-pub(crate) async fn hydrate_accepted_own(
-    store: &CrudStore,
-    workspace: &str,
-    parent: &str,
-    history_json: &str,
-    execution_thread: &str,
-    messages: &mut [ChatMessage],
-) -> Result<()> {
-    hydrate_accepted_own_view(
-        store,
-        workspace,
-        parent,
-        history_json,
-        execution_thread,
-        messages,
-        AcceptedHydrationView::Execution,
-    )
-    .await
-}
-
-/// The insert-if-absent loser restores the accepted manifest literally. Its
-/// message positions are manifest ordinals, including model-invisible entries.
+/// Fresh captures and literal snapshot restores both preserve manifest ordinals,
+/// so binding ownership requires no second pass over the message bodies.
 pub(crate) async fn hydrate_accepted_own_literal(
     store: &CrudStore,
     workspace: &str,
@@ -329,33 +309,6 @@ pub(crate) async fn hydrate_accepted_own_literal(
     history_json: &str,
     execution_thread: &str,
     messages: &mut [ChatMessage],
-) -> Result<()> {
-    hydrate_accepted_own_view(
-        store,
-        workspace,
-        parent,
-        history_json,
-        execution_thread,
-        messages,
-        AcceptedHydrationView::Literal,
-    )
-    .await
-}
-
-#[derive(Clone, Copy)]
-enum AcceptedHydrationView {
-    Literal,
-    Execution,
-}
-
-async fn hydrate_accepted_own_view(
-    store: &CrudStore,
-    workspace: &str,
-    parent: &str,
-    history_json: &str,
-    execution_thread: &str,
-    messages: &mut [ChatMessage],
-    view: AcceptedHydrationView,
 ) -> Result<()> {
     scope_current_stage(Stage::HistoryBasisHydrate, async {
         if history_json.trim_start().starts_with('[') {
@@ -387,73 +340,14 @@ async fn hydrate_accepted_own_view(
             return Ok(());
         }
 
-        if matches!(view, AcceptedHydrationView::Literal) {
-            ensure!(
-                messages.len() == references.len(),
-                "accepted Task basis identity mismatch"
-            );
-            return hydrate_visible_messages(
-                messages,
-                &references,
-                &(0..references.len()).collect::<Vec<_>>(),
-                &accepted,
-                execution_thread,
-            );
-        }
-
-        // Provenance is not a per-message key: legacy task-basis arrays assign
-        // the same source/unit identity to every message. Reconstruct the visible
-        // ordinal sequence once, preserving gaps left by today's typed policy,
-        // then pair that sequence positionally with the already restored history.
-        // This is linear, accepts duplicate identities, and never guesses which
-        // duplicate an accepted import belongs to.
-        let mut allowed = BTreeSet::from([parent.to_owned()]);
-        for reference in &references {
-            allowed.insert(reference.source_thread.clone());
-            allowed.extend(reference.context_thread.clone());
-        }
-        let mut visible_ordinals = Vec::with_capacity(messages.len());
-        let mut restore_state = FrozenExecutionRestoreState::from_references(
-            store,
-            workspace,
-            &allowed,
-            &references,
-            &mut checkpoint_graphs,
-        )
-        .await?;
-        for (page_index, page) in references
-            .chunks(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize)
-            .enumerate()
-        {
-            let restored = restore_execution_entries_page(
-                store,
-                workspace,
-                &allowed,
-                page,
-                &mut checkpoint_graphs,
-                &mut restore_state,
-            )
-            .await?;
-            ensure!(
-                restored.len() == page.len(),
-                "frozen history count mismatch"
-            );
-            let page_start = page_index * pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize;
-            visible_ordinals.extend(
-                restored
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(page_ordinal, entry)| entry.map(|_| page_start + page_ordinal)),
-            );
-        }
         ensure!(
-            messages.len() == visible_ordinals.len(),
+            messages.len() == references.len(),
             "accepted Task basis identity mismatch"
         );
         hydrate_visible_messages(
             messages,
             &references,
-            &visible_ordinals,
+            &(0..references.len()).collect::<Vec<_>>(),
             &accepted,
             execution_thread,
         )
@@ -944,6 +838,9 @@ pub(crate) async fn acquire_history_json(
 }
 
 pub(crate) struct PreparedHistory {
+    /// Reference text from the peer's immutable admission. It has no local
+    /// source IDs and must never enter this Gateway's checkpoint manifest.
+    pub(crate) linked_context: Option<ChatMessage>,
     pub(crate) publication: pioneer_crud::compaction::HistoryPublication,
     pub(crate) frozen_hold: Option<pioneer_crud::FrozenReadHold>,
     pub(crate) descriptor: FrozenHistoryRef,
@@ -1559,6 +1456,7 @@ pub(crate) async fn prepare_runtime_history_for_execution(
         )
         .await?;
     let mut prepared = PreparedHistory {
+        linked_context: None,
         publication: Default::default(),
         frozen_hold,
         descriptor: serde_json::from_str(&snapshot.history_json)?,
@@ -4272,6 +4170,7 @@ async fn capture_with_imports_prepared_using_renderer(
             };
             if let Some(frozen_hold) = frozen_hold {
                 return Ok(PreparedHistory {
+                    linked_context: None,
                     publication: Default::default(),
                     frozen_hold: Some(frozen_hold),
                     descriptor,
@@ -4375,6 +4274,7 @@ async fn capture_with_imports_prepared_using_renderer(
                 .compaction_finish_frozen_history_held(workspace, owner_thread, &descriptor)
                 .await?;
             Ok(PreparedHistory {
+                linked_context: None,
                 publication: Default::default(),
                 frozen_hold: Some(frozen_hold),
                 descriptor,
@@ -5049,7 +4949,7 @@ fn accepted_reference_source_turn(reference: &FrozenMessageRef) -> Option<String
     accepted_source_turn(reference.sources.iter().map(|source| source.scope.as_str()))
 }
 
-fn accepted_provenance_source_turn(origin: &MessageProvenance) -> Option<String> {
+pub(crate) fn accepted_provenance_source_turn(origin: &MessageProvenance) -> Option<String> {
     accepted_source_turn(origin.sources.iter().map(|source| source.scope.as_str()))
 }
 

@@ -31,14 +31,6 @@ pub async fn persist_native_skill_audit_bundle<C: ConnectionTrait + TransactionT
     records: &[SkillAuditEventRecord],
     dependency_snapshots: &[SkillDependencySnapshotRecord],
 ) -> Result<()> {
-    const MAX_NATIVE_SKILL_AUDIT_RECORDS: usize = 512;
-    if records.len() > MAX_NATIVE_SKILL_AUDIT_RECORDS
-        || dependency_snapshots.len() > MAX_NATIVE_SKILL_AUDIT_RECORDS
-    {
-        bail!(
-            "native skill audit bundle exceeds {MAX_NATIVE_SKILL_AUDIT_RECORDS} records per kind"
-        );
-    }
     for record in records {
         if record
             .turn_id

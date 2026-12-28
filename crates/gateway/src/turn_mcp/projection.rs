@@ -7,7 +7,6 @@ use std::fmt;
 
 pub(crate) const MCP_TURN_PROJECTION_VERSION: u32 = 1;
 pub(crate) const DEFAULT_MCP_TURN_TOOL_TIMEOUT_MS: u64 = 20_000;
-const DEFAULT_MAX_PROJECTION_TOOLS: usize = 128;
 const DEFAULT_MAX_PROJECTION_SCHEMA_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_CALLABLE_NAME_BYTES: usize = 64;
 
@@ -217,7 +216,7 @@ pub(crate) struct McpProjectionLimits {
 impl Default for McpProjectionLimits {
     fn default() -> Self {
         Self {
-            max_tools: DEFAULT_MAX_PROJECTION_TOOLS,
+            max_tools: DEFAULT_MAX_PROJECTION_SCHEMA_BYTES,
             max_total_schema_bytes: DEFAULT_MAX_PROJECTION_SCHEMA_BYTES,
             max_callable_name_bytes: DEFAULT_MAX_CALLABLE_NAME_BYTES,
         }
@@ -843,6 +842,18 @@ mod tests {
             .finalize_identity(McpProjectionLimits::default())
             .expect("right projection should finalize");
         assert_eq!(left.manifest_hash, right.manifest_hash);
+    }
+
+    #[test]
+    fn default_projection_accepts_large_servers_within_the_schema_budget() {
+        let tools = (0..513)
+            .map(|i| tool("installation", "server", &format!("tool_{i}")))
+            .collect();
+        let mut large = projection("turn-large", tools);
+        large
+            .finalize_identity(McpProjectionLimits::default())
+            .unwrap();
+        assert_eq!(large.tools.len(), 513);
     }
 
     #[test]

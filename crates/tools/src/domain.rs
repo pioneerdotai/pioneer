@@ -48,6 +48,7 @@ pub fn launch_catalog_original(alias: &str) -> Option<&'static str> {
 pub const TASK_DOMAIN_TOOL_NAMES: &[&str] = &[
     TASK_START_OPTIONS_TOOL,
     TASK_IDENTITY_MODELS_LIST_TOOL,
+    "task_capabilities_list",
     "task_create",
     "task_wait",
     "task_result",
@@ -303,6 +304,7 @@ mod tests {
             [
                 "task_start_options",
                 "task_identity_models_list",
+                "task_capabilities_list",
                 "task_create",
                 "task_wait",
                 "task_result",

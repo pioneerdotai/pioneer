@@ -597,6 +597,42 @@ impl GatewayTurnMcpInvoker {
             )
         })?;
 
+        if context.is_linked() {
+            // The lease has already revalidated this precise linked origin and
+            // verified the frozen tool projection. Never lend a local session.
+            let denied = || {
+                invocation_error(
+                    TurnMcpInvocationErrorCode::PermissionDenied,
+                    "linked tool outside execution selection",
+                )
+            };
+            if native_family.is_some()
+                || binding.server_installation_id == FIRST_PARTY_FILE_SERVER_ID
+                || !context
+                    .granted_mcp_server_ids()
+                    .contains(&binding.server_name)
+            {
+                return Err(denied());
+            }
+            let installation = self
+                .crud_store
+                .find_mcp_server_installation(
+                    "workspace",
+                    &invocation.workspace_id,
+                    &binding.server_name,
+                )
+                .await
+                .map_err(|_| denied())?
+                .ok_or_else(denied)?;
+            if !installation.enabled
+                || installation.id.as_deref() != Some(binding.server_installation_id.as_str())
+            {
+                return Err(denied());
+            }
+            return context
+                .effective_mcp_invocation_resource_limits()
+                .map_err(|_| denied());
+        }
         let principal = revalidated.principal().map_err(|_| {
             invocation_error(
                 TurnMcpInvocationErrorCode::PermissionDenied,

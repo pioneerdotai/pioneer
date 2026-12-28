@@ -60,7 +60,7 @@ impl MessageProcessor {
         let linked = if let Some(thread) = params.thread_id.clone()
             && let Some((id, _)) = super::linked_tasks::route(&thread)
         {
-            let Ok((root, online)) = self
+            let Ok((root, online, composer)) = self
                 .linked_capability_scope(context, id, params.workspace_id.as_deref())
                 .await
             else {
@@ -69,7 +69,7 @@ impl MessageProcessor {
                 return;
             };
             params.thread_id = Some(root);
-            Some((thread, online))
+            Some((thread, online, composer))
         } else {
             None
         };
@@ -112,13 +112,15 @@ impl MessageProcessor {
             ))
         }) {
             Ok(mut response) => {
-                if let Some((thread, online)) = linked
+                if let Some((thread, online, composer)) = linked
                     && let Some(scope) = response.thread.as_mut()
                 {
                     scope.thread_id = thread;
                     let c = &scope.capabilities;
                     scope.capabilities = pioneer_protocol::AuthorizationThreadCapabilities {
                         can_read: c.can_read,
+                        can_write: composer && c.can_write,
+                        can_start_turn: composer && c.can_start_turn,
                         can_observe_agent_execution: c.can_observe_agent_execution,
                         can_cancel_agent_execution: online
                             && c.can_cancel_agent_execution

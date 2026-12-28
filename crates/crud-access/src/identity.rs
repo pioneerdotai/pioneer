@@ -62,6 +62,9 @@ pub struct ActorReferenceRow {
     pub resource_id: String,
     pub actor_kind: Option<String>,
     pub actor_id: Option<String>,
+    /// Attribution on an incoming link is scoped to this exact resource.
+    /// It never makes the remote principal a member of this Gateway.
+    pub linked_principal_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -464,27 +467,108 @@ pub async fn create_superuser<C: ConnectionTrait>(
     gateway_principal_record_from_model(model)
 }
 
+#[derive(Default)]
+struct LinkedAuthors {
+    threads: std::collections::HashMap<(String, String), String>,
+    turns: std::collections::HashMap<(String, String, String), String>,
+}
+
+// Project only the principal ID, never the message/history or session contained
+// in a pending admission. Revoking access must preserve historical authorship.
+async fn linked_authors(db: &impl ConnectionTrait) -> Result<LinkedAuthors> {
+    use pioneer_entity::{
+        linked_task_origin as origin, linked_turn as binding, task_run_turn as run,
+    };
+    use sea_orm::sea_query::{Alias, ExprTrait, Func, JoinType};
+    let mut authors = LinkedAuthors::default();
+    let principal = |column: Expr, path: &[&str]| -> Expr {
+        Func::cust(Alias::new("json_extract_path_text"))
+            .args(
+                std::iter::once(column.cast_as(Alias::new("json")))
+                    .chain(path.iter().map(|p| Expr::val((*p).to_owned()))),
+            )
+            .into()
+    };
+    let initial = run::Entity::find()
+        .select_only()
+        .columns([run::Column::ThreadId, run::Column::TurnId])
+        .column(origin::Column::WorkspaceId)
+        .column_as(
+            principal(
+                Expr::col((origin::Entity, origin::Column::Admission)),
+                &["composer", "author", "actor", "id"],
+            ),
+            "linked_author",
+        )
+        .join(
+            JoinType::InnerJoin,
+            run::Entity::belongs_to(origin::Entity)
+                .from(run::Column::TaskId)
+                .to(origin::Column::Id)
+                .into(),
+        )
+        .filter(run::Column::Kind.eq("initial"))
+        .into_tuple::<(String, String, String, Option<String>)>()
+        .all(db)
+        .await?;
+    for (thread, turn, workspace, id) in initial {
+        if let Some(id) = id {
+            authors
+                .threads
+                .insert((workspace.clone(), thread.clone()), id.clone());
+            authors.turns.insert((workspace, thread, turn), id);
+        }
+    }
+    let continuations = binding::Entity::find()
+        .select_only()
+        .columns([
+            binding::Column::WorkspaceId,
+            binding::Column::ThreadId,
+            binding::Column::TurnId,
+        ])
+        .column_as(
+            principal(
+                Expr::col(binding::Column::Admission),
+                &["author", "actor", "id"],
+            ),
+            "linked_author",
+        )
+        .filter(binding::Column::Consumer.eq(false))
+        .into_tuple::<(String, String, String, Option<String>)>()
+        .all(db)
+        .await?;
+    for (workspace, thread, turn, id) in continuations {
+        if let Some(id) = id {
+            authors.turns.insert((workspace, thread, turn), id);
+        }
+    }
+    Ok(authors)
+}
+
 pub async fn load_identity_invariant_rows<C: ConnectionTrait>(
     db: &C,
 ) -> Result<IdentityInvariantRows> {
     let gateways = list_gateway_identities(db).await?;
     let principals = list_gateway_principals(db).await?;
     let mut actor_references = Vec::new();
+    let mut sources = linked_authors(db).await?;
 
     let thread_actors = thread::Entity::find()
         .select_only()
         .columns([
             thread::Column::Id,
+            thread::Column::WorkspaceId,
             thread::Column::CreatedByActorKind,
             thread::Column::CreatedByActorId,
         ])
         .order_by_asc(thread::Column::Id)
-        .into_tuple::<(String, Option<String>, Option<String>)>()
+        .into_tuple::<(String, String, Option<String>, Option<String>)>()
         .all(db)
         .await
         .context("failed to list thread actor references")?;
     actor_references.extend(thread_actors.into_iter().map(
-        |(resource_id, actor_kind, actor_id)| ActorReferenceRow {
+        |(resource_id, workspace, actor_kind, actor_id)| ActorReferenceRow {
+            linked_principal_id: sources.threads.remove(&(workspace, resource_id.clone())),
             resource_kind: ActorResourceKind::Thread,
             resource_id,
             actor_kind,
@@ -496,24 +580,39 @@ pub async fn load_identity_invariant_rows<C: ConnectionTrait>(
         .select_only()
         .columns([
             turn::Column::Id,
+            turn::Column::ThreadId,
             turn::Column::InitiatedByActorKind,
             turn::Column::InitiatedByActorId,
         ])
+        .column(thread::Column::WorkspaceId)
+        .join(
+            sea_orm::sea_query::JoinType::LeftJoin,
+            turn::Entity::belongs_to(thread::Entity)
+                .from(turn::Column::ThreadId)
+                .to(thread::Column::Id)
+                .into(),
+        )
         .order_by_asc(turn::Column::Id)
-        .into_tuple::<(String, Option<String>, Option<String>)>()
+        .into_tuple::<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>()
         .all(db)
         .await
         .context("failed to list turn actor references")?;
-    actor_references.extend(
-        turn_actors
-            .into_iter()
-            .map(|(resource_id, actor_kind, actor_id)| ActorReferenceRow {
-                resource_kind: ActorResourceKind::Turn,
-                resource_id,
-                actor_kind,
-                actor_id,
-            }),
-    );
+    actor_references.extend(turn_actors.into_iter().map(
+        |(resource_id, thread, actor_kind, actor_id, workspace)| ActorReferenceRow {
+            linked_principal_id:
+                workspace.and_then(|w| sources.turns.remove(&(w, thread, resource_id.clone()))),
+            resource_kind: ActorResourceKind::Turn,
+            resource_id,
+            actor_kind,
+            actor_id,
+        },
+    ));
 
     Ok(IdentityInvariantRows {
         gateways,

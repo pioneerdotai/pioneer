@@ -64,7 +64,8 @@ pub fn skill_installation_record_from_model(
     })
 }
 
-const MAX_ATOMIC_SKILL_PACK_MEMBERS: usize = 256;
+// Single-skill operations have a fixed audit budget. Pack operations instead
+// validate coverage against their members and insert audit rows in SQL batches.
 const MAX_ATOMIC_SKILL_PACK_AUDIT_EVENTS: usize = 512;
 
 pub fn validate_atomic_skill_audit_bound(audit_records: &[SkillAuditEventRecord]) -> Result<()> {
@@ -113,9 +114,6 @@ fn validate_skill_pack_children_scope(
     parent: &SkillPackInstallationRecord,
     children: &[SkillInstallationRecord],
 ) -> Result<()> {
-    if children.len() > MAX_ATOMIC_SKILL_PACK_MEMBERS {
-        bail!("skill pack exceeds {MAX_ATOMIC_SKILL_PACK_MEMBERS} members");
-    }
     for child in children {
         validate_skill_pack_child(parent, child)?;
     }
@@ -130,11 +128,6 @@ fn validate_skill_pack_child_diff(
     validate_skill_pack_children_scope(parent, current_children)?;
     validate_skill_pack_children_scope(parent, diff.retained.as_slice())?;
     validate_skill_pack_children_scope(parent, diff.added.as_slice())?;
-    if diff.retained.len().saturating_add(diff.added.len()) > MAX_ATOMIC_SKILL_PACK_MEMBERS
-        || diff.retained.len().saturating_add(diff.removed.len()) > MAX_ATOMIC_SKILL_PACK_MEMBERS
-    {
-        bail!("skill pack update exceeds {MAX_ATOMIC_SKILL_PACK_MEMBERS} members");
-    }
 
     let current_by_id = current_children
         .iter()
@@ -475,7 +468,6 @@ impl<'a, C: ConnectionTrait + TransactionTrait> SkillPackRepository<'a, C> {
         event_timestamp_secs: i64,
     ) -> Result<bool> {
         validate_skill_pack_children_scope(parent, children)?;
-        validate_atomic_skill_audit_bound(audit_records)?;
         let child_ids = children
             .iter()
             .map(|child| child.skill_id.clone())
@@ -741,7 +733,6 @@ impl<'a, C: ConnectionTrait + TransactionTrait> SkillPackRepository<'a, C> {
         }
         validate_skill_pack_children_scope(expected_parent, expected_children)?;
         validate_skill_pack_child_diff(parent, expected_children, diff)?;
-        validate_atomic_skill_audit_bound(audit_records)?;
         let added_ids = diff
             .added
             .iter()
@@ -956,7 +947,6 @@ impl<'a, C: ConnectionTrait + TransactionTrait> SkillPackRepository<'a, C> {
         audit_records: &[SkillAuditEventRecord],
     ) -> Result<bool> {
         validate_skill_pack_children_scope(expected_parent, expected_children)?;
-        validate_atomic_skill_audit_bound(audit_records)?;
         let child_ids = expected_children
             .iter()
             .map(|child| child.skill_id.clone())
@@ -1237,15 +1227,22 @@ mod tests {
     }
 
     #[test]
-    fn atomic_skill_pack_write_sets_are_explicitly_bounded() {
-        let parent = skill_pack_record('P', "bounded", "workspace-one");
-        let child = pack_skill_record('C', &parent, "member");
-        let oversized_children = vec![child; super::MAX_ATOMIC_SKILL_PACK_MEMBERS + 1];
-        assert!(
-            super::validate_skill_pack_children_scope(&parent, &oversized_children).is_err(),
-            "oversized pack membership must be rejected before writer admission"
-        );
+    fn pack_membership_is_not_limited_by_the_standalone_audit_batch() {
+        let parent = skill_pack_record('P', "large", "workspace-one");
+        let mut children: Vec<_> = (0..513)
+            .map(|i| {
+                let mut child = pack_skill_record('C', &parent, &format!("member-{i}"));
+                child.skill_id = SkillId::new(format!("{i:021}")).unwrap();
+                child
+            })
+            .collect();
+        super::validate_skill_pack_children_scope(&parent, &children).unwrap();
+        children[512].scope_key = "another workspace".into();
+        assert!(super::validate_skill_pack_children_scope(&parent, &children).is_err());
+    }
 
+    #[test]
+    fn standalone_skill_audit_stays_bounded() {
         let audit = SkillAuditEventRecord {
             turn_id: None,
             skill_id: SkillId::new("A".repeat(21)).expect("valid skill id"),

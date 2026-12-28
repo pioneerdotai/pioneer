@@ -527,7 +527,15 @@ impl MessageProcessor {
                             drop(admission_span);
                             // Large start workflows expose dedicated erased futures so constructing them does
                             // not share one native stack frame with every branch in the dispatch match.
-                            let handler = if request.method == methods::TURN_START {
+                            let handler = if matches!(
+                                request.method.as_str(),
+                                methods::COMPOSER_TARGETS | methods::TARGET_CAPABILITIES
+                            ) {
+                                self.dispatch_composer_targets(context, request, admission)
+                            } else if matches!(
+                                request.method.as_str(),
+                                methods::TURN_START | methods::TURN_START_LINKED
+                            ) {
                                 self.dispatch_turn_start(context, request, admission)
                             } else if request.method == methods::THREAD_START {
                                 self.dispatch_thread_start(context, request, admission)
@@ -994,7 +1002,13 @@ impl MessageProcessor {
                 .authorize_thread_start_request(context, request, entry, &service)
                 .await;
         }
-        if request.method == methods::TURN_START {
+        if matches!(
+            request.method.as_str(),
+            methods::TURN_START
+                | methods::TURN_START_LINKED
+                | methods::COMPOSER_TARGETS
+                | methods::TARGET_CAPABILITIES
+        ) {
             return self
                 .authorize_turn_start_request(context, request, entry, &service)
                 .await;
@@ -3211,9 +3225,16 @@ impl MessageProcessor {
         entry: &'static crate::authorization::MethodAuthorizationEntry,
         service: &AuthorizationService,
     ) -> Result<RequestAdmission, JsonRpcErrorResponse> {
-        let params = serde_json::from_value::<TurnStartParams>(
-            request.params.clone().unwrap_or_else(empty_object_value),
-        )
+        let params = request.params.clone().unwrap_or_else(empty_object_value);
+        let (id, mode) = if matches!(
+            request.method.as_str(),
+            methods::COMPOSER_TARGETS | methods::TARGET_CAPABILITIES
+        ) {
+            serde_json::from_value::<pioneer_protocol::linked_tasks::ComposerTargetsParams>(params)
+                .map(|p| (p.thread_id, Some(pioneer_protocol::ThreadMode::Agent)))
+        } else {
+            serde_json::from_value::<TurnStartParams>(params).map(|p| (p.thread_id, p.mode))
+        }
         .map_err(|error| {
             let decision = AuthorizationDecision::Deny {
                 reason: DenyReason::ResourceScopeMismatch,
@@ -3226,7 +3247,7 @@ impl MessageProcessor {
                 format!("invalid params for `{}`: {error}", methods::TURN_START),
             )
         })?;
-        let thread_id = params.thread_id.trim();
+        let thread_id = id.trim();
         if thread_id.is_empty() {
             let decision = AuthorizationDecision::Deny {
                 reason: DenyReason::ResourceScopeMismatch,
@@ -3247,8 +3268,9 @@ impl MessageProcessor {
             record_method_decision_for_action(entry, entry.action, &decision);
             return Err(AuthorizationExternalError::NotFound.response(request.id.clone()));
         };
-        let action = if super::message_turn::effective_turn_mode(params.mode, thread.mode)
-            == pioneer_protocol::ThreadMode::Message
+        let action = if request.method == methods::TURN_START
+            && super::message_turn::effective_turn_mode(mode, thread.mode)
+                == pioneer_protocol::ThreadMode::Message
         {
             ResourceAction::MessageCreate
         } else {
@@ -3346,6 +3368,15 @@ impl MessageProcessor {
     ) -> MessageFuture<'a, ()> {
         let connection_id = context.connection_id();
         let params_value = request.params.unwrap_or_else(empty_object_value);
+        let target = if request.method == methods::TURN_START_LINKED {
+            serde_json::from_value::<pioneer_protocol::linked_tasks::LinkedComposerStart>(
+                params_value.clone(),
+            )
+            .ok()
+            .map(|start| (start.target, start.identity, start.resources))
+        } else {
+            None
+        };
         let client_author_override =
             super::message_turn::contains_client_author_snapshot(&params_value);
         match serde_json::from_value::<TurnStartParams>(params_value) {
@@ -3383,6 +3414,16 @@ impl MessageProcessor {
                 };
                 let effective_mode =
                     super::message_turn::effective_turn_mode(params.mode, thread.mode);
+                if request.method == methods::TURN_START_LINKED
+                    && (!effective_mode.uses_text_model() || target.is_none())
+                {
+                    self.send_error(
+                        connection_id,
+                        AuthorizationExternalError::Validation.response(request.id),
+                    )
+                    .await;
+                    return;
+                }
                 params.mode = Some(effective_mode);
                 if let Err(error) =
                     super::message_turn::normalize_tool_free_turn_params(&mut params)
@@ -3494,6 +3535,29 @@ impl MessageProcessor {
                         return;
                     }
                 };
+                if request.method == methods::TURN_START_LINKED {
+                    if !root_route_requests.is_empty() || client_author_override {
+                        self.send_error(
+                            connection_id,
+                            AuthorizationExternalError::Forbidden.response(request.id),
+                        )
+                        .await;
+                        return;
+                    }
+                    if let Some((target, identity, resources)) = target {
+                        self.start_linked_composer(
+                            &context,
+                            request.id,
+                            execution_admission,
+                            params,
+                            target,
+                            identity,
+                            resources,
+                        )
+                        .await;
+                    }
+                    return;
+                }
                 if !root_route_requests.is_empty() {
                     let route_service = crate::authorization::AgentRouteManagementService::new(
                         self.crud_store.clone(),
@@ -3558,6 +3622,30 @@ impl MessageProcessor {
                 .await;
             }),
         }
+    }
+
+    fn dispatch_composer_targets<'a>(
+        &'a self,
+        context: crate::request_context::RequestContext,
+        request: JsonRpcRequest,
+        admission: RequestAdmission,
+    ) -> MessageFuture<'a, ()> {
+        message_future(async move {
+            let workspace = admission
+                .thread()
+                .map(|a| a.workspace_id())
+                .or_else(|| admission.runtime_draft().map(|a| a.workspace_id()));
+            let Some(workspace) = workspace else {
+                self.send_error(
+                    context.connection_id(),
+                    AuthorizationExternalError::Forbidden.response(request.id),
+                )
+                .await;
+                return;
+            };
+            self.reply_composer_targets(&context, request, workspace)
+                .await;
+        })
     }
 
     fn dispatch_gateway_links<'a>(

@@ -32,22 +32,6 @@ impl ComposerView {
         self.composer_input = self.client.composer_snapshot(&self.composer_key);
         transition.outcome() == ClientTransitionOutcome::Changed
     }
-    pub(super) fn present_composer_authorization_notice(&mut self) {
-        let Some(input) = &self.composer_input else {
-            return;
-        };
-        let Some(fingerprint) = input.authorization_fingerprint() else {
-            return;
-        };
-        let key = (input.draft_id(), fingerprint.to_owned());
-        if self.composer_policy_notice.as_ref() == Some(&key) {
-            return;
-        }
-        if input.reconciliation().is_some_and(|result| result.reasons.iter().any(|reason| reason.kind != pioneer_client::composer::reconciliation::ExecutionDraftReconciliationKind::PolicyGeneration)) {
-            self.composer_policy_notice = Some(key);
-            self.composer_upload_error = Some("Composer selections were updated to match the current policy".into());
-        }
-    }
     pub(super) fn remove_composer_attachment(&mut self, path: String) -> bool {
         if self.desktop_voice_context_locked() {
             return false;
@@ -126,7 +110,6 @@ impl ComposerView {
         Some(plan)
     }
     pub(super) fn submit_composer_message(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.present_composer_authorization_notice();
         if !self.can_submit_message(cx) || self.composer_authorization_fingerprint().is_none() {
             return;
         }

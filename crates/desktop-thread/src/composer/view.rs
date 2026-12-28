@@ -114,6 +114,7 @@ impl ComposerView {
         let capabilities = self.effective_composer_capabilities();
         let skill_chips = self.composer_skill_chips();
         let policy = self.composer_domain().mode_policy();
+        let execution_target = self.target_picker(cx);
         let speech_voice = self.speech_voice_picker(cx);
         let app_context = self.app_context_state();
         let workflow_reply = self.composer_domain().workflow_answer().is_some();
@@ -121,6 +122,26 @@ impl ComposerView {
             && self.composer_domain().has_unsupported_attachments()
             || (policy.mode.is_media() && app_context.attachment().is_some());
         let ask_unavailable = !workflow_reply && self.ask_runtime_unavailable();
+        let remote = self
+            .composer_input
+            .as_ref()
+            .filter(|d| d.targets.saved.is_some());
+        let destination_error = remote.and_then(|draft| {
+            let domain = draft.domain();
+            if draft.targets.saved.as_ref()?.destination.is_none() {
+                Some(t!("chat.composer.target.model").to_string())
+            } else if !domain.attachments.is_empty()
+                || !domain.selected_mentions.is_empty()
+                || domain.has_workflow_target()
+                || app_context.attachment().is_some()
+            {
+                Some(t!("chat.composer.target.plain").to_string())
+            } else if !draft.targets.ready(domain) {
+                Some(t!("chat.composer.target.unavailable").to_string())
+            } else {
+                None
+            }
+        });
         let composer_error = self
             .composer_edit_target()
             .and_then(|target| {
@@ -132,6 +153,7 @@ impl ComposerView {
                     }
                 })
             })
+            .or_else(|| destination_error)
             .or_else(|| {
                 ask_unavailable.then(|| t!("chat.composer.ask_runtime_unavailable").to_string())
             })
@@ -171,7 +193,8 @@ impl ComposerView {
         } else {
             self.can_submit_message(cx)
         };
-        let has_steer_target = policy.allows_steering
+        let has_steer_target = remote.is_none()
+            && policy.allows_steering
             && has_in_flight_turn
             && self.client.composer_steer_target(&self.thread_id).is_some();
         let can_steer_turn = !show_app_context
@@ -370,6 +393,7 @@ impl ComposerView {
                                             .items_center()
                                             .gap_2()
                                             .when(policy.allows_attachments, |this| this.child(self.render_composer_add_menu(cx)))
+                                            .when_some(execution_target, |this, picker| this.child(picker))
                                             .when_some(mention_picker, |this, picker| {
                                                 this.child(picker)
                                             })
@@ -587,7 +611,11 @@ impl ComposerView {
         };
         let desktop_entity = cx.entity().clone();
         let capabilities = self.principal_presentation_capabilities();
-        let can_start_agent = self.composer_domain().mode_policy().allows_tools
+        let can_start_agent = self
+            .composer_input
+            .as_ref()
+            .is_some_and(|d| d.targets.resources_supported())
+            && self.composer_domain().mode_policy().allows_tools
             && self.can_start_active_thread_agent_presentation();
         let can_use_skills = capabilities.can_use_skills && can_start_agent;
         let can_use_mcp = capabilities.can_use_mcp && can_start_agent;

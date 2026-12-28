@@ -19,6 +19,10 @@ pub(super) const PARALLEL: usize = 4;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Query {
+    Resources {
+        publication: String,
+        section: pioneer_protocol::linked_tasks::ResourceSection,
+    },
     Spaces,
     Agents {
         publication: String,
@@ -27,6 +31,31 @@ pub enum Query {
         publication: String,
         identity: AgentIdentityId,
     },
+    /// Use the same catalog, grants and paging, with the provider's UI order and descriptions.
+    Composer {
+        publication: String,
+        identity: Option<AgentIdentityId>,
+    },
+}
+
+impl Query {
+    /// Both the requesting client and the actual peer connection must support presentation.
+    /// A peer may have both a new and a draining old session.
+    pub fn with_model_presentation(self, model_presentation: bool) -> Self {
+        match self {
+            Self::Composer {
+                publication,
+                identity,
+            } if !model_presentation => match identity {
+                Some(identity) => Self::Models {
+                    publication,
+                    identity,
+                },
+                None => Self::Agents { publication },
+            },
+            query => query,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,6 +69,7 @@ pub struct RemoteAgent {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Catalog {
+    Resources(Vec<pioneer_protocol::linked_tasks::ResourceRow>),
     Spaces(Vec<Space>),
     Agents(Vec<RemoteAgent>),
     Models(Vec<AgentToolExecutorModels>),
@@ -58,6 +88,8 @@ pub struct Peer {
     pub compatible: bool,
     pub tasks: bool,
     pub attached: u8,
+    pub resources: bool,
+    pub composer: bool,
 }
 
 pub(super) struct Call {
@@ -71,6 +103,7 @@ pub(super) struct Call {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Row {
+    Resource(pioneer_protocol::linked_tasks::ResourceRow),
     Space(Space),
     Agent(RemoteAgent),
     Executor(AgentToolExecutorModels),
@@ -80,14 +113,21 @@ enum Row {
 impl Catalog {
     fn empty(query: &Query) -> Self {
         match query {
+            Query::Resources { .. } => Self::Resources(vec![]),
             Query::Spaces => Self::Spaces(Vec::new()),
-            Query::Agents { .. } => Self::Agents(Vec::new()),
-            Query::Models { .. } => Self::Models(Vec::new()),
+            Query::Agents { .. } | Query::Composer { identity: None, .. } => {
+                Self::Agents(Vec::new())
+            }
+            Query::Models { .. }
+            | Query::Composer {
+                identity: Some(_), ..
+            } => Self::Models(Vec::new()),
         }
     }
 
     fn push(&mut self, row: Row) -> Result<()> {
         match (self, row) {
+            (Self::Resources(items), Row::Resource(row)) => items.push(row),
             (Self::Spaces(items), Row::Space(space)) => items.push(space),
             (Self::Agents(items), Row::Agent(agent)) => items.push(agent),
             (Self::Models(items), Row::Executor(executor)) if executor.models.is_empty() => {
@@ -219,6 +259,11 @@ impl Pages<'_> {
             }
         } else {
             match catalog {
+                Catalog::Resources(items) => {
+                    for row in items {
+                        self.row(Row::Resource(row)).await?;
+                    }
+                }
                 Catalog::Spaces(items) => {
                     for space in items {
                         self.row(Row::Space(space)).await?;
@@ -320,8 +365,11 @@ impl Links {
                     revision: r.link.revision.clone(),
                     status,
                     tasks: live.is_some_and(|p| !p.tasks.is_empty()),
+                    resources: live.is_some_and(|p| !p.resources.is_empty()),
+                    composer: live
+                        .is_some_and(|p| p.tasks.values().any(|(_, composer, _)| *composer)),
                     attached: live
-                        .and_then(|p| p.tasks.values().map(|(v, _)| *v).max())
+                        .and_then(|p| p.tasks.values().map(|(v, _, _)| *v).max())
                         .unwrap_or(0),
                     compatible: live.is_some_and(|p| !p.catalogs.is_empty()),
                 }
@@ -349,8 +397,11 @@ impl Links {
                 return Err(Problem::Unreachable);
             }
             live.catalogs
-                .values()
-                .next()
+                .iter()
+                .find(|(id, _)| {
+                    !matches!(query, Query::Resources { .. }) || live.resources.contains(*id)
+                })
+                .map(|(_, sender)| sender)
                 .ok_or(Problem::Incompatible)?
                 .clone()
         };
@@ -414,7 +465,7 @@ impl Links {
                     waiting.insert(seq, Pending { reply: call.reply, bytes: vec![],expires:Instant::now()+READ_IDLE,
                         catalog:ch.catalog_pages.then(|| Catalog::empty(&call.query)),offset:0,
                         reservation:self.catalog_budget.clone().try_acquire_many_owned(0).map_err(|_|Problem::Busy)? });
-                    Frame::Catalog { id: seq, query: call.query }
+                    Frame::Catalog { id: seq, query: call.query.with_model_presentation(ch.model_presentation) }
                 }
                 received = ch.read() => match received? {
                     Frame::Ping if !dialer => {

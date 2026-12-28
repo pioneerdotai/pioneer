@@ -11278,6 +11278,7 @@ async fn service_items_cannot_gain_markdown_from_stream_or_payload() {
     }
     items.push(TurnItem::Task {
         item: TaskTurnItem {
+            execution_author: None,
             linked: None,
             id: "denied_task".into(),
             task_id: "task_denied".into(),
@@ -14823,7 +14824,7 @@ async fn assert_concurrent_collaborative_tasks_receive_independent_frozen_comman
         "cross-page transport copies preserve the first capture and logical context exactly"
     );
     let mut child_history = assembled.clone();
-    crate::compaction::frozen::hydrate_accepted_own(
+    crate::compaction::frozen::hydrate_accepted_own_literal(
         crud_store.as_ref(),
         &workspace_id,
         parent_thread_id,
@@ -14834,7 +14835,7 @@ async fn assert_concurrent_collaborative_tasks_receive_independent_frozen_comman
     .await
     .unwrap();
     let once = child_history.clone();
-    crate::compaction::frozen::hydrate_accepted_own(
+    crate::compaction::frozen::hydrate_accepted_own_literal(
         crud_store.as_ref(),
         &workspace_id,
         parent_thread_id,
@@ -48113,6 +48114,7 @@ async fn thread_episodic_store_ingestor_indexes_visible_task_summaries_only() {
             turn_id,
             TurnItem::Task {
                 item: TaskTurnItem {
+                    execution_author: None,
                     linked: None,
                     id: "task_summary_item".to_owned(),
                     task_id: "task_1".to_owned(),
@@ -71322,6 +71324,7 @@ async fn historical_task_snapshot_does_not_refresh_terminal_work_summary() {
     let base = super::now_timestamp_secs();
     let task_item = |updated_at| TurnItem::Task {
         item: TaskTurnItem {
+            execution_author: None,
             linked: None,
             id: "historical_task_anchor".to_owned(),
             task_id: "historical_task".to_owned(),
@@ -71535,6 +71538,7 @@ async fn detached_task_wrapper_diagnostics_do_not_persist_parent_work_group() {
                     turn_id: turn_id.to_owned(),
                     item: TurnItem::Task {
                         item: TaskTurnItem {
+                            execution_author: None,
                             linked: None,
                             id: "detached_task_anchor".to_owned(),
                             task_id: "detached_task".to_owned(),

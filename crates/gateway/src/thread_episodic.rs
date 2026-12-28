@@ -4471,6 +4471,7 @@ mod tests {
             let preview = format!("Task preview {index}");
             let task_item = |status| TurnItem::Task {
                 item: TaskTurnItem {
+                    execution_author: None,
                     linked: None,
                     id: item_id.clone(),
                     task_id: format!("task_{index}"),
@@ -6877,6 +6878,7 @@ mod tests {
         let task_thread = "thread_legacy_excluded_task_without_preview";
         let task_turn = "turn_legacy_excluded_task_without_preview";
         let mut task = TaskTurnItem {
+            execution_author: None,
             linked: None,
             id: "item_legacy_excluded_task_without_preview".to_owned(),
             task_id: "task_legacy_excluded_without_preview".to_owned(),
@@ -13894,6 +13896,7 @@ mod tests {
     fn source_selection_allows_visible_task_result_summary() {
         let selection = select_committed_item_source(&committed_item(TurnItem::Task {
             item: TaskTurnItem {
+                execution_author: None,
                 linked: None,
                 id: "task_item".to_owned(),
                 task_id: "task_1".to_owned(),
@@ -13941,6 +13944,7 @@ mod tests {
         assert_rejected(
             select_committed_item_source(&committed_item(TurnItem::Task {
                 item: TaskTurnItem {
+                    execution_author: None,
                     linked: None,
                     id: "task_item_private".to_owned(),
                     task_id: "task_1".to_owned(),

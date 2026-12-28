@@ -687,6 +687,7 @@ async fn detach_ack_preserves_card_delivery_when_ordered_projection_is_pending()
     let db = store.database_connection();
     let now = now_timestamp_secs();
     let mut card = TaskTurnItem {
+        execution_author: None,
         linked: None,
         id: "detached-task-anchor".into(),
         task_id: "detached-task".into(),

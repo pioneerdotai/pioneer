@@ -372,8 +372,11 @@ impl Links {
                 return Err(Problem::Busy);
             }
             live.connections.insert(id, index);
+            if ch.resources {
+                live.resources.insert(id);
+            }
             if ch.tasks {
-                live.tasks.insert(id, (ch.attached, task_tx));
+                live.tasks.insert(id, (ch.attached, ch.composer, task_tx));
             }
             if ch.catalog {
                 live.catalogs.insert(id, tx.clone());
@@ -399,6 +402,7 @@ impl Links {
             let mut state = self.state.lock().await;
             let seen = state.live.get_mut(&r.token).and_then(|live| {
                 live.catalogs.remove(&id);
+                live.resources.remove(&id);
                 live.tasks.remove(&id);
                 live.connections.remove(&id)?;
                 if let Err(p) = result {

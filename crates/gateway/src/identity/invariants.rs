@@ -251,7 +251,11 @@ pub(crate) fn validate_identity_invariants(
             Ok(None) => push_violation(&mut violations, IdentityInvariantKind::MissingActor),
             Ok(Some(PersistedActorRef::System)) => {}
             Ok(Some(PersistedActorRef::Principal(id))) => {
-                if !principal_ids.contains(&id) {
+                let known = match &actor.linked_principal_id {
+                    Some(source) => source == id.as_str(),
+                    None => principal_ids.contains(&id),
+                };
+                if !known {
                     push_violation(
                         &mut violations,
                         IdentityInvariantKind::DanglingPrincipalActor,
@@ -326,12 +330,14 @@ mod tests {
             }],
             actor_references: vec![
                 ActorReferenceRow {
+                    linked_principal_id: None,
                     resource_kind: ActorResourceKind::Thread,
                     resource_id: "thread-1".to_owned(),
                     actor_kind: Some("principal".to_owned()),
                     actor_id: Some(PRINCIPAL_ID.to_owned()),
                 },
                 ActorReferenceRow {
+                    linked_principal_id: None,
                     resource_kind: ActorResourceKind::Turn,
                     resource_id: "turn-1".to_owned(),
                     actor_kind: Some("system".to_owned()),
@@ -339,6 +345,18 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn linked_attribution_only_validates_the_exact_foreign_principal() {
+        let mut rows = valid_rows();
+        let remote = "P00000000000000000002".to_owned();
+        rows.actor_references[0].actor_id = Some(remote.clone());
+        assert!(validate_identity_invariants(&rows, 1).is_err());
+        rows.actor_references[0].linked_principal_id = Some(remote);
+        validate_identity_invariants(&rows, 1).unwrap();
+        rows.actor_references[0].actor_id = Some(PRINCIPAL_ID.to_owned());
+        assert!(validate_identity_invariants(&rows, 1).is_err());
     }
 
     #[test]

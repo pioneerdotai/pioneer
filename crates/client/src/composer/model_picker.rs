@@ -55,6 +55,58 @@ pub struct ComposerModelPickerPublication {
     pub models_request: ComposerCatalogRequest,
 }
 impl ComposerModelPickerPublication {
+    fn use_published_models(&mut self, saved: &super::target::SavedTarget) {
+        self.selector.set_published_providers(
+            saved
+                .executors
+                .iter()
+                .map(|e| {
+                    (
+                        super::target::provider_key(e),
+                        super::target::provider_label(e),
+                    )
+                })
+                .collect(),
+        );
+        self.providers_request.state = ComposerCatalogRequestState::Ready;
+        self.models_request.state = ComposerCatalogRequestState::Ready;
+        if let Some(provider) = self.selector.selected_provider().map(str::to_owned)
+            && let Some(e) = saved
+                .executors
+                .iter()
+                .find(|e| super::target::provider_key(e) == provider)
+        {
+            let models = e
+                .executor
+                .models
+                .iter()
+                .map(|m| ProviderModelInfo {
+                    id: m.id.clone(),
+                    name: Some(m.display_name.clone()),
+                    provider: provider.clone(),
+                    capabilities: pioneer_protocol::ProviderModelCapabilities {
+                        reasoning: m.reasoning.clone(),
+                        ..Default::default()
+                    },
+                    limits: Default::default(),
+                    active: Some(true),
+                    created: None,
+                    owned_by: None,
+                    service_modes: None,
+                    context_authority: None,
+                    context_tiers: None,
+                    description: m.description.clone(),
+                    transcription: None,
+                    pricing: None,
+                    family: None,
+                    lifecycle_status: None,
+                })
+                .collect();
+            self.selector
+                .apply_provider_models_success(ProviderListModelsResponse { provider, models });
+            self.validate_effort();
+        }
+    }
     pub fn selection(&self) -> ModelSelectorSelection {
         let (provider, model) = self.selector.selection_parts();
         ModelSelectorSelection {
@@ -157,9 +209,13 @@ enum ModelPickerResult {
     Providers(Result<ProviderListResponse, String>),
     Models(Result<ProviderListModelsResponse, String>),
 }
+enum PickerWork {
+    Model(ModelPickerWork),
+    Target(super::target::TargetWork),
+}
 #[derive(Default)]
 pub(crate) struct ComposerModelPickerController {
-    sender: Option<mpsc::SyncSender<ModelPickerWork>>,
+    sender: Option<mpsc::SyncSender<PickerWork>>,
     task: Option<std::thread::JoinHandle<()>>,
 }
 impl ComposerModelPickerController {
@@ -233,7 +289,11 @@ impl ClientCore {
         else {
             return;
         };
-        if !current.selector.mode().has_cli_runtimes()
+        if store
+            .drafts
+            .get(thread)
+            .is_some_and(|d| d.targets.saved.is_some())
+            || !current.selector.mode().has_cli_runtimes()
             || current.selector.cli_runtimes() == runtimes.as_slice()
         {
             return;
@@ -256,21 +316,25 @@ impl ClientCore {
             .provider_rows()
             .into_iter()
             .map(|row| {
-                let runtime =
-                    list::runtime_id_from_cli_runtime_provider_key(&row.id).and_then(|id| {
-                        next.selector
-                            .cli_runtimes()
-                            .iter()
-                            .find(|r| r.runtime_id == id)
-                    });
+                let published = row.kind == list::ProviderModelSelectorProviderKind::Published;
+                let runtime_id = list::runtime_id_from_cli_runtime_provider_key(
+                    next.selector.provider_catalog_key(&row.id),
+                );
+                // A remote runtime with the same name must never inherit local readiness.
+                let runtime = runtime_id.filter(|_| !published).and_then(|id| {
+                    next.selector
+                        .cli_runtimes()
+                        .iter()
+                        .find(|r| r.runtime_id == id)
+                });
                 ComposerModelPickerProvider {
                     capability_target: composer_capability_target_for_provider(
-                        Some(&row.id),
+                        (!published).then_some(row.id.as_str()),
                         next.selector.cli_runtimes(),
                     ),
                     mcp_readiness_reason: runtime
                         .and_then(crate::providers::diagnostics::cli_runtime_mcp_readiness_reason),
-                    cli_runtime: runtime.is_some(),
+                    cli_runtime: runtime.is_some() || (published && runtime_id.is_some()),
                     id: row.id,
                     label: row.label,
                 }
@@ -313,6 +377,18 @@ impl ClientCore {
             next.selector.selected_provider(),
             next.selector.cli_runtimes(),
         );
+        if store
+            .drafts
+            .get(&next.identity.thread_id)
+            .is_some_and(|d| d.targets.saved.is_some())
+        {
+            next.selected_provider_ready = next
+                .provider_rows
+                .iter()
+                .any(|e| Some(e.id.as_str()) == next.selector.selected_provider());
+            next.context_rows.clear();
+            next.service_rows.clear();
+        }
         let scope = ClientScope::ComposerModelPicker {
             thread_id: next.identity.thread_id.clone(),
         };
@@ -401,7 +477,7 @@ impl ClientCore {
             } else {
                 list::ProviderModelSelectorMode::Chat
             };
-            let next = ComposerModelPickerPublication {
+            let mut next = ComposerModelPickerPublication {
                 purpose,
                 context_rows: vec![],
                 service_rows: vec![],
@@ -425,6 +501,27 @@ impl ClientCore {
                 providers_request: Default::default(),
                 models_request: Default::default(),
             };
+            if let Some(saved) = &draft.targets.saved {
+                let chosen = saved.destination.as_ref();
+                let provider = chosen
+                    .and_then(|d| {
+                        saved.executors.iter().find(|e| {
+                            d.identity == e.identity && d.provider == e.executor.provider_id
+                        })
+                    })
+                    .map(super::target::provider_key);
+                next.selector = ProviderModelSelectorState::new_with_mode(
+                    provider,
+                    chosen.map(|d| d.model.clone()),
+                    mode,
+                );
+                next.selected_reasoning_effort = chosen.and_then(|d| d.effort.clone());
+                next.selected_context_window = None;
+                next.selected_context_authority = None;
+                next.selected_service_mode = None;
+                next.use_published_models(saved);
+                return self.publish_composer_model_picker(&mut store, next);
+            }
             let transition = self.publish_composer_model_picker(&mut store, next);
             drop(store);
             if mode.has_cli_runtimes() {
@@ -495,12 +592,7 @@ impl ClientCore {
                 if next.selector.selected_provider() == Some(provider.as_str()) {
                     return self.model_picker_noop();
                 }
-                if !next
-                    .selector
-                    .provider_rows()
-                    .iter()
-                    .any(|p| p.id == provider)
-                {
+                if !next.provider_rows.iter().any(|p| p.id == provider) {
                     return self.reject_intent();
                 }
                 next.selector.select_provider(provider.clone());
@@ -608,6 +700,17 @@ impl ClientCore {
             }
             _ => unreachable!(),
         }
+        let saved = store
+            .drafts
+            .get(&identity.thread_id)
+            .and_then(|d| d.targets.saved.as_ref());
+        if let Some(saved) = saved
+            && request.is_some()
+        {
+            next.use_published_models(saved);
+            request = None;
+        }
+        let remote = saved.is_some();
         if apply {
             self.apply_composer_model_picker_selection(&mut store, &next, &workspace);
         }
@@ -616,7 +719,7 @@ impl ClientCore {
         if let Some(request) = request {
             self.request_composer_model_picker(identity.clone(), request, false);
         }
-        if apply {
+        if apply && !remote {
             // Reconcile the applied provider from the retained runtime snapshot,
             // outside the composer lock and without requesting a runtime refresh.
             self.observe_composer_runtime(&identity.thread_id, None, false);
@@ -650,7 +753,12 @@ impl ClientCore {
         }
         let auth = self.current_auth_ticket();
         let mut store = self.composer_store.lock().expect("composer store poisoned");
-        if !model_picker_matches(&store, &identity) {
+        if !model_picker_matches(&store, &identity)
+            || store
+                .drafts
+                .get(&identity.thread_id)
+                .is_some_and(|d| d.targets.saved.is_some())
+        {
             return self.model_picker_noop();
         }
         let current = store
@@ -707,7 +815,7 @@ impl ClientCore {
             .expect("model picker poisoned")
             .sender
             .as_ref()
-            .is_some_and(|tx| tx.try_send(work.clone()).is_ok())
+            .is_some_and(|tx| tx.try_send(PickerWork::Model(work.clone())).is_ok())
         {
             let message = "Model picker request queue unavailable".to_owned();
             let result = match work.kind {
@@ -918,8 +1026,16 @@ impl ClientCore {
         drop(store);
         self.cancel_composer_model_picker(thread_id);
     }
+    pub(super) fn enqueue_target(&self, work: super::target::TargetWork) -> bool {
+        self.composer_model_picker_requests
+            .lock()
+            .expect("model picker poisoned")
+            .sender
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(PickerWork::Target(work)).is_ok())
+    }
     pub(crate) fn start_composer_model_picker_controller(self: &Arc<Self>) {
-        let (sender, receiver) = mpsc::sync_channel::<ModelPickerWork>(64);
+        let (sender, receiver) = mpsc::sync_channel::<PickerWork>(64);
         let weak = Arc::downgrade(self);
         let task = std::thread::Builder::new()
             .name("client-composer-model-picker".into())
@@ -927,6 +1043,13 @@ impl ClientCore {
                 while let Ok(work) = receiver.recv() {
                     let Some(core) = weak.upgrade() else {
                         return;
+                    };
+                    let work = match work {
+                        PickerWork::Target(query) => {
+                            core.load_target(query);
+                            continue;
+                        }
+                        PickerWork::Model(work) => work,
                     };
                     if !core.model_picker_work_current(&work) {
                         continue;
@@ -1035,7 +1158,21 @@ mod tests {
     };
     use crate::core::ClientTransitionOutcome;
     use pioneer_protocol::*;
-    fn fixture() -> (Arc<ClientCore>, mpsc::Receiver<ModelPickerWork>) {
+
+    struct ModelRequests(mpsc::Receiver<PickerWork>);
+
+    impl ModelRequests {
+        fn try_recv(&self) -> Result<ModelPickerWork, mpsc::TryRecvError> {
+            match self.0.try_recv()? {
+                PickerWork::Model(work) => Ok(work),
+                PickerWork::Target(_) => {
+                    panic!("unexpected execution target request in model picker test")
+                }
+            }
+        }
+    }
+
+    fn fixture() -> (Arc<ClientCore>, ModelRequests) {
         let core = Arc::new(ClientCore::new());
         ClientMutationAuthority { _private: () }.accept_thread_capabilities_for_test(
             &core,
@@ -1147,7 +1284,7 @@ mod tests {
         });
         let (sender, receiver) = mpsc::sync_channel(64);
         core.composer_model_picker_requests.lock().unwrap().sender = Some(sender);
-        (core, receiver)
+        (core, ModelRequests(receiver))
     }
     fn open(core: &ClientCore, deferred: bool) -> ComposerOperationIdentity {
         let draft_id = core.composer_snapshot("a").unwrap().draft_id();
@@ -1180,7 +1317,7 @@ mod tests {
     fn models(provider: &str) -> ModelPickerResult {
         ModelPickerResult::Models(Ok(serde_json::from_value(serde_json::json!({"provider":provider,"models":[{"id":"one", "provider":provider,"name":"One", "limits":{}, "capabilities":{}}]})).unwrap()))
     }
-    fn ready(core: &ClientCore, rx: &mpsc::Receiver<ModelPickerWork>) {
+    fn ready(core: &ClientCore, rx: &ModelRequests) {
         while let Ok(work) = rx.try_recv() {
             let result = match &work.kind {
                 RequestKind::Providers => providers(),
@@ -1192,11 +1329,7 @@ mod tests {
 
     fn selection_fixture(
         provider: Option<&str>,
-    ) -> (
-        Arc<ClientCore>,
-        mpsc::Receiver<ModelPickerWork>,
-        FakeModelDisplay,
-    ) {
+    ) -> (Arc<ClientCore>, ModelRequests, FakeModelDisplay) {
         let (core, rx) = fixture();
         let draft = core.composer_snapshot("a").unwrap();
         core.composer_intent(ComposerIntent::Domain {
@@ -1238,7 +1371,7 @@ mod tests {
 
     fn ready_runtime_picker(
         core: &ClientCore,
-        rx: &mpsc::Receiver<ModelPickerWork>,
+        rx: &ModelRequests,
         deferred: bool,
         runtimes: Vec<RuntimeSummary>,
     ) -> ComposerOperationIdentity {
@@ -1269,7 +1402,7 @@ mod tests {
 
     fn choose(
         core: &ClientCore,
-        rx: &mpsc::Receiver<ModelPickerWork>,
+        rx: &ModelRequests,
         identity: &ComposerOperationIdentity,
         provider: &str,
     ) {
@@ -1326,6 +1459,65 @@ mod tests {
             unreachable!()
         };
         response
+    }
+
+    #[test]
+    fn published_models_use_provider_order_and_the_same_secondary_text_as_local_models() {
+        use crate::composer::target::{SavedTarget, provider_key};
+        use crate::providers::presentation::model_selector_model_secondary_text;
+        use pioneer_protocol::linked_tasks::{ComposerExecutor, LinkedTaskTarget};
+
+        let (core, _rx) = fixture();
+        open(&core, true);
+        let mut picker = (*core.composer_model_picker_snapshot("a").unwrap()).clone();
+        let executor = ComposerExecutor {
+            runtime_tools: None,
+            identity: AgentIdentityId::new("A0000000000000000000A").unwrap(),
+            name: "Codex".into(),
+            executor: AgentToolExecutorModels {
+                provider_id: "cli_runtime:codex".into(),
+                display_name: "Codex".into(),
+                backend: AgentToolBackendKind::Cli,
+                models: vec![
+                    AgentToolModelOption {
+                        id: "z".into(),
+                        display_name: "First model".into(),
+                        description: Some("Provider description".into()),
+                        reasoning: None,
+                    },
+                    AgentToolModelOption {
+                        id: "a".into(),
+                        display_name: "Second model".into(),
+                        description: None,
+                        reasoning: None,
+                    },
+                ],
+                default_model_id: None,
+                unavailable_reason: None,
+            },
+        };
+        picker.selector.select_provider(provider_key(&executor));
+        picker.use_published_models(&SavedTarget {
+            gateway_name: "Remote".into(),
+            workspace_name: "Workspace".into(),
+            pair: LinkedTaskTarget {
+                gateway_id: "remote".into(),
+                publication_id: "space".into(),
+            },
+            executors: vec![executor],
+            destination: None,
+        });
+        assert_eq!(picker.selector.provider_rows()[0].label, "Codex");
+        let models = picker.selector.models();
+        assert_eq!(models[0].id, "z");
+        assert_eq!(
+            model_selector_model_secondary_text(&models[0]).as_deref(),
+            Some("Provider description")
+        );
+        assert_eq!(
+            model_selector_model_secondary_text(&models[1]).as_deref(),
+            Some("a")
+        );
     }
 
     #[test]

@@ -102,6 +102,12 @@ impl ComposerOperationIdentity {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ComposerOperationPlan {
+    #[serde(skip)]
+    pub(super) captured_skills: Option<super::skill_selection::ComposerSkillPickerProjection>,
+    #[serde(skip)]
+    pub(super) installations: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub destination: Option<super::target::Destination>,
     pub steer_target: Option<super::steer::ComposerSteerTarget>,
     pub message_edit: Option<super::message_edit::ComposerMessageEditTarget>,
     pub voice_start: Option<pioneer_protocol::VoiceSessionStartContext>,
@@ -240,6 +246,11 @@ impl ComposerPreparingSend {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ComposerPublication {
+    // Pins belong to the confirmed draft. Never reconstruct one from a later refresh.
+    #[serde(skip)]
+    pub(super) resource_installations: BTreeMap<String, String>,
+    #[serde(default)]
+    pub targets: super::target::TargetState,
     #[serde(default)]
     pub mode_policy: super::state_machine::ComposerModePolicy,
     preparing_send: Option<ComposerPreparingSend>,
@@ -252,7 +263,7 @@ pub struct ComposerPublication {
     thread_id: String,
     draft_id: DraftId,
     pub(super) revision: u64,
-    draft: ComposerDomainDraft,
+    pub(super) draft: ComposerDomainDraft,
     message_edit: Option<super::message_edit::ComposerMessageEditTarget>,
     authorization_fingerprint: Option<String>,
     reconciliation: Option<super::reconciliation::ExecutionDraftReconciliation>,
@@ -308,6 +319,9 @@ impl ComposerPublication {
     }
     /// The selection gate used by Send, without model display/catalog metadata.
     pub fn has_complete_model_selection(&self) -> bool {
+        if self.targets.saved.is_some() {
+            return self.targets.ready(self.domain());
+        }
         if self.domain().has_unsupported_attachments() {
             return false;
         }
@@ -320,7 +334,8 @@ impl ComposerPublication {
     /// Compare only action prerequisites when acknowledging a rendered composer.
     /// User content, display metadata and ongoing operations do not fence startup.
     pub fn has_same_submission_prerequisites(&self, current: &Self) -> bool {
-        self.draft_id() == current.draft_id()
+        self.targets.saved == current.targets.saved
+            && self.draft_id() == current.draft_id()
             && self.authorization_fingerprint() == current.authorization_fingerprint()
             && self.domain().selected_mode == current.domain().selected_mode
             && (current.domain().selected_mode == pioneer_protocol::ThreadMode::Message
@@ -340,7 +355,11 @@ impl ComposerPublication {
             self.model_display = None;
         }
         self.mode_policy = policy;
-        self.selected_provider_ready = self.compute_provider_ready();
+        self.selected_provider_ready = if self.targets.saved.is_some() {
+            self.targets.ready(self.domain())
+        } else {
+            self.compute_provider_ready()
+        };
         self.selected_permission_mode_allowed = self
             .permission_options
             .iter()
@@ -405,6 +424,11 @@ impl ComposerPublication {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ComposerIntent {
+    Target {
+        thread_id: String,
+        draft_id: DraftId,
+        action: super::target::TargetAction,
+    },
     Activate {
         thread_id: String,
     },
@@ -525,6 +549,7 @@ impl ComposerStore {
             .map(|current| {
                 let mut next = (**current).clone();
                 cancel_operation(&mut next);
+                next.targets.invalidate();
                 next.authorization_fingerprint = None;
                 next.reconciliation = None;
                 next.permission_options.clear();
@@ -675,6 +700,7 @@ impl ClientCore {
             next.draft.domain.selected_mentions.clear();
         }
         let result = super::reconciliation::reconcile_composer_policy(
+            next.targets.saved.is_some(),
             &mut next.draft.domain,
             &mut next.authorization_fingerprint,
             &policy,
@@ -701,6 +727,10 @@ impl ClientCore {
         next: &mut ComposerPublication,
         target: super::capabilities::ComposerCapabilityTarget,
     ) {
+        // Local runtime discovery can finish after a remote destination was saved.
+        if next.targets.saved.is_some() {
+            return;
+        }
         let reduction = reduce_composer_domain_state(
             &next.draft.domain,
             ComposerDomainAction::SyncCapabilityTarget {
@@ -731,6 +761,16 @@ impl ClientCore {
             return;
         };
         let selection = picker.selection();
+        if current.targets.saved.is_some() {
+            let mut next = (*current).clone();
+            if next.targets.apply_model(selection) {
+                if let Some(support) = next.targets.published_support() {
+                    next.draft.domain.capability_target = support;
+                }
+                self.publish_composer_model_display(store, next);
+            }
+            return;
+        }
         let target = super::capabilities::composer_capability_target_for_provider(
             selection.provider.as_deref(),
             picker.selector.cli_runtimes(),
@@ -757,6 +797,7 @@ impl ClientCore {
         next.execution_capabilities_removed = reduction.execution_capabilities_removed;
         if let Some(policy) = store.policies.get(&identity.thread_id) {
             next.reconciliation = Some(super::reconciliation::reconcile_composer_policy(
+                next.targets.saved.is_some(),
                 &mut next.draft.domain,
                 &mut next.authorization_fingerprint,
                 policy,
@@ -922,7 +963,13 @@ impl ClientCore {
             .revision
             .checked_add(1)
             .expect("composer revision exhausted");
-        let mode = next.draft.domain.selected_mode;
+        // A linked model belongs to this request only. Copying it to the
+        // source thread would feed it back into the pending draft via SyncModelSelection.
+        let local_mode = next
+            .targets
+            .saved
+            .is_none()
+            .then_some(next.draft.domain.selected_mode);
         // Retire preparing feedback before any optimistic timeline publication can be
         // observed. The existing owner lock still binds cancellation to the commit.
         let revision = next.revision;
@@ -950,7 +997,7 @@ impl ClientCore {
         let patch = self.commit_prepared_thread_turn_for_surface(
             identity.target_thread_id(),
             workspace_id,
-            mode,
+            local_mode,
             &reduction.thread_snapshot_update,
             reduction.local_turn_start_requested_event.clone(),
             reduction.composer_execution_mode,
@@ -1006,6 +1053,7 @@ impl ClientCore {
         for draft in drafts {
             let mut next = (*draft).clone();
             next.draft_id = store.identity();
+            next.targets.reset();
             next.voice_readiness = None;
             next.draft = ComposerDomainDraft::default();
             next.authorization_fingerprint = None;
@@ -1122,6 +1170,7 @@ impl ClientCore {
                     GatewayNotification::VoiceSessionResult(result) => Some(result),
                     _ => None,
                 },
+                None,
             );
             if transition.outcome() == crate::core::ClientTransitionOutcome::Changed {
                 self.refresh_composer_voice_readiness(&thread);
@@ -1139,11 +1188,38 @@ impl ClientCore {
     }
 
     pub fn composer_intent(&self, intent: ComposerIntent) -> ClientTransition {
-        let transition = self.composer_intent_observed(intent);
+        if let ComposerIntent::Target {
+            thread_id,
+            draft_id,
+            action,
+        } = intent
+        {
+            return self.choose_composer_target(&thread_id, draft_id, action);
+        }
+        let refresh = match &intent {
+            ComposerIntent::Activate { thread_id } | ComposerIntent::Open { thread_id, .. } => {
+                Some(thread_id.clone())
+            }
+            _ => None,
+        };
+        let transition = self.composer_intent_observed(intent, None);
+        if let Some(thread) = refresh
+            && let Some(draft) = self.composer_snapshot(&thread)
+        {
+            self.choose_composer_target(
+                &thread,
+                draft.draft_id(),
+                super::target::TargetAction::Refresh,
+            );
+        }
         self.observe_opening_core();
         transition
     }
-    fn composer_intent_observed(&self, intent: ComposerIntent) -> ClientTransition {
+    pub(super) fn composer_intent_observed(
+        &self,
+        intent: ComposerIntent,
+        expected: Option<&Arc<ComposerPublication>>,
+    ) -> ClientTransition {
         let intent = match intent {
             ComposerIntent::Activate { thread_id } => {
                 let store = self.composer_store.lock().expect("composer store poisoned");
@@ -1335,7 +1411,7 @@ impl ClientCore {
                 .map(|op| (op.identity, false)),
             _ => None,
         };
-        let transition = self.composer_intent_with_voice_result(intent, None);
+        let transition = self.composer_intent_with_voice_result(intent, None, expected);
         if transition.outcome() == crate::core::ClientTransitionOutcome::Changed {
             if let Some((identity, sent)) = retiring_voice {
                 self.retire_voice_operation(&identity, sent);
@@ -1382,6 +1458,7 @@ impl ClientCore {
         &self,
         intent: ComposerIntent,
         voice_result: Option<&pioneer_protocol::VoiceSessionResultNotification>,
+        expected: Option<&Arc<ComposerPublication>>,
     ) -> ClientTransition {
         if let ComposerIntent::SubmitMessageEdit {
             thread_id,
@@ -1450,6 +1527,14 @@ impl ClientCore {
         if self.is_stopped() {
             return self.reject_intent();
         }
+        if let Some(expected) = expected
+            && store
+                .drafts
+                .get(&expected.thread_id)
+                .is_none_or(|d| !Arc::ptr_eq(d, expected))
+        {
+            return self.reject_intent();
+        }
         let (thread_id, mut next) = match intent {
             ComposerIntent::Open {
                 thread_id,
@@ -1494,6 +1579,8 @@ impl ClientCore {
                     defaults
                 };
                 let next = ComposerPublication {
+                    resource_installations: Default::default(),
+                    targets: Default::default(),
                     mode_policy: defaults.mode_policy(),
                     preparing_send: None,
                     thread_id: thread_id.clone(),
@@ -1559,6 +1646,7 @@ impl ClientCore {
                         (&identity.thread_id, identity.draft_id)
                     }
                     ComposerIntent::Open { .. }
+                    | ComposerIntent::Target { .. }
                     | ComposerIntent::Activate { .. }
                     | ComposerIntent::ClearAll
                     | ComposerIntent::RetryRuntimeSelection { .. }
@@ -1602,6 +1690,7 @@ impl ClientCore {
                         next.draft.text = target.preview.clone();
                         next.message_edit = Some(target);
                         next.draft_id = store.identity();
+                        next.targets.reset();
                         next.voice_readiness = None;
                         next.operation = None;
                     }
@@ -1779,7 +1868,60 @@ impl ClientCore {
                         if let Some(target) = &mut next.message_edit {
                             target.failed = false;
                         }
+                        let destination = match &next.targets.saved {
+                            None => None,
+                            Some(saved)
+                                if operation == ComposerOperationKind::Send
+                                    && next.targets.ready(next.domain()) =>
+                            {
+                                saved.destination.clone()
+                            }
+                            Some(_) => return self.reject_intent(),
+                        };
+                        let catalog = store
+                            .catalogs
+                            .get(&next.thread_id)
+                            .filter(|c| c.draft_id == next.draft_id);
+                        let captured_skills = if destination.is_some() {
+                            catalog.map(|c| {
+                                super::skill_selection::project_composer_skill_picker(&c.skills, "")
+                            })
+                        } else {
+                            None
+                        };
+                        let mut installations = std::collections::BTreeMap::new();
+                        if destination.is_some() {
+                            for cap in &next.draft.domain.capabilities {
+                                use super::capabilities::ComposerCapabilityKind::*;
+                                if matches!(cap.kind, McpServer { .. } | McpTool { .. }) {
+                                    let Some(id) = next.resource_installations.get(&cap.id) else {
+                                        return self.reject_intent();
+                                    };
+                                    let key = match &cap.kind {
+                                        McpServer { name, scope_kind }
+                                        | McpTool {
+                                            server_name: name,
+                                            scope_kind,
+                                            ..
+                                        } => pioneer_protocol::mcp_server_capability_key(
+                                            *scope_kind,
+                                            name,
+                                        ),
+                                        _ => unreachable!(),
+                                    };
+                                    if installations
+                                        .insert(key, id.clone())
+                                        .is_some_and(|old| old != *id)
+                                    {
+                                        return self.reject_intent();
+                                    }
+                                }
+                            }
+                        }
                         let plan = ComposerOperationPlan {
+                            captured_skills,
+                            installations,
+                            destination,
                             steer_target,
                             message_edit: next.message_edit.clone(),
                             voice_start,
@@ -1965,6 +2107,7 @@ impl ClientCore {
                                     next.draft.domain,
                                 );
                                 next.draft_id = store.identity();
+                                next.targets.reset();
                                 next.voice_readiness = None;
                                 ComposerOperationStatus::Completed
                             }
@@ -2017,6 +2160,16 @@ impl ClientCore {
                         cancel_operation(&mut next);
                     }
                     ComposerIntent::Domain { action, .. } => {
+                        // Thread defaults are for the next local draft. While a peer is
+                        // selected its catalog and the user's explicit choice own this send.
+                        if next.targets.saved.is_some()
+                            && matches!(
+                                &action,
+                                ComposerDomainAction::SyncResolvedModelSelection { .. }
+                            )
+                        {
+                            return self.transition(&authority, vec![], vec![]);
+                        }
                         if let ComposerDomainAction::SelectMention { candidate } = &action {
                             if candidate.nickname.trim().is_empty() {
                                 return self.transition(&authority, vec![], vec![]);
@@ -2049,6 +2202,7 @@ impl ClientCore {
                         if let Some(policy) = store.policies.get(&next.thread_id) {
                             next.reconciliation =
                                 Some(super::reconciliation::reconcile_composer_policy(
+                                    next.targets.saved.is_some(),
                                     &mut next.draft.domain,
                                     &mut next.authorization_fingerprint,
                                     policy,
@@ -2061,6 +2215,7 @@ impl ClientCore {
                         next.draft =
                             super::draft::composer_thread_switch_fallback(next.draft.domain);
                         next.draft_id = store.identity();
+                        next.targets.reset();
                         next.voice_readiness = None;
                         next.authorization_fingerprint = None;
                         next.reconciliation = None;
@@ -2068,6 +2223,7 @@ impl ClientCore {
                         next.operation = None;
                     }
                     ComposerIntent::Open { .. }
+                    | ComposerIntent::Target { .. }
                     | ComposerIntent::Activate { .. }
                     | ComposerIntent::ClearAll
                     | ComposerIntent::RetryRuntimeSelection { .. }
@@ -2085,6 +2241,31 @@ impl ClientCore {
                 (next.thread_id.clone(), next)
             }
         };
+        next.resource_installations.retain(|key, _| {
+            next.targets.saved.is_some()
+                && next.draft.domain.capabilities.iter().any(|c| &c.id == key)
+        });
+        if next.targets.saved.is_some()
+            && let Some(catalog) = store
+                .catalogs
+                .get(&thread_id)
+                .filter(|c| c.draft_id == next.draft_id)
+        {
+            for row in catalog.mcp_servers.iter().chain(&catalog.mcp_tools) {
+                if row.selectable
+                    && next
+                        .draft
+                        .domain
+                        .capabilities
+                        .iter()
+                        .any(|c| c.id == row.key)
+                {
+                    next.resource_installations
+                        .entry(row.key.clone())
+                        .or_insert_with(|| row.server_id.clone());
+                }
+            }
+        }
         next.refresh_runtime_readiness();
         next.refresh_preparing_send();
         let next = Arc::new(next);

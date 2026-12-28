@@ -129,6 +129,7 @@ impl CrudStore {
             execution_graph,
             agent_turn_response,
             None,
+            None,
         )
         .await
         .map(|(graph, _)| graph)
@@ -147,6 +148,7 @@ impl CrudStore {
         execution_graph: Option<AgentExecutionGraphCommitInput>,
         agent_turn_response: Option<AgentTurnResponseInput>,
         delivery_completion: Option<crate::TaskEventPayload>,
+        linked_author: Option<pioneer_entity::linked_turn_author::Model>,
     ) -> Result<(
         Option<AgentExecutionGraphCommitResult>,
         Option<crate::AppendedTaskEvent>,
@@ -184,6 +186,8 @@ impl CrudStore {
                     execution_graph.clone(),
                     agent_turn_response.clone(),
                     delivery_completion.clone(),
+                    linked_author.clone(),
+                    None,
                 )
             })
             .await;
@@ -215,6 +219,64 @@ impl CrudStore {
         .map(|_| ())
     }
 
+    /// Publish the input and its unique remote dispatch together. No outbound
+    /// transport is allowed before the transaction has committed.
+    pub async fn materialize_linked_composer_turn(
+        &self,
+        write: crate::CompletedMessageTurnWrite<'_>,
+        draft: Option<(
+            PersistedThreadAccessClass,
+            Option<(pioneer_protocol::GatewayId, pioneer_protocol::PrincipalId)>,
+        )>,
+        reference: crate::LinkedTaskReference,
+        message: Option<pioneer_protocol::TurnItem>,
+    ) -> Result<()> {
+        let timestamp = write.thread.updated_at;
+        if reference.workspace_id != write.thread.workspace_id
+            || reference.thread_id != write.thread.id
+            || reference.turn_id != write.started_turn.id
+            || reference.attached
+            || reference.revoked
+            || reference.anchor.is_some()
+            || reference.remote_task_id.is_some()
+            || draft
+                .as_ref()
+                .is_some_and(|(access, _)| *access == PersistedThreadAccessClass::Internal)
+        {
+            bail!("invalid linked composer scope");
+        }
+        let creation = draft.map(|(access_class, member)| NewUserThreadCreation {
+            creator: write.actor.clone(),
+            access_class,
+            member,
+        });
+        let events =
+            pioneer_crud_conversations::message_completion::linked_composer_events(write, message)?;
+        let created_at = unix_to_datetime(timestamp);
+        let expires = unix_to_datetime(timestamp.saturating_add(TURN_EVENT_PROJECTION_LEASE_SECS));
+        self.retry_write_on_conflict(|| {
+            self.materialize_turn_events_atomically_once(
+                None,
+                events.clone(),
+                created_at,
+                expires,
+                creation.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(reference.clone()),
+            )
+        })
+        .await
+        .map(|_| ())
+    }
+
     fn materialize_turn_events_atomically_once<'a>(
         &'a self,
         ownership_change: Option<&'a execution_heartbeat::OwnershipChange>,
@@ -230,6 +292,8 @@ impl CrudStore {
         execution_graph: Option<AgentExecutionGraphCommitInput>,
         agent_turn_response: Option<AgentTurnResponseInput>,
         delivery_completion: Option<crate::TaskEventPayload>,
+        linked_author: Option<pioneer_entity::linked_turn_author::Model>,
+        linked_reference: Option<crate::LinkedTaskReference>,
     ) -> futures_util::future::BoxFuture<
         'a,
         Result<(
@@ -453,6 +517,12 @@ impl CrudStore {
             }
         }
 
+        if let Some(author) = linked_author {
+            changed |= pioneer_crud_tasks::linked::remember_turn_author(&transaction, author).await?;
+        }
+        if let Some(reference) = linked_reference {
+            pioneer_crud_tasks::linked::reserve(&transaction, reference).await?;
+        }
         // Optional receipts/ownership can be persisted without a new event.
         // Read their identities under the same writer transaction; receipt
         // presence in the returned DTO does not say whether they were inserted.

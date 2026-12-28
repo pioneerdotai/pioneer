@@ -98,6 +98,15 @@ impl ClientCore {
                 != Some(ClientDemand::Suspended)
             && !self.is_stopped()
         {
+            let refresh_targets = matches!(
+                command,
+                Command::ToggleAccess { .. }
+                    | Command::Pair { .. }
+                    | Command::Pause { .. }
+                    | Command::Retry { .. }
+                    | Command::Unlink { .. }
+                    | Command::Routes { .. }
+            ) && !matches!(reply, Reply::Failed { .. });
             self.publish_settings_value(
                 ClientScope::GatewayLinks,
                 GatewayLinksPublication {
@@ -106,6 +115,10 @@ impl ClientCore {
                     saved,
                 },
             );
+            drop(owner);
+            if refresh_targets {
+                self.refresh_composer_targets(None);
+            }
         }
     }
 }

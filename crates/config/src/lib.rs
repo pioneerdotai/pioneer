@@ -1190,7 +1190,7 @@ pub struct GatewayCliAgentRuntimeMcpToolsConfig {
 impl Default for GatewayCliAgentRuntimeMcpToolsConfig {
     fn default() -> Self {
         Self {
-            max_tools: default_cli_agent_runtime_mcp_max_tools(),
+            max_tools: default_cli_agent_runtime_mcp_max_total_schema_bytes(),
             max_total_schema_bytes: default_cli_agent_runtime_mcp_max_total_schema_bytes(),
             max_concurrent_calls_per_turn:
                 default_cli_agent_runtime_mcp_max_concurrent_calls_per_turn(),
@@ -1200,7 +1200,7 @@ impl Default for GatewayCliAgentRuntimeMcpToolsConfig {
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 struct GatewayCliAgentRuntimeMcpToolsConfigWire {
-    #[serde(default = "default_cli_agent_runtime_mcp_max_tools")]
+    #[serde(default)]
     max_tools: usize,
     #[serde(default = "default_cli_agent_runtime_mcp_max_total_schema_bytes")]
     max_total_schema_bytes: usize,
@@ -1214,15 +1214,15 @@ impl<'de> Deserialize<'de> for GatewayCliAgentRuntimeMcpToolsConfig {
         D: Deserializer<'de>,
     {
         let wire = GatewayCliAgentRuntimeMcpToolsConfigWire::deserialize(deserializer)?;
+        let max_total_schema_bytes = non_zero_or_default_usize(
+            wire.max_total_schema_bytes,
+            default_cli_agent_runtime_mcp_max_total_schema_bytes(),
+        );
+        // Every tool schema takes at least one byte. Only an explicit operator
+        // override should impose a tighter tool count than the schema budget.
         Ok(Self {
-            max_tools: non_zero_or_default_usize(
-                wire.max_tools,
-                default_cli_agent_runtime_mcp_max_tools(),
-            ),
-            max_total_schema_bytes: non_zero_or_default_usize(
-                wire.max_total_schema_bytes,
-                default_cli_agent_runtime_mcp_max_total_schema_bytes(),
-            ),
+            max_tools: non_zero_or_default_usize(wire.max_tools, max_total_schema_bytes),
+            max_total_schema_bytes,
             max_concurrent_calls_per_turn: non_zero_or_default_usize(
                 wire.max_concurrent_calls_per_turn,
                 default_cli_agent_runtime_mcp_max_concurrent_calls_per_turn(),
@@ -2317,10 +2317,6 @@ const fn default_cli_agent_runtime_stderr_ring_lines() -> usize {
 
 const fn default_cli_agent_runtime_command_heartbeat_interval_secs() -> u64 {
     60
-}
-
-const fn default_cli_agent_runtime_mcp_max_tools() -> usize {
-    512
 }
 
 const fn default_cli_agent_runtime_mcp_max_total_schema_bytes() -> usize {
@@ -4101,7 +4097,10 @@ service_name = "com.pioneer.gateway.env"
         );
         assert_eq!(config.gateway.tasks.review.auto_accept_after_seconds, 300);
         assert!(!config.gateway.cli_agent_runtime.enabled);
-        assert_eq!(config.gateway.cli_agent_runtime.mcp_tools.max_tools, 512);
+        assert_eq!(
+            config.gateway.cli_agent_runtime.mcp_tools.max_tools,
+            super::default_cli_agent_runtime_mcp_max_total_schema_bytes()
+        );
         assert_eq!(
             config
                 .gateway
@@ -4144,7 +4143,10 @@ service_name = "com.pioneer.gateway.env"
         let config = GatewayCliAgentRuntimeConfig::default();
 
         assert!(!config.enabled);
-        assert_eq!(config.mcp_tools.max_tools, 512);
+        assert_eq!(
+            config.mcp_tools.max_tools,
+            super::default_cli_agent_runtime_mcp_max_total_schema_bytes()
+        );
         assert_eq!(config.mcp_tools.max_total_schema_bytes, 3_145_728);
         assert_eq!(config.mcp_tools.max_concurrent_calls_per_turn, 16);
         assert_eq!(config.idle_session_ttl_secs, 1_800);
@@ -4252,7 +4254,10 @@ kind = "claude"
     fn gateway_cli_agent_runtime_cli_mcp_omitted_and_zero_values_use_current_defaults() {
         let omitted = toml::from_str::<GatewayCliAgentRuntimeConfig>("enabled = true")
             .expect("CLI runtime config with omitted MCP limits should deserialize");
-        assert_eq!(omitted.mcp_tools.max_tools, 512);
+        assert_eq!(
+            omitted.mcp_tools.max_tools,
+            super::default_cli_agent_runtime_mcp_max_total_schema_bytes()
+        );
 
         let normalized = toml::from_str::<GatewayCliAgentRuntimeConfig>(
             r#"
@@ -4265,7 +4270,10 @@ max_concurrent_calls_per_turn = 0
 "#,
         )
         .expect("CLI MCP limits should deserialize");
-        assert_eq!(normalized.mcp_tools.max_tools, 512);
+        assert_eq!(
+            normalized.mcp_tools.max_tools,
+            super::default_cli_agent_runtime_mcp_max_total_schema_bytes()
+        );
         assert_eq!(normalized.mcp_tools.max_total_schema_bytes, 3_145_728);
         assert_eq!(normalized.mcp_tools.max_concurrent_calls_per_turn, 16);
     }

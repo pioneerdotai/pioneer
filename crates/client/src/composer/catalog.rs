@@ -101,7 +101,7 @@ pub struct ComposerCatalogPublication {
     pub session: Option<ComposerPickerSession>,
 }
 impl ComposerCatalogPublication {
-    fn new(thread: &str, draft_id: DraftId) -> Self {
+    pub(super) fn new(thread: &str, draft_id: DraftId) -> Self {
         Self {
             thread_id: thread.into(),
             draft_id,
@@ -190,6 +190,7 @@ pub enum ComposerCatalogIntent {
 }
 #[derive(Clone)]
 struct CatalogWork {
+    target: Option<pioneer_protocol::linked_tasks::LinkedTaskTarget>,
     identity: ComposerOperationIdentity,
     workspace: String,
     kind: ComposerCatalogKind,
@@ -348,7 +349,7 @@ impl ClientCore {
     fn catalog_transition(&self) -> ClientTransition {
         self.transition(&ClientMutationAuthority { _private: () }, vec![], vec![])
     }
-    fn publish_composer_catalog(
+    pub(super) fn publish_composer_catalog(
         &self,
         store: &mut ComposerStore,
         mut next: ComposerCatalogPublication,
@@ -406,6 +407,12 @@ impl ClientCore {
         kind: ComposerCatalogKind,
         retry: bool,
     ) -> ClientTransition {
+        if self
+            .composer_snapshot(thread)
+            .is_some_and(|d| !d.targets.resources_supported())
+        {
+            return self.reject_intent();
+        }
         let Some(workspace) = self
             .thread_coordinator_snapshot(super::store::composer_target_thread(thread))
             .map(|p| p.workspace_id.clone())
@@ -487,7 +494,13 @@ impl ClientCore {
             generation,
             state: ComposerCatalogRequestState::Loading,
         };
+        let target = store
+            .drafts
+            .get(thread)
+            .and_then(|d| d.targets.saved.as_ref())
+            .map(|saved| saved.pair.clone());
         let work = CatalogWork {
+            target,
             identity: ComposerOperationIdentity {
                 thread_id: thread.into(),
                 draft_id: draft,
@@ -969,11 +982,16 @@ impl ClientCore {
         };
         drop(store);
         if let Some(action) = action {
-            return self.composer_intent(ComposerIntent::Domain {
-                thread_id: identity.thread_id,
-                draft_id: identity.draft_id,
-                action,
-            });
+            let transition = self.composer_intent_observed(
+                ComposerIntent::Domain {
+                    thread_id: identity.thread_id,
+                    draft_id: identity.draft_id,
+                    action,
+                },
+                Some(&draft),
+            );
+            self.observe_opening_core();
+            return transition;
         }
         result
     }
@@ -991,7 +1009,10 @@ impl ClientCore {
             && self.composer_catalog_auth_epoch() == work.auth
             && self
                 .composer_snapshot(&work.identity.thread_id)
-                .is_some_and(|p| p.draft_id() == work.identity.draft_id)
+                .is_some_and(|p| {
+                    p.draft_id() == work.identity.draft_id
+                        && p.targets.saved.as_ref().map(|s| &s.pair) == work.target.as_ref()
+                })
             && self
                 .composer_catalog_snapshot(&work.identity.thread_id)
                 .is_some_and(|p| {
@@ -1030,11 +1051,10 @@ impl ClientCore {
             return;
         }
         let mut store = self.composer_store.lock().expect("composer store poisoned");
-        if store
-            .drafts
-            .get(&work.identity.thread_id)
-            .is_none_or(|p| p.draft_id() != work.identity.draft_id)
-        {
+        if store.drafts.get(&work.identity.thread_id).is_none_or(|p| {
+            p.draft_id() != work.identity.draft_id
+                || p.targets.saved.as_ref().map(|s| &s.pair) != work.target.as_ref()
+        }) {
             return;
         }
         let Some(current) = store
@@ -1208,6 +1228,100 @@ impl ClientCore {
             }
         }
     }
+    fn read_target_resources(
+        &self,
+        work: &CatalogWork,
+        target: &pioneer_protocol::linked_tasks::LinkedTaskTarget,
+    ) -> anyhow::Result<CatalogResult> {
+        use pioneer_protocol::{constants::methods, linked_tasks::*};
+        let section = match &work.kind {
+            ComposerCatalogKind::Skills => ResourceSection::Skills,
+            ComposerCatalogKind::Apps => ResourceSection::Apps,
+            ComposerCatalogKind::Plugins => ResourceSection::Plugins,
+            ComposerCatalogKind::McpServers => ResourceSection::McpServers,
+            ComposerCatalogKind::McpTools { server_id } => ResourceSection::McpTools {
+                server_id: server_id.clone(),
+            },
+        };
+        let sender = self.transport_runtime().ws_command_sender();
+        let access = sender
+            .current_gateway_http_access()
+            .map_err(|_| anyhow::anyhow!("Gateway offline"))?;
+        let value = crate::rpc::request::send_json_rpc_request_value_while(
+            &sender.requests_for_connection(access.generation),
+            methods::TARGET_CAPABILITIES,
+            serde_json::to_value(ComposerTargetsParams {
+                thread_id: super::store::composer_target_thread(&work.identity.thread_id).into(),
+                model_presentation: true,
+                gateway_id: Some(target.gateway_id.clone()),
+                publication_id: Some(target.publication_id.clone()),
+                resources: Some(section),
+            })?,
+            std::time::Duration::from_secs(15),
+            Some(&|| self.catalog_work_current(work)),
+        )?;
+        let response: ComposerTargets =
+            crate::rpc::deserialize_json_rpc_result(methods::TARGET_CAPABILITIES, value)?;
+        anyhow::ensure!(
+            response
+                .gateways
+                .iter()
+                .any(|g| g.machine.id == target.gateway_id && g.resources && g.supported)
+                && response
+                    .workspaces
+                    .iter()
+                    .any(|s| s.id == target.publication_id),
+            "Target is unavailable"
+        );
+        let (mut skills, mut packs, mut packages, mut mcp) = (vec![], vec![], vec![], vec![]);
+        for row in response.rows {
+            match row {
+                ResourceRow::Runtime { .. } => anyhow::bail!("unexpected runtime support record"),
+                ResourceRow::Skill(skill) => skills.push(*skill),
+                ResourceRow::Pack(pack) => packs.push(pack),
+                ResourceRow::Package(package) => packages.push(*package),
+                ResourceRow::Mcp {
+                    server_id,
+                    name,
+                    scope,
+                    label,
+                    tool,
+                    description,
+                    tools_count,
+                } => {
+                    let key = match &tool {
+                        Some(t) => pioneer_protocol::mcp_tool_capability_key(scope, &name, t),
+                        None => pioneer_protocol::mcp_server_capability_key(scope, &name),
+                    };
+                    mcp.push(SelectableMcpCapability {
+                        key,
+                        label,
+                        description,
+                        server_id,
+                        server_name: name,
+                        scope_kind: scope,
+                        tools_count: tool.is_none().then_some(tools_count),
+                        raw_tool_name: tool,
+                        selectable: true,
+                        unavailable_reason: None,
+                    });
+                }
+            }
+        }
+        capabilities::sort_selectable_mcp_capability_rows(&mut mcp);
+        Ok(match work.kind {
+            ComposerCatalogKind::Skills => CatalogResult::Skills(
+                crate::skills::catalog::project_skill_management(&skills, packs),
+            ),
+            ComposerCatalogKind::Apps => CatalogResult::Apps(packages),
+            ComposerCatalogKind::Plugins => CatalogResult::Plugins(packages),
+            ComposerCatalogKind::McpServers => {
+                let ids = capabilities::selectable_mcp_server_ids(&mcp);
+                CatalogResult::Servers(mcp, ids)
+            }
+            ComposerCatalogKind::McpTools { .. } => CatalogResult::Tools(mcp),
+        })
+    }
     pub(crate) fn start_composer_catalog_controller(self: &Arc<Self>) {
         let (sender, receiver) = mpsc::sync_channel::<CatalogWork>(64);
         let weak = Arc::downgrade(self);
@@ -1226,33 +1340,36 @@ impl ClientCore {
                         weak.upgrade()
                             .is_some_and(|core| core.catalog_work_current(&work))
                     };
-                    let result = match &work.kind {
-                        ComposerCatalogKind::Apps => core
-                            .read_apps(&work.workspace)
-                            .map(|p| CatalogResult::Apps(p.plugins)),
-                        ComposerCatalogKind::Plugins => core
-                            .read_plugins(&work.workspace)
-                            .map(|p| CatalogResult::Plugins(p.plugins)),
-                        ComposerCatalogKind::Skills => {
-                            let read = core.read_skills_catalog(&work.workspace);
-                            drop(core);
-                            read.wait_while(current).and_then(|p| {
-                                anyhow::ensure!(
-                                    p.request == crate::skills::store::SkillsLoadState::Ready,
-                                    "skills_catalog_unavailable"
-                                );
-                                Ok(CatalogResult::Skills((*p.management).clone()))
-                            })
-                        }
-                        ComposerCatalogKind::McpServers => {
-                            let read = core.read_mcp_catalog(&work.workspace);
-                            drop(core);
-                            read.wait_while(current).and_then(|p| {
-                                anyhow::ensure!(
-                                    p.request() == crate::mcp::store::McpLoadState::Ready,
-                                    "mcp_catalog_unavailable"
-                                );
-                                let rows =
+                    let result = if let Some(target) = &work.target {
+                        core.read_target_resources(&work, target)
+                    } else {
+                        match &work.kind {
+                            ComposerCatalogKind::Apps => core
+                                .read_apps(&work.workspace)
+                                .map(|p| CatalogResult::Apps(p.plugins)),
+                            ComposerCatalogKind::Plugins => core
+                                .read_plugins(&work.workspace)
+                                .map(|p| CatalogResult::Plugins(p.plugins)),
+                            ComposerCatalogKind::Skills => {
+                                let read = core.read_skills_catalog(&work.workspace);
+                                drop(core);
+                                read.wait_while(current).and_then(|p| {
+                                    anyhow::ensure!(
+                                        p.request == crate::skills::store::SkillsLoadState::Ready,
+                                        "skills_catalog_unavailable"
+                                    );
+                                    Ok(CatalogResult::Skills((*p.management).clone()))
+                                })
+                            }
+                            ComposerCatalogKind::McpServers => {
+                                let read = core.read_mcp_catalog(&work.workspace);
+                                drop(core);
+                                read.wait_while(current).and_then(|p| {
+                                    anyhow::ensure!(
+                                        p.request() == crate::mcp::store::McpLoadState::Ready,
+                                        "mcp_catalog_unavailable"
+                                    );
+                                    let rows =
                                     capabilities::reduce_composer_mcp_server_picker_rows_response(
                                         pioneer_protocol::McpListResponse {
                                             snapshot_version: 0,
@@ -1265,28 +1382,29 @@ impl ClientCore {
                                         },
                                         "",
                                     );
-                                Ok(CatalogResult::Servers(rows.rows, rows.prefetch_server_ids))
-                            })
-                        }
-                        ComposerCatalogKind::McpTools { server_id } => {
-                            let read = core.read_mcp_details(&work.workspace, server_id);
-                            drop(core);
-                            read.wait_while(current).and_then(|p| {
-                                anyhow::ensure!(
-                                    p.request() == crate::mcp::store::McpLoadState::Ready,
-                                    "mcp_details_unavailable"
-                                );
-                                let response = p
-                                    .details()
-                                    .ok_or_else(|| anyhow::anyhow!("mcp_details_unavailable"))?;
-                                Ok(CatalogResult::Tools(
+                                    Ok(CatalogResult::Servers(rows.rows, rows.prefetch_server_ids))
+                                })
+                            }
+                            ComposerCatalogKind::McpTools { server_id } => {
+                                let read = core.read_mcp_details(&work.workspace, server_id);
+                                drop(core);
+                                read.wait_while(current).and_then(|p| {
+                                    anyhow::ensure!(
+                                        p.request() == crate::mcp::store::McpLoadState::Ready,
+                                        "mcp_details_unavailable"
+                                    );
+                                    let response = p.details().ok_or_else(|| {
+                                        anyhow::anyhow!("mcp_details_unavailable")
+                                    })?;
+                                    Ok(CatalogResult::Tools(
                                     capabilities::reduce_composer_mcp_tool_picker_rows_response(
                                         (**response).clone(),
                                         "",
                                     )
                                     .rows,
                                 ))
-                            })
+                                })
+                            }
                         }
                     }
                     .map_err(|error| format!("{error:#}"));
@@ -1783,6 +1901,126 @@ mod tests {
             &core.composer_catalog_snapshot("a").unwrap()
         ));
     }
+    fn save_target(core: &ClientCore, publication: Option<&str>) {
+        use pioneer_protocol::{
+            gateway_links::{Machine, Space, Status},
+            linked_tasks::{ComposerExecutor, ComposerGateway},
+        };
+        let mut store = core.composer_store.lock().unwrap();
+        let draft = Arc::make_mut(store.drafts.get_mut("a").unwrap());
+        let id = draft.draft_id();
+        let t = &mut draft.targets;
+        t.editing = true;
+        t.gateway = publication.map(|_| "B".to_string());
+        t.workspace = publication.map(String::from);
+        if let Some(workspace) = publication {
+            t.gateways = vec![ComposerGateway {
+                machine: Machine {
+                    id: "B".into(),
+                    name: "Remote".into(),
+                    os: "macos".into(),
+                },
+                status: Status::Online,
+                supported: true,
+                resources: true,
+            }];
+            t.spaces = vec![Space {
+                id: workspace.into(),
+                name: "Project".into(),
+            }];
+            t.executors = vec![ComposerExecutor {
+                identity: AgentIdentityId::new("A12345678901234567890").unwrap(),
+                name: "API".into(),
+                runtime_tools: None,
+                executor: AgentToolExecutorModels {
+                    provider_id: "p".into(),
+                    display_name: "p".into(),
+                    backend: AgentToolBackendKind::Api,
+                    models: vec![],
+                    default_model_id: None,
+                    unavailable_reason: None,
+                },
+            }];
+        }
+        drop(store);
+        core.choose_composer_target("a", id, super::super::target::TargetAction::Save);
+        assert_eq!(
+            core.composer_snapshot("a")
+                .unwrap()
+                .targets
+                .saved
+                .as_ref()
+                .map(|x| x.pair.publication_id.as_str()),
+            publication
+        );
+    }
+
+    #[test]
+    fn confirmed_target_change_retires_selection_picker_and_pending_pages_even_after_return() {
+        let (core, receiver) = fixture();
+        let session = open(&core, ComposerPickerKind::Skills, false);
+        let stale = receiver.try_recv().unwrap();
+        let draft = core.composer_snapshot("a").unwrap();
+        let mut store = core.composer_store.lock().unwrap();
+        let active = Arc::make_mut(store.drafts.get_mut("a").unwrap());
+        active.draft.text = "keep me".into();
+        active.draft.domain.skill_selections = vec![selection('A')];
+        drop(store);
+        save_target(&core, Some("project"));
+        let remote = core.composer_snapshot("a").unwrap();
+        assert!(remote.domain().skill_selections.is_empty());
+        assert_eq!(remote.draft.text, "keep me");
+        assert_eq!(remote.draft_id(), draft.draft_id());
+        assert!(!remote.targets.ready(remote.domain()));
+        assert!(
+            core.composer_catalog_snapshot("a")
+                .unwrap()
+                .session
+                .is_none()
+        );
+        let mut store = core.composer_store.lock().unwrap();
+        Arc::make_mut(store.drafts.get_mut("a").unwrap())
+            .draft
+            .domain
+            .skill_selections = vec![selection('B')];
+        drop(store);
+        save_target(&core, Some("project"));
+        assert_eq!(
+            core.composer_snapshot("a")
+                .unwrap()
+                .domain()
+                .skill_selections,
+            vec![selection('B')]
+        );
+        save_target(&core, Some("test"));
+        assert!(
+            core.composer_snapshot("a")
+                .unwrap()
+                .domain()
+                .skill_selections
+                .is_empty()
+        );
+        save_target(&core, None);
+        let fresh = open(&core, ComposerPickerKind::Skills, false);
+        assert_ne!(session, fresh);
+        assert!(!core.catalog_work_current(&stale));
+        core.complete_composer_catalog(stale, Ok(CatalogResult::Skills(management())));
+        core.composer_catalog_intent(ComposerCatalogIntent::ToggleSkill {
+            identity: session,
+            selection: selection('A'),
+        });
+        let catalog = core.composer_catalog_snapshot("a").unwrap();
+        assert!(catalog.skills.standalone.is_empty());
+        assert_eq!(catalog.session.as_ref().unwrap().identity, fresh);
+        assert!(
+            core.composer_snapshot("a")
+                .unwrap()
+                .domain()
+                .skill_selections
+                .is_empty()
+        );
+    }
+
     #[test]
     fn deferred_selection_is_owned_by_client_and_only_commit_changes_the_draft() {
         let (core, receiver) = fixture();

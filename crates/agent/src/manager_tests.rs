@@ -8724,11 +8724,7 @@ async fn phase_10_prompt_compile_receives_final_visible_tools_not_registered_mem
         .iter()
         .find(|message| message.role == Role::User)
         .expect("prepared user input");
-    assert!(
-        user_input
-            .content
-            .contains("Call request_tools to open a domain.")
-    );
+    assert!(user_input.content.contains("Use request_tools."));
     assert!(
         !prompt.full_system_text.contains("Available memory tools:"),
         "hidden memory tools must not render memory prompt contract"

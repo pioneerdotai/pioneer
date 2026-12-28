@@ -4237,6 +4237,10 @@ pub struct TaskRecoveredNotification {
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskTurnItem {
+    /// Presentation only. A linked child runs on a different Gateway, so the
+    /// parent's actor and local provider catalog cannot identify its executor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_author: Option<crate::TurnAuthorSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked: Option<crate::linked_tasks::LinkedTaskView>,
     pub id: String,
@@ -4275,6 +4279,17 @@ pub struct TaskTurnItem {
     pub started_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl TaskTurnItem {
+    /// A direct human launch is the only linked root. Agent delegation always
+    /// increments depth, so its cards remain in the delegating turn's Work.
+    pub fn is_linked_composer_task(&self) -> bool {
+        self.linked.is_some()
+            && self.depth == 0
+            && self.attachment == TaskAttachmentMode::Detached
+            && self.trigger_kind == TaskTriggerKind::Immediate
+    }
 }
 
 #[cfg(test)]
@@ -4466,6 +4481,7 @@ mod tests {
     #[test]
     fn task_turn_item_round_trips_with_camel_case_fields() {
         let item = TaskTurnItem {
+            execution_author: None,
             linked: None,
             id: "item_1".to_owned(),
             task_id: "task_1".to_owned(),

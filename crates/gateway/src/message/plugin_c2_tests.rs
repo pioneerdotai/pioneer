@@ -157,6 +157,117 @@ fn task_parent_launch(selected: TurnCapability) -> AgentLaunchSelection {
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn linked_resources_resolve_owned_children_at_destination_and_reject_forged_input() {
+    use pioneer_protocol::{PackageKind, linked_tasks::ResourceRequest};
+    let harness = setup_cli_runtime_security_harness(None).await;
+    let root = unique_temp_dir("linked-package-choices");
+    let store = &harness.crud_store;
+    let workspace = &harness.workspace_id;
+    let p = &harness.processor;
+    let (app_id, app_skill, app) =
+        seed_owned_c2_package(store, workspace, &root.join("app"), PackageKind::App).await;
+    let (plugin_id, plugin_skill, plugin) =
+        seed_owned_c2_skill(store, workspace, &root.join("plugin")).await;
+    let mut launch = task_parent_launch(plugin.clone());
+    launch.execution.selected_capabilities.clear();
+    let mut request = ResourceRequest {
+        selected: vec![app.clone(), plugin.clone()],
+        ..Default::default()
+    };
+    let result = p
+        .prepare_resource_request(workspace, &request, &mut launch)
+        .await
+        .unwrap();
+    assert_eq!(result.presentation.len(), 2);
+    assert_eq!(
+        result.presentation[0].label.as_deref(),
+        Some("Authoritative App")
+    );
+    assert_eq!(
+        result.presentation[1].label.as_deref(),
+        Some("authoritative-parent")
+    );
+    assert_eq!(result.execution.len(), 2);
+    assert_eq!(launch.execution.selected_capabilities, result.presentation);
+    for skill in [&app_skill, &plugin_skill] {
+        assert!(launch.execution.skill_ids.contains(skill));
+    }
+    let recovered = p
+        .normalize_task_launch_capabilities(workspace, &launch.execution)
+        .await
+        .unwrap();
+    assert_eq!(recovered.execution, result.execution);
+    // The same mixed selection can also be inherited by an immediate child.
+    // Display metadata must not turn a pinned pack member back into a pack.
+    let mut mixed = recovered.clone();
+    let member_id = SkillId::new("Z".repeat(21)).unwrap();
+    let member = TurnCapability {
+        id: pioneer_protocol::skill_capability_key(&member_id),
+        kind: TurnCapabilityKind::Skill {
+            skill_id: member_id.clone(),
+            pack_id: None,
+        },
+        label: None,
+    };
+    mixed.presentation.push(TurnCapability {
+        kind: TurnCapabilityKind::Skill {
+            skill_id: member_id,
+            pack_id: Some(pioneer_protocol::SkillPackId::new("P".repeat(21)).unwrap()),
+        },
+        ..member.clone()
+    });
+    mixed.execution.push(member.clone());
+    let mut child = launch.clone();
+    super::super::agent_action_tools::pin_immediate_task_capabilities(&mut child, &mixed.execution)
+        .unwrap();
+    child.execution.selected_capabilities = mixed.task_selection();
+    assert_eq!(
+        super::super::agent_action_tools::task_launch_selection_capabilities(&child.execution)
+            .unwrap(),
+        [result.presentation.clone(), vec![member]].concat()
+    );
+    let raw = TurnCapability {
+        id: pioneer_protocol::skill_capability_key(&app_skill),
+        kind: TurnCapabilityKind::Skill {
+            skill_id: app_skill,
+            pack_id: None,
+        },
+        label: None,
+    };
+    for invalid in [
+        vec![raw],
+        vec![app.clone(), app],
+        vec![pioneer_protocol::package_capability(
+            PackageKind::Plugin,
+            &app_id,
+            1,
+        )],
+        vec![pioneer_protocol::package_capability(
+            PackageKind::Plugin,
+            &plugin_id,
+            2,
+        )],
+    ] {
+        request.selected = invalid;
+        assert!(
+            p.check_resource_request(workspace, &request, None)
+                .await
+                .is_err()
+        );
+    }
+    request.selected = vec![plugin];
+    request
+        .installations
+        .insert("mcp-server:workspace:other".into(), "unknown".into());
+    assert!(
+        p.check_resource_request(workspace, &request, None)
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn task_parent_pinning_uses_server_expansion_and_preserves_a_native_ceiling() {
     let harness = setup_cli_runtime_security_harness(None).await;
     let root = unique_temp_dir("c2-task-parent");
@@ -188,6 +299,26 @@ async fn task_parent_pinning_uses_server_expansion_and_preserves_a_native_ceilin
         launch.execution.selected_capabilities[0].label.as_deref(),
         Some("authoritative-parent")
     );
+    use super::super::packages::{PluginAdmission, lock_plugin_selection};
+    let snapshot = normalized.plugin_selection.as_ref().unwrap();
+    let admit = |mode| {
+        lock_plugin_selection(
+            &harness.crud_store,
+            &harness.processor.plugin_mutation_locks,
+            &harness.workspace_id,
+            snapshot,
+            mode,
+        )
+    };
+    let first = admit(PluginAdmission::Task).await.unwrap();
+    assert!(admit(PluginAdmission::Immediate).await.is_err());
+    let mut waiting = Box::pin(admit(PluginAdmission::Task));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    drop(first);
+    let second = waiting.await.unwrap();
+    assert_eq!(second.len(), 1);
+    drop(second);
+
     let restored = harness
         .processor
         .normalize_task_launch_capabilities(&harness.workspace_id, &launch.execution)
@@ -231,6 +362,7 @@ async fn task_parent_pinning_uses_server_expansion_and_preserves_a_native_ceilin
         )
         .await
         .unwrap();
+    assert!(admit(PluginAdmission::Task).await.is_err());
     assert!(
         harness
             .processor

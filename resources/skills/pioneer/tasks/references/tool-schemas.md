@@ -30,9 +30,21 @@ Only call tools visible in the current turn. If a needed task tool is hidden and
 
 If the tool remains unavailable, do not fake the operation.
 
+### Task resources
+
+Use `task_capabilities_list` to read a catalog without creating a task. For the current workspace, pass `{"section":{"kind":"skills"}}`. For a linked workspace, use the identifiers from `task_start_options`.
+
+```json
+{"gatewayId":"GATEWAY_ID","publicationId":"PUBLICATION_ID","section":{"kind":"mcp_servers"},"limit":30}
+```
+
+Use `skills` for skills and packs, `apps` for apps, and `plugins` for plugins. To select individual MCP tools, pass `{"kind":"mcp_tools","server_id":"INSTALLATION_ID"}` as the section using the server reference's `installationId`. Keep the target and search unchanged when following `nextCursor` in `cursor`. Restart the listing if the catalog changes.
+
+Copy each chosen `resources[].reference` unchanged into `launch.capabilities` in `task_create` and retain the same target. Select either an entire server or individual tools. Select a pack or its individual members. Omit `skillIds` and `mcpServerIds` when using references. Immediate children in the same capsule inherit the current selection and can add explicit choices. Other workspaces and scheduled runs use explicit choices. An unavailable installation or changed revision requires a new selection.
+
 ### Task launch catalogs
 
-Both tools are available through the `task` domain when permitted. Use the callable names from the current catalog in CLI runtimes.
+The launch catalogs are available through the `task` domain when permitted. Use the callable names from the current catalog in CLI runtimes.
 
 Call `task_start_options` with `{}` to choose an identity, an exact execution profile, or a destination. It accepts optional `limit` (1–100, default 100) and `cursor`.
 

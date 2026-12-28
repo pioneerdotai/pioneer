@@ -2325,7 +2325,13 @@ impl ClientCore {
         execution: pioneer_protocol::ThreadComposerExecutionMode,
     ) -> crate::timeline::semantic::SemanticTimelineCachePatch {
         self.commit_prepared_thread_turn_for_surface(
-            id, workspace, mode, update, event, execution, true,
+            id,
+            workspace,
+            Some(mode),
+            update,
+            event,
+            execution,
+            true,
         )
     }
 
@@ -2333,7 +2339,7 @@ impl ClientCore {
         &self,
         id: &str,
         workspace: &str,
-        mode: pioneer_protocol::ThreadMode,
+        local_mode: Option<pioneer_protocol::ThreadMode>,
         update: &crate::composer::turn_prepare::PreparedComposerThreadSnapshotUpdate,
         event: crate::conversation::ConversationEvent,
         execution: pioneer_protocol::ThreadComposerExecutionMode,
@@ -2367,20 +2373,28 @@ impl ClientCore {
                 return Default::default();
             }
             if let Some(thread) = coordinator.thread_mut() {
-                if mode != pioneer_protocol::ThreadMode::Message {
-                    thread.context_window = update.selected_context_window;
-                    thread.service_mode = update.selected_service_mode.clone();
-                    thread.context_authority = update.selected_context_authority.clone();
+                if let Some(mode) = local_mode {
+                    if mode != pioneer_protocol::ThreadMode::Message {
+                        thread.context_window = update.selected_context_window;
+                        thread.service_mode = update.selected_service_mode.clone();
+                        thread.context_authority = update.selected_context_authority.clone();
+                    }
+                    crate::turns::start::apply_prepared_turn_to_thread_snapshot(
+                        thread,
+                        mode,
+                        update.selected_model.as_deref(),
+                        update.selected_provider.as_deref(),
+                        update.selected_reasoning_effort.as_deref(),
+                        &update.user_text,
+                        update.updated_at_unix,
+                    );
+                } else {
+                    crate::turns::start::apply_prepared_turn_preview(
+                        thread,
+                        &update.user_text,
+                        update.updated_at_unix,
+                    );
                 }
-                crate::turns::start::apply_prepared_turn_to_thread_snapshot(
-                    thread,
-                    mode,
-                    update.selected_model.as_deref(),
-                    update.selected_provider.as_deref(),
-                    update.selected_reasoning_effort.as_deref(),
-                    &update.user_text,
-                    update.updated_at_unix,
-                );
             }
         }
         self.apply_thread_conversation_event(workspace, event, Some(execution))
@@ -3569,6 +3583,7 @@ mod tests {
     fn composer_anchor() -> TurnItem {
         TurnItem::Task {
             item: TaskTurnItem {
+                execution_author: None,
                 linked: None,
                 id: "task_run_run".into(),
                 task_id: "task".into(),
@@ -21811,8 +21826,11 @@ impl ClientCore {
         }
         drop(registry);
         self.notify_send_readiness();
-        if current && result.is_ok() && hydrate {
-            self.hydrate_thread_subscription_once(request);
+        if current && result.is_ok() {
+            self.refresh_composer_targets(Some(&request.id));
+            if hydrate {
+                self.hydrate_thread_subscription_once(request);
+            }
         }
         if recheck_selection && let Some(selection) = selection {
             self.schedule_thread_subscription(&request.id, &selection.workspace);

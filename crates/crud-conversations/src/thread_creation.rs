@@ -31,6 +31,54 @@ pub async fn lock_and_validate_initial_turn<'a>(
             "new user thread materialization requires turn/started, optional immediate turn/completed, and one or more permission audits"
         );
     };
+    // A detached composer Turn can freeze its visible user message in the
+    // admission batch. Accept only the exact pair produced for this first Turn,
+    // immediately followed by its completion. All audit checks still apply.
+    let tail = match tail {
+        [
+            TurnEventPayload::ItemStarted(open),
+            TurnEventPayload::ItemCompleted(closed),
+            rest @ ..,
+        ] => {
+            let pioneer_protocol::TurnItem::UserMessage {
+                id,
+                text,
+                attachments,
+            } = &open.item
+            else {
+                bail!("first-turn item must be the user's message");
+            };
+            let input = started
+                .input
+                .iter()
+                .map(|part| match part {
+                    pioneer_protocol::UserInput::Text {
+                        text,
+                        text_elements,
+                    } if text_elements.is_empty() => Ok(text.as_str()),
+                    _ => bail!("invalid linked first-turn input"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if started.work_owner != pioneer_protocol::TurnWorkOwner::DetachedTask
+                || started.turn.work_owner != started.work_owner
+                || !matches!(rest.first(), Some(TurnEventPayload::TurnCompleted(_)))
+                || open.workspace_id != started.thread.workspace_id
+                || open.thread_id != started.thread.id
+                || open.turn_id != started.turn.id
+                || open.workspace_id != closed.workspace_id
+                || open.thread_id != closed.thread_id
+                || open.turn_id != closed.turn_id
+                || open.item != closed.item
+                || id != &format!("user_{}", started.turn.id)
+                || *text != input.join("\n")
+                || attachments.is_empty()
+            {
+                bail!("first-turn message differs from the linked composer admission");
+            }
+            rest
+        }
+        _ => tail,
+    };
     let audit_events = match tail.split_first() {
         Some((TurnEventPayload::TurnCompleted(completed), remaining))
             if completed.thread_id == started.thread.id

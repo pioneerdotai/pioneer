@@ -342,7 +342,7 @@ mod tests {
 impl crate::core::ClientCore {
     /// Exact authorized observation on the sending session, outside its retired
     /// Send budget. A denied or failed read is inconclusive.
-    pub(super) fn app_context_turn_receipt(
+    pub(super) fn composer_turn_receipt(
         &self,
         workspace: &str,
         thread: &str,

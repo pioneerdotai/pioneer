@@ -1793,7 +1793,6 @@ pub const TURN_MESSAGE_INPUT_MAX_ITEMS: usize = 128;
 pub const TURN_MESSAGE_MENTION_MAX_COUNT: usize = 64;
 pub const TURN_EXECUTION_INPUT_MAX_ITEMS: usize = 128;
 pub const TURN_EXECUTION_INPUT_MAX_BYTES: usize = 1_048_576;
-pub const TURN_EXECUTION_CAPABILITY_MAX_COUNT: usize = 64;
 pub const TURN_EXECUTION_MENTION_MAX_COUNT: usize = 64;
 pub const TURN_EXECUTION_TEXT_ELEMENT_MAX_COUNT: usize = 4_096;
 pub const TURN_EXECUTION_ATTACHMENT_REFERENCE_MAX_COUNT: usize = 64;
@@ -1806,9 +1805,6 @@ pub const TURN_EXECUTION_REQUEST_MAX_BYTES: usize = 2_097_152;
 pub fn validate_turn_execution_envelope(params: &TurnStartParams) -> Result<(), &'static str> {
     if params.input.len() > TURN_EXECUTION_INPUT_MAX_ITEMS {
         return Err("Turn input exceeds the item limit");
-    }
-    if params.capabilities.len() > TURN_EXECUTION_CAPABILITY_MAX_COUNT {
-        return Err("Turn capabilities exceed the item limit");
     }
     if params.mentioned_principal_ids.len() > TURN_EXECUTION_MENTION_MAX_COUNT {
         return Err("Turn mentions exceed the item limit");

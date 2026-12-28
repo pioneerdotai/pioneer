@@ -269,22 +269,15 @@ pub fn classify_turn_item_row_for_turn(
     turn: &turn::Model,
 ) -> TurnItemProjectionClassification {
     let mut classification = classify_turn_item_row(row);
-    if turn.turn_kind == "task_run"
-        && classification.classification == WorkItemClassification::Task
-        && task_attachment_from_row(row) == Some(TaskAttachmentMode::Detached)
+    if classification.classification == WorkItemClassification::Task
+        && let Ok(TurnItem::Task { item }) =
+            pioneer_crud_conversations::turn_payload::decode_item(row)
+        && (item.is_linked_composer_task()
+            || (turn.turn_kind == "task_run" && item.attachment == TaskAttachmentMode::Detached))
     {
         classification.placement = ProjectionPlacement::TopLevelDetachedTaskRun;
     }
     classification
-}
-
-fn task_attachment_from_row(row: &turn_item::Model) -> Option<TaskAttachmentMode> {
-    let TurnItem::Task { item } =
-        pioneer_crud_conversations::turn_payload::decode_item(row).ok()?
-    else {
-        return None;
-    };
-    Some(item.attachment)
 }
 
 fn parse_turn_item_payload(row: &turn_item::Model) -> std::result::Result<&JsonValue, String> {
@@ -401,8 +394,13 @@ pub fn classify_turn_item_with_db_status(
             WorkItemClassification::Reasoning,
             status,
         ),
-        TurnItem::Task { .. } => {
-            visible_work(item_id, item_type, WorkItemClassification::Task, status)
+        TurnItem::Task { item } => {
+            let mut classification =
+                visible_work(item_id, item_type, WorkItemClassification::Task, status);
+            if item.is_linked_composer_task() {
+                classification.placement = ProjectionPlacement::TopLevelDetachedTaskRun;
+            }
+            classification
         }
         TurnItem::CommandExecution { .. } => visible_work(
             item_id,
@@ -836,6 +834,7 @@ mod tests {
     fn task_item(attachment: TaskAttachmentMode) -> TurnItem {
         TurnItem::Task {
             item: TaskTurnItem {
+                execution_author: None,
                 linked: None,
                 id: "item_1".to_owned(),
                 task_id: "task_1".to_owned(),
@@ -953,6 +952,35 @@ mod tests {
             classify_turn_item_row_for_turn(&detached, &turn_row("conversation")).placement,
             ProjectionPlacement::TurnWork
         );
+    }
+
+    #[test]
+    fn direct_linked_launch_is_a_top_level_card_in_live_and_restored_history() {
+        for (depth, expected) in [
+            (0, ProjectionPlacement::TopLevelDetachedTaskRun),
+            (1, ProjectionPlacement::TurnWork),
+        ] {
+            let mut event = task_item(TaskAttachmentMode::Detached);
+            let TurnItem::Task { item } = &mut event else {
+                unreachable!()
+            };
+            item.depth = depth;
+            item.linked = Some(pioneer_protocol::linked_tasks::LinkedTaskView {
+                reference_id: item.task_id.clone(),
+                gateway_name: "B".into(),
+                run_id: item.run_id.clone(),
+            });
+            let payload = serde_json::to_string(&event).unwrap();
+            let row = turn_item_row("task", Some("completed"), &payload);
+            assert_eq!(
+                classify_turn_item_row_for_turn(&row, &turn_row("conversation")).placement,
+                expected
+            );
+            assert_eq!(
+                classify_turn_item_with_db_status(&event, Some("completed")).placement,
+                expected
+            );
+        }
     }
 
     #[test]

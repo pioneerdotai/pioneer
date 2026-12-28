@@ -44,6 +44,9 @@ use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
+mod resources;
+use resources::{TaskCapabilityQuery, TaskLaunchInput};
+const TASK_CAPABILITIES_TOOL: &str = "task_capabilities_list";
 pub(crate) mod workflows;
 
 const TASK_CREATE_TOOL: &str = "task_create";
@@ -211,7 +214,7 @@ impl GatewayTaskToolProvider {
             {
                 continue;
             }
-            if name == TASK_CREATE_TOOL && !can_create {
+            if matches!(name.as_str(), TASK_CREATE_TOOL | TASK_CAPABILITIES_TOOL) && !can_create {
                 continue;
             }
             if let Some(capabilities) = agent_capabilities.as_ref()
@@ -638,7 +641,7 @@ pub(crate) fn agent_bound_task_tool_visible(
     capabilities: &BTreeSet<AgentToolCapability>,
 ) -> bool {
     match name {
-        TASK_CREATE_TOOL => {
+        TASK_CREATE_TOOL | TASK_CAPABILITIES_TOOL => {
             capabilities.contains(&AgentToolCapability::TaskCreate)
                 || capabilities.contains(&AgentToolCapability::TaskSchedule)
         }
@@ -1257,6 +1260,7 @@ pub(crate) fn task_tool_resource_action(
 ) -> Result<crate::authorization::ResourceAction, ToolError> {
     use crate::authorization::ResourceAction;
     Ok(match name {
+        TASK_CAPABILITIES_TOOL => ResourceAction::ThreadRead,
         TASK_CREATE_TOOL => ResourceAction::TaskCreate,
         TASK_GET_TOOL | TASK_LIST_TOOL | TASK_WAIT_TOOL | TASK_RESULT_TOOL => {
             ResourceAction::TaskRead
@@ -1398,7 +1402,7 @@ impl TaskToolHandler {
         .map_err(|error| {
             ToolError::execution_failed(format!("parent Turn capabilities are invalid: {error:#}"))
         })?;
-        let requested = crate::message::agent_action_tools::launch_selection_capabilities(
+        let requested = crate::message::agent_action_tools::task_launch_selection_capabilities(
             &agent_launch.execution,
         )
         .map_err(|error| {
@@ -1406,7 +1410,12 @@ impl TaskToolHandler {
                 "invalid child Agent launch capabilities: {error:#}"
             ))
         })?;
-        capabilities = merge_task_capabilities(capabilities, requested);
+        let expanded = self
+            .processor
+            .normalize_task_launch_capabilities(&self.context.workspace_id, &agent_launch.execution)
+            .await
+            .map_err(|_| ToolError::invalid_arguments("Unavailable task selection"))?;
+        capabilities = merge_task_capabilities(capabilities, expanded.execution);
         let ceiling = capabilities
             .iter()
             .map(|cap| cap.id.clone())
@@ -1424,20 +1433,30 @@ impl TaskToolHandler {
                     "parent plugin selection unavailable: {error:#}"
                 ))
             })?;
-        if presentation.len() > pioneer_protocol::TURN_EXECUTION_CAPABILITY_MAX_COUNT {
-            return Err(ToolError::invalid_arguments(
-                "immediate Task capabilities exceed the Turn limit",
-            ));
+        let mut presentation = presentation;
+        if expanded.plugin_selection.is_some() {
+            presentation.retain(|cap| !expanded.plugin_capability_ids.contains(&cap.id));
+            if requested.iter().any(|cap| {
+                presentation
+                    .iter()
+                    .any(|old| old.id == cap.id && old.kind != cap.kind)
+            }) {
+                return Err(ToolError::invalid_arguments(
+                    "Conflicting inherited package revisions",
+                ));
+            }
+            presentation = merge_task_capabilities(presentation, requested);
         }
         self.processor
-            .normalize_turn_skill_capabilities(
+            .normalize_selected_turn_capabilities(
                 self.context.workspace_id.as_str(),
                 presentation.as_slice(),
             )
             .await
             .map(|mut normalized| {
                 normalized.execution.retain(|cap| ceiling.contains(&cap.id));
-                (normalized.execution, normalized.presentation)
+                let selection = normalized.task_selection();
+                (normalized.execution, selection)
             })
             .map_err(|error| {
                 ToolError::invalid_arguments(format!(
@@ -1466,6 +1485,7 @@ impl TaskToolHandler {
             return Err(task_tool_authorization_error());
         }
         match invocation.tool_name.as_str() {
+            TASK_CAPABILITIES_TOOL => task_tool_future(self.resources_list(invocation)).await,
             TASK_CREATE_TOOL => {
                 task_tool_future(self.handle_create(invocation, &authorization)).await
             }
@@ -2102,12 +2122,19 @@ impl TaskToolHandler {
                 "Linked tasks return to this conversation and cannot specify another destination",
             ));
         }
+        let resources = input
+            .launch
+            .as_ref()
+            .map(|l| l.resources(Some(&target)))
+            .transpose()?
+            .unwrap_or_default();
         let launch = input
             .launch
             .clone()
             .ok_or_else(|| {
                 ToolError::invalid_arguments("Select an identity and model from the linked catalog")
             })?
+            .selection
             .into_server_selection();
         let AgentIdentitySelection::Exact {
             agent_identity_id: _,
@@ -2248,9 +2275,17 @@ impl TaskToolHandler {
             }
         }
         params.launch = Some(launch);
-        let fingerprint = hex::encode(Sha256::digest(
+        let mut hash = Sha256::new();
+        if !resources.is_empty() {
+            hash.update(
+                serde_json::to_vec(&resources)
+                    .map_err(|_| ToolError::internal("Invalid selection"))?,
+            );
+        }
+        hash.update(
             serde_json::to_vec(&params).map_err(|_| ToolError::internal("Cannot encode task"))?,
-        ));
+        );
+        let fingerprint = hex::encode(hash.finalize());
         let draft = pioneer_crud::LinkedTaskReference {
             id: pioneer_crud::canonical_agent_id('K', &request_id),
             pairing: peer.pairing.clone(),
@@ -2297,7 +2332,10 @@ impl TaskToolHandler {
                 return Ok(function_output(linked_create_output(&previous, &item)));
             }
         }
-        if !peer.tasks || (attached && peer.attached == 0) {
+        if !peer.tasks
+            || (!resources.is_empty() && !peer.resources)
+            || (attached && peer.attached == 0)
+        {
             return Err(ToolError::execution_failed(
                 "Gateway is offline or does not support the requested assignment mode",
             ));
@@ -2343,22 +2381,7 @@ impl TaskToolHandler {
             )
             .await
             .map_err(task_runtime_tool_error)?;
-        // Only carry the selected conversation text and tool exchanges. Runtime
-        // replay state, inline files and app-specific context stay at the source.
-        let context = history
-            .messages
-            .into_iter()
-            .map(|mut message| {
-                message
-                    .content_parts
-                    .retain(|p| matches!(p, pioneer_provider::MessageContentPart::Text { .. }));
-                message.provenance = None;
-                message.application_context = None;
-                message.provider_replay_state = None;
-                message.reasoning_content = None;
-                serde_json::to_value(message)
-            })
-            .collect::<serde_json::Result<Vec<_>>>()
+        let context = linked_history(history.messages)
             .map_err(|_| ToolError::internal("Cannot encode Task context"))?;
         let source_permissions = store
             .get_turn_execution_security_snapshot(&self.context.turn_id)
@@ -2375,8 +2398,10 @@ impl TaskToolHandler {
         params.created_by_turn_id = None;
         params.delivery_policy = None;
         let launch = TaskLaunch {
-            creator,
-            creator_graph_root,
+            resources,
+            creator: Some(creator),
+            composer: None,
+            creator_graph_root: Some(creator_graph_root),
             params,
             source_depth,
             context,
@@ -2475,7 +2500,9 @@ impl TaskToolHandler {
         let api_create_receipt =
             !self.cli_replay && input.supports_api_create_receipt(trigger_kind);
         let inherits_launch = input.launch.is_none();
-        let requested_launch = input.launch.clone().unwrap_or_default();
+        let requested = input.launch.clone().unwrap_or_default();
+        let resources = requested.resources(None)?;
+        let requested_launch = requested.selection;
         let template_fingerprint = {
             let canonical = serde_json::to_vec(&input).map_err(|error| {
                 ToolError::internal(format!("failed to fingerprint task_create: {error}"))
@@ -2544,7 +2571,24 @@ impl TaskToolHandler {
                 &invocation.call_id,
             )
             .await?;
-        let server_launch = requested_launch.clone().into_server_selection();
+        let mut requested_launch = requested_launch;
+        let mut server_launch = requested_launch.clone().into_server_selection();
+        if !resources.is_empty() {
+            self.processor
+                .prepare_resource_request(
+                    &self.context.workspace_id,
+                    &resources,
+                    &mut server_launch,
+                )
+                .await
+                .map_err(|_| {
+                    ToolError::invalid_arguments("Task resources changed or unavailable")
+                })?;
+            // The action adapter authorizes the same native grant that is persisted.
+            requested_launch.skill_ids = server_launch.execution.skill_ids.clone();
+            requested_launch.mcp_server_ids = server_launch.execution.mcp_server_ids.clone();
+        }
+
         let mut params = self.create_params(input, authorization).await?;
         let agent_binding = self
             .processor
@@ -4629,7 +4673,8 @@ struct TaskCreateToolInput {
     /// current Turn's selected capabilities. Empty lists keep that inheritance.
     /// Set useDefaultReasoning=true to use the model's native default instead
     /// of inheriting effort; this cannot be combined with reasoning.
-    launch: Option<AgentToolLaunchSelection>,
+    #[schemars(with = "Option<AgentToolLaunchSelection>")]
+    launch: Option<TaskLaunchInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Omit for an immediate attached subagent. Use this object directly; do not wrap it in spec, schedule, or triggerInput. For daily scheduled work choose the cron trigger kind and fill its leaf fields. For incoming HTTP POST choose trigger kind external and source webhook; creation waits for requests and returns webhookUrl/webhookScope.
     trigger: Option<TaskTriggerToolInput>,
@@ -5479,6 +5524,7 @@ impl TaskResumeToolInput {
 
 pub(crate) fn task_tool_specs() -> Vec<ConfiguredToolSpec> {
     vec![
+        task_tool_spec(TASK_CAPABILITIES_TOOL,"List available task resources. Use gatewayId and publicationId together for a linked workspace. Copy returned references into task_create launch.capabilities. Select an MCP server or individual tools.",tool_input_schema::<TaskCapabilityQuery>(),safe_read_recovery()),
         task_tool_spec(
             TASK_CREATE_TOOL,
             "Create a durable task or attached subagent for delegation. threads_turn_start starts a thread turn without creating a task. Use task_start_options for an explicit identity, exact launch profile, or destination. To run on a linked machine, use linkedGateways and its publication, then task_identity_models_list. Pass gatewayId, publicationId and an explicit launch identity and model from that catalog. Immediate linked work is attached by default. Use task_wait and integrate the result before answering. Use background=true for independent work or task_detach to continue an active child in the background. Omit deliveryPolicy and targetOptionId. Use task_identity_models_list for an explicit provider/model pair and its reasoning options. Inherited launch needs no lookup. Use existing fields: goal is the short objective, instructions is the self-contained future-run prompt, inputText/input is task data, and outputInstructions is the final result format. For ordinary immediate attached subagents omit trigger and background. The runtime carries the current Turn's selected Skills and MCP into immediate subagents in the same capsule, including background subagents; launch selections add to that set. When the user explicitly asks to run immediate work in the background, omit trigger and set background=true; this creates detached work, returns immediately without task_wait, keeps running after the parent turn, and defaults to automatic completion with origin_thread delivery. requireReview defaults to false for every task type and attachment. Set requireReview=true when each run result needs explicit acceptance or same-worker revision, including scheduled, interval, cron and webhook runs; enabled review has no timeout acceptance. Reviewed tasks can revise without a cap by default; maxRevisionRounds accepts a finite number or null for unlimited. An explicit site default can supply a cap when omitted. For reviewed background, the default delivery is none; an explicit permitted deliveryPolicy takes precedence. Review-required work remains observable through task_get/task_result; its delivery policy also governs terminal errors. For incoming HTTP POST requests, choose trigger kind external and source webhook; creation returns webhookUrl and webhookScope, waits without launching an agent, and each POST creates its own run. Use the full returned URL; authorized task_get retrieves its current address later. For scheduled, interval, cron, and webhook work, instructions and outputInstructions are required; instructions must tell the future agent to use currently available tools/skills/MCP/built-ins by capability and fail clearly if required capability or data is unavailable. For scheduled work use trigger directly, choose the trigger kind, and fill trigger leaf fields such as cronExpr and timezone. Do not wrap trigger in spec. Parent/root/depth context is derived by runtime and must not be supplied.",
@@ -5623,6 +5669,11 @@ fn safe_mutation_recovery() -> ToolRecoveryMetadata {
 
 /// Preserve the model-facing schemas installed before linked task dispatch.
 pub(crate) fn restore_pre_linked_task_catalog(spec: &mut ToolSpec) {
+    // A catalog predating links must also predate launch.capabilities and
+    // all of the definitions reachable only through that property.
+    if spec.name == TASK_CREATE_TOOL {
+        spec.parameters = pre_resource_task_create_schema();
+    }
     spec.parameters["$defs"]["TaskDeliveryMode"]["enum"]
         .as_array_mut()
         .expect("Task delivery modes")
@@ -5732,8 +5783,23 @@ pub(crate) fn restore_legacy_task_result_catalog(spec: &mut ToolSpec) {
         json!("Opaque continuation cursor returned by a previous task_result call.");
 }
 
-fn task_create_schema() -> JsonValue {
+pub(crate) fn pre_resource_task_create_schema() -> JsonValue {
     task_metadata_tool_input_schema::<TaskCreateToolInput>()
+}
+
+fn task_create_schema() -> JsonValue {
+    let mut schema = pre_resource_task_create_schema();
+    let mut references = tool_input_schema::<Vec<resources::TaskResourceRef>>();
+    if let Some(definitions) = references.as_object_mut().and_then(|s| s.remove("$defs")) {
+        for (k, v) in definitions.as_object().expect("resource definitions") {
+            schema["$defs"][k] = v.clone();
+        }
+    }
+    references["description"] = json!(
+        "References returned by task_capabilities_list for this target. Do not combine with skillIds or mcpServerIds."
+    );
+    schema["$defs"]["AgentToolLaunchSelection"]["properties"]["capabilities"] = references;
+    schema
 }
 
 fn task_wait_schema() -> JsonValue {
@@ -5852,6 +5918,7 @@ where
 
 fn task_tool_schema_for_name(tool_name: &str) -> JsonValue {
     match tool_name {
+        TASK_CAPABILITIES_TOOL => tool_input_schema::<TaskCapabilityQuery>(),
         TASK_CREATE_TOOL => task_create_schema(),
         TASK_WAIT_TOOL => task_wait_schema(),
         TASK_RESULT_TOOL => task_result_schema(),
@@ -7497,6 +7564,7 @@ pub(crate) async fn task_turn_item_from_context(
         (progress_preview, error_preview(error))
     };
     Ok(TaskTurnItem {
+        execution_author: None,
         linked: None,
         id: item_id,
         task_id: task.id.clone(),
@@ -9325,6 +9393,7 @@ mod tests {
 
     fn sample_task_turn_item() -> TaskTurnItem {
         TaskTurnItem {
+            execution_author: None,
             linked: None,
             id: "task_task_1234567890123456".to_owned(),
             task_id: "task_1234567890123456".to_owned(),
@@ -10371,4 +10440,24 @@ mod tests {
             assert_eq!(owner_id.as_deref(), expected_owner, "{expect_message}");
         }
     }
+}
+
+pub(crate) fn linked_history(
+    messages: Vec<pioneer_provider::ChatMessage>,
+) -> serde_json::Result<Vec<serde_json::Value>> {
+    // Only carry the selected conversation text and tool exchanges. Runtime
+    // replay state, inline files and app-specific context stay at the source.
+    messages
+        .into_iter()
+        .map(|mut message| {
+            message
+                .content_parts
+                .retain(|p| matches!(p, pioneer_provider::MessageContentPart::Text { .. }));
+            message.provenance = None;
+            message.application_context = None;
+            message.provider_replay_state = None;
+            message.reasoning_content = None;
+            serde_json::to_value(message)
+        })
+        .collect::<serde_json::Result<Vec<_>>>()
 }

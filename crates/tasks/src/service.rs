@@ -2479,6 +2479,8 @@ impl TaskService {
             "linked delivery requires a linked origin"
         );
         if let Some(origin) = &context.linked_origin {
+            let admitted: pioneer_protocol::linked_tasks::TaskLaunch =
+                serde_json::from_str(&origin.admission)?;
             anyhow::ensure!(
                 context.execution_admission.is_none()
                     && params.workspace_id == origin.workspace_id
@@ -2489,7 +2491,11 @@ impl TaskService {
                     && params.created_by_turn_id.is_none()
                     && params.metadata.is_none()
                     && crate::valid_linked_lifecycle(&params)
-                    && context.creator_presentation_snapshot.is_some()
+                    && admitted.valid_source()
+                    && context.creator_presentation_snapshot == admitted.creator
+                    && context.actor_id.as_deref() == Some(admitted.creator_id().as_str())
+                    && context.creator_work_graph_root_execution_id
+                        == admitted.creator_graph_root.map(|id| id.to_string())
                     && context.conversation_snapshot.is_none(),
                 "invalid linked execution origin"
             );
@@ -2580,8 +2586,7 @@ impl TaskService {
             let launch: pioneer_protocol::linked_tasks::TaskLaunch =
                 serde_json::from_str(&origin.admission)?;
             parent.depth = launch
-                .source_depth
-                .checked_add(1)
+                .execution_depth()
                 .context("linked task depth overflow")?;
         }
         let PreparedTaskContract {

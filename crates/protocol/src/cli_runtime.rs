@@ -34,6 +34,12 @@ pub struct RuntimeSummary {
     pub recent_stderr: Vec<String>,
 }
 
+impl RuntimeSummary {
+    pub fn visible_in_model_selector(&self) -> bool {
+        self.enabled && self.capabilities.supports_threads && self.capabilities.supports_model_list
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RuntimeStatus {

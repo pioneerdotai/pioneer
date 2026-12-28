@@ -11,6 +11,7 @@ pub mod reconciliation;
 pub mod skill_selection;
 pub mod state_machine;
 pub mod store;
+pub mod target;
 pub mod turn_prepare;
 pub mod workflow;
 
