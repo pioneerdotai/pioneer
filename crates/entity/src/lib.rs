@@ -126,6 +126,7 @@ pub mod patch_snapshot_scan_reference;
 pub mod plugin_default_prompt;
 pub mod plugin_installation;
 pub mod plugin_keyword;
+pub mod portable_payload_dictionary;
 pub mod portable_payload_part;
 pub mod portable_payload_value;
 pub mod principal_avatar;

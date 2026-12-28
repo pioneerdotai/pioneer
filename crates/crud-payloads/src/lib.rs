@@ -1,7 +1,12 @@
 //! Physical encoding of portable UTF-8 payloads.
 
+pub mod dictionary;
 pub mod json_projection;
+pub mod maintenance;
+pub mod observation;
 pub mod storage;
+
+pub use dictionary::Family;
 
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -10,7 +15,7 @@ pub const BLOCK_BYTES: usize = 64 * 1024;
 const ZSTD_LEVEL: i32 = 3;
 
 // PostgreSQL keeps these discriminants in a separate SMALLINT column. Raw
-// bytes are written unchanged. A Zstd body is a single dictionary-free frame.
+// bytes are written unchanged. A single Zstd frame can name an immutable dictionary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i16)]
 pub enum Encoding {
@@ -39,11 +44,32 @@ pub struct Frame {
     pub sha256: [u8; 32],
 }
 
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("encoding", &self.encoding)
+            .field("original_bytes", &self.original_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Frame {
     pub fn encode(text: &str) -> Result<Self> {
+        Self::encode_inner(text, None)
+    }
+
+    pub fn encode_for(family: Family, text: &str) -> Result<Self> {
+        Self::encode_inner(text, dictionary::compress(family, text.as_bytes())?)
+    }
+
+    fn encode_inner(text: &str, compressed: Option<Vec<u8>>) -> Result<Self> {
         let original = text.as_bytes();
-        let compressed =
-            zstd::bulk::compress(original, ZSTD_LEVEL).context("compress portable payload")?;
+        let compressed = match compressed {
+            Some(bytes) => bytes,
+            None => {
+                zstd::bulk::compress(original, ZSTD_LEVEL).context("compress portable payload")?
+            }
+        };
         // Reserve the codec field's two service bytes when testing the gain.
         let (encoding, bytes) = if compressed.len().saturating_add(2) < original.len() {
             (Encoding::Zstd, compressed)
@@ -90,10 +116,6 @@ impl Frame {
                     declared_size == Some(expected_size),
                     "portable payload frame length mismatch"
                 );
-                ensure!(
-                    zstd::zstd_safe::get_dict_id_from_frame(&self.bytes).is_none(),
-                    "portable payload frame requires a dictionary"
-                );
                 // A single-segment window already equals the declared length.
                 // Otherwise the window descriptor can request a larger window.
                 if self.bytes[4] & 0x20 == 0 {
@@ -105,8 +127,11 @@ impl Frame {
                         "portable payload Zstd window exceeds its original length"
                     );
                 }
-                zstd::bulk::decompress(&self.bytes, self.original_bytes)
-                    .context("decompress portable payload")?
+                match dictionary::frame_id(&self.bytes) {
+                    Some(id) => dictionary::decompress(id, &self.bytes, self.original_bytes)?,
+                    None => zstd::bulk::decompress(&self.bytes, self.original_bytes)
+                        .context("decompress portable payload")?,
+                }
             }
         };
         ensure!(
@@ -145,7 +170,7 @@ impl BlockPayload {
     /// block starts and ends at a UTF-8 boundary.
     pub fn encode(text: &str) -> Result<Self> {
         if text.len() <= BLOCK_BYTES {
-            return Frame::encode(text).map(Self::Single);
+            return Frame::encode_for(Family::Value, text).map(Self::Single);
         }
         let mut blocks = Vec::new();
         let mut byte_offset = 0;

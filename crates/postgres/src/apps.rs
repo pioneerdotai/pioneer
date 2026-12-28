@@ -21,12 +21,16 @@ pub struct AppDatabases {
 }
 
 impl BundledPostgres {
-    pub fn app_databases(&self, gateway_pool_size: u32) -> AppDatabases {
+    pub fn app_databases(&self, gateway_pool_size: u32, index_maintenance: bool) -> AppDatabases {
         AppDatabases {
             port: self.port,
             admission: tokio::sync::Mutex::new(()),
             secret: self.cluster.password.clone(),
-            reserve: gateway_pool_size.max(4).saturating_mul(2).saturating_add(6),
+            // Two application pools, six operational slots, one optional maintenance slot.
+            reserve: gateway_pool_size
+                .max(4)
+                .saturating_mul(2)
+                .saturating_add(6 + u32::from(index_maintenance)),
         }
     }
 }
@@ -110,7 +114,9 @@ mod bundled_tests {
         let server = BundledPostgres::launch(runtime, cluster).await?;
         let result = async {
             server.prepare().await?;
-            let apps = server.app_databases(4);
+            let apps = server.app_databases(4, true);
+            assert_eq!(apps.reserve, 15);
+            assert_eq!(server.app_databases(4, false).reserve, 14);
             apps.recover().await?;
             let a = format!("pa_{}", "a".repeat(32));
             let b = format!("pa_{}", "b".repeat(32));

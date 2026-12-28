@@ -124,6 +124,7 @@ pub use super::patch_snapshot_scan_reference::Entity as PatchSnapshotScanReferen
 pub use super::plugin_default_prompt::Entity as PluginDefaultPrompt;
 pub use super::plugin_installation::Entity as PluginInstallation;
 pub use super::plugin_keyword::Entity as PluginKeyword;
+pub use super::portable_payload_dictionary::Entity as PortablePayloadDictionary;
 pub use super::portable_payload_part::Entity as PortablePayloadPart;
 pub use super::portable_payload_value::Entity as PortablePayloadValue;
 pub use super::principal_avatar::Entity as PrincipalAvatar;

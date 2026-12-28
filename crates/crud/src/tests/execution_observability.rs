@@ -76,9 +76,12 @@ async fn retained_tool_size_commits_with_source_and_survives_source_cleanup() {
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
-    let fact: serde_json::Value = serde_json::from_str(&rows[0].facts_json).unwrap();
+    let row = rows.into_iter().next().unwrap();
+    assert!(row.facts_body.is_some());
+    let row = pioneer_crud_payloads::observation::hydrate(row).unwrap();
+    let fact: serde_json::Value = serde_json::from_str(&row.facts_json).unwrap();
     assert_eq!(fact["retained_source_serialized_bytes"], payload.len());
     assert_eq!(fact["source_item_id"], "tool1");
-    assert!(!rows[0].facts_json.contains("not in facts"));
-    assert!(!rows[0].facts_json.contains("source 日本語"));
+    assert!(!row.facts_json.contains("not in facts"));
+    assert!(!row.facts_json.contains("source 日本語"));
 }

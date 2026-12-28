@@ -814,6 +814,12 @@ mod tests {
             statement_route("-- leading comment\nSELECT 'delete is data'"),
             StatementRoute::Read
         );
+        assert_eq!(
+            statement_route(
+                r#"SELECT CAST("xmin" AS "text"), "pg_column_size"("facts_json") FROM "execution_observation" LIMIT $1"#
+            ),
+            StatementRoute::Read
+        );
         assert_eq!(statement_route("EXPLAIN SELECT 1"), StatementRoute::Read);
     }
 

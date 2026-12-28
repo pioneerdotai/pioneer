@@ -2956,11 +2956,18 @@ impl DevelopmentDatabaseUrl {
     }
 }
 
+const fn default_index_maintenance() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct GatewayDatabaseConfig {
     #[serde(default)]
     pub development_url: Option<DevelopmentDatabaseUrl>,
-    /// Requested connection capacity per PostgreSQL pool.
+    /// Physical index maintenance only runs on the bundled Gateway database.
+    #[serde(default = "default_index_maintenance")]
+    pub index_maintenance: bool,
+    /// Requested connection capacity per application pool.
     pub max_connections: u32,
     pub connect_timeout_ms: u64,
     pub acquire_timeout_ms: u64,
@@ -4934,6 +4941,20 @@ recovery_grace_secs = 1801
         assert!(config.proactive_writes_model.is_thread_model());
         assert!(!config.debug_trace_enabled);
         assert!(!config.strict_diagnostics_enabled);
+    }
+
+    #[test]
+    fn bundled_index_maintenance_defaults_on_and_can_be_disabled() {
+        let legacy = r#"
+            max_connections = 4
+            connect_timeout_ms = 2000
+            acquire_timeout_ms = 3000
+            idle_timeout_ms = 30000
+            sqlx_logging = false
+        "#;
+        let parse = |text| toml::from_str::<super::GatewayDatabaseConfig>(text).unwrap();
+        assert!(parse(legacy).index_maintenance);
+        assert!(!parse(&format!("{legacy}index_maintenance = false")).index_maintenance);
     }
 
     #[test]

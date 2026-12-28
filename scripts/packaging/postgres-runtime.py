@@ -22,7 +22,8 @@ SOURCES = {
     ),
 }
 PROGRAMS = ("postgres", "initdb", "pg_ctl", "psql")
-EXTENSIONS = ("pg_trgm", "unaccent", "ltree", "hstore", "citext")
+EXTENSIONS = ("pg_trgm", "unaccent", "ltree", "hstore", "citext", "pgstattuple")
+MODULES = ("vector", "pgstattuple")
 BUILD = runpy.run_path(str(Path(__file__).with_name("runtime-build.py")))
 
 
@@ -123,6 +124,8 @@ def required_files(target):
         *executables(target),
         Path("share/extension/vector.control"),
         Path(f"share/extension/vector--{VECTOR_VERSION}.sql"),
+        Path("share/extension/pgstattuple--1.4.sql"),
+        Path("share/extension/pgstattuple--1.4--1.5.sql"),
         Path("share/postgres.bki"),
         Path("LICENSE.postgresql"),
         Path("LICENSE.pgvector"),
@@ -130,12 +133,12 @@ def required_files(target):
     ]
 
 
-def vector_modules(target):
+def module_paths(target, name):
     if "windows" in target:
-        return ["lib/vector.dll"]
+        return [f"lib/{name}.dll"]
     if "apple-darwin" in target:
-        return ["lib/vector.dylib", "lib/vector.so"]
-    return ["lib/vector.so"]
+        return [f"lib/{name}.dylib", f"lib/{name}.so"]
+    return [f"lib/{name}.so"]
 
 
 def validate(target, root):
@@ -151,10 +154,12 @@ def validate(target, root):
     for path in required_files(target):
         if not (root / path).is_file():
             raise ValueError(f"Missing bundled PostgreSQL input: {path}")
-    module = next((root / name for name in vector_modules(target) if (root / name).is_file()), None)
-    if module is None:
-        raise ValueError("Missing pgvector module")
-    for path in [module, *(root / path for path in programs)]:
+    for name in MODULES:
+        module = next((path for path in module_paths(target, name) if (root / path).is_file()), None)
+        if module is None:
+            raise ValueError(f"Missing {name} module")
+        BUILD["architecture"](root / module, BUILD["server_target"](target))
+    for path in (root / path for path in programs):
         BUILD["architecture"](path, BUILD["server_target"](target))
 
 
@@ -162,7 +167,10 @@ def validate_archive(target, archive):
     prefix = "runtime/postgres/"
     members = set(archive.namelist())
     missing = {prefix + path.as_posix() for path in required_files(target)} - members
-    if missing or not any(prefix + module in members for module in vector_modules(target)):
+    for name in MODULES:
+        if not any(prefix + path in members for path in module_paths(target, name)):
+            missing.add(f"{name} module")
+    if missing:
         raise ValueError(f"Incomplete PostgreSQL runtime in {archive.filename}: {sorted(missing)}")
 
 

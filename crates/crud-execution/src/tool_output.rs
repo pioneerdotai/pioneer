@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use pioneer_crud_payloads::Frame;
+use pioneer_crud_payloads::{Family, Frame};
 use pioneer_entity::{thread, tool_output_chunk as chunk, turn};
 use pioneer_protocol::{ItemDeltaNotification, ItemDeltaStream};
 use sea_orm::sea_query::{Expr, ExprTrait};
@@ -90,7 +90,7 @@ pub async fn record<D: TransactionTrait>(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
-    let text = Frame::encode(&notification.delta)?;
+    let text = Frame::encode_for(Family::Tool, &notification.delta)?;
     let row = chunk::ActiveModel {
         id: Set(id.into()),
         turn_id: Set(notification.turn_id.clone()),
