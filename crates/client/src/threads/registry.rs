@@ -9751,6 +9751,7 @@ mod tests {
                 action: request.action.clone(),
                 reconciliation: None,
                 work_items: WorkItemsContinuation::default(),
+                work_page_retry: None,
             };
             let mut history = reconciliation_history();
             history.push(reconciliation_result(140));
@@ -11514,6 +11515,8 @@ mod tests {
         enum Scenario {
             Unchanged,
             Conflict,
+            Streaming,
+            Repeated,
             Matching,
             Superseded,
         }
@@ -11533,6 +11536,17 @@ mod tests {
                 let call = self.calls.get() + 1;
                 self.calls.set(call);
                 assert!(call <= 2, "no automatic reread loop");
+                if call == 2 {
+                    let semantic = self.core.thread_semantic_snapshot("a");
+                    let range = semantic.thread("a").unwrap().work_range("turn").unwrap();
+                    assert!(!range.has_loaded_page);
+                    assert!(matches!(
+                        range.initial_request_status,
+                        crate::timeline::semantic::TimelineRequestStatus::Loading { .. }
+                    ));
+                    assert!(matches!(&range.ordered_items().next().unwrap().item,
+                        TurnItem::AgentMessage { text, .. } if text == "AB"));
+                }
                 let mut prepared = self.page.clone();
                 if call == 1 && !matches!(self.scenario, Scenario::Unchanged) {
                     if matches!(self.scenario, Scenario::Matching) {
@@ -11565,7 +11579,11 @@ mod tests {
                                 removed_work_item_ids: vec![],
                             });
                     }
-                } else if call == 2 {
+                } else if call == 2 && !matches!(self.scenario, Scenario::Repeated) {
+                    if matches!(self.scenario, Scenario::Streaming) {
+                        self.core
+                            .apply_thread_conversation_event("ws", work_delta("C"), None);
+                    }
                     let TurnItem::AgentMessage { text, .. } = &mut prepared.items[0].item else {
                         panic!()
                     };
@@ -11583,10 +11601,15 @@ mod tests {
             for scenario in [
                 Scenario::Unchanged,
                 Scenario::Conflict,
+                Scenario::Streaming,
+                Scenario::Repeated,
                 Scenario::Matching,
                 Scenario::Superseded,
             ] {
-                let collide = matches!(scenario, Scenario::Conflict);
+                let collide = matches!(
+                    scenario,
+                    Scenario::Conflict | Scenario::Streaming | Scenario::Repeated
+                );
                 let core = core();
                 core.upsert_thread(thread("a", "ws"));
                 core.apply_thread_timeline_page(
@@ -11619,6 +11642,11 @@ mod tests {
                 canonical.source_updated_at_unix_micros = 1;
                 canonical.metadata = None;
                 page.items.push(canonical);
+                let mut neighbor = run_action();
+                neighbor.turn_id = "turn".into();
+                neighbor.work_item_id = "turn:turn:work:action".into();
+                neighbor.source_sequence = 1;
+                page.items.push(neighbor);
                 let (sender, receiver) = crate::threads::history_scheduler::channel();
 
                 *core.thread_request_sender.lock().unwrap() = Some(sender);
@@ -11634,10 +11662,7 @@ mod tests {
                     else {
                         panic!()
                     };
-                    assert_eq!(
-                        core.fetch_turn_work_page(&transport, params).is_err(),
-                        collide
-                    );
+                    core.fetch_turn_work_page(&transport, params).unwrap();
                 } else {
                     let request = core
                         .begin_thread_semantic_request(initial_work_action())
@@ -11646,41 +11671,8 @@ mod tests {
                     complete_semantic_operation(&core, &transport, request);
                 }
                 core.materialize_demanded_timelines();
-                assert_eq!(transport.calls.get(), 1);
-                assert!(core.thread_semantic_in_flight("a").is_empty());
+                assert_eq!(transport.calls.get(), if collide { 2 } else { 1 });
                 assert_eq!(receiver.try_iter().count(), 0);
-                if collide {
-                    let semantic = core.thread_semantic_snapshot("a");
-                    let range = semantic.thread("a").unwrap().work_range("turn").unwrap();
-                    assert!(!range.has_loaded_page);
-                    assert_eq!(range.items_by_id.len(), 1);
-                    assert_eq!(range.ordered_item_ids.len(), 1);
-                    assert!(matches!(&range.ordered_items().next().unwrap().item,
-                        TurnItem::AgentMessage { text, .. } if text == "AB"));
-                    let public = core
-                        .thread_presentation_snapshot("a")
-                        .unwrap()
-                        .timeline()
-                        .serialized_header();
-                    assert!(
-                        public["status"]["Failed"]["message"]
-                            .as_str()
-                            .unwrap()
-                            .contains("Work history changed")
-                    );
-                    let retry = retry_initial_work(&core);
-                    core.schedule_planned_timeline_request(retry.pages[0].clone())
-                        .expect("timeline retry is admitted");
-                    let ThreadControllerRequest::Semantic(request) =
-                        receiver.try_recv().unwrap().value
-                    else {
-                        panic!()
-                    };
-                    complete_semantic_operation(&core, &transport, request);
-                    core.materialize_demanded_timelines();
-                    assert_eq!(receiver.try_iter().count(), 0);
-                    assert_eq!(transport.calls.get(), 2);
-                }
                 let semantic = core.thread_semantic_snapshot("a");
                 let range = semantic.thread("a").unwrap().work_range("turn").unwrap();
                 assert!(range.has_loaded_page);
@@ -11688,18 +11680,24 @@ mod tests {
                     range.initial_request_status,
                     crate::timeline::semantic::TimelineRequestStatus::Ready
                 );
-                assert_eq!(range.items_by_id.len(), 1);
-                assert_eq!(range.ordered_item_ids.len(), 1);
+                assert_eq!(range.items_by_id.len(), 2);
+                assert_eq!(range.ordered_item_ids.len(), 2);
                 assert_eq!(
-                    range.ordered_items().next().unwrap().status,
-                    TurnWorkItemStatus::Running
+                    range.items_by_id["turn:turn:work:action"].status,
+                    TurnWorkItemStatus::Completed
                 );
+                let live = range
+                    .ordered_items()
+                    .find(|item| item.item_id == "comment")
+                    .unwrap();
+                assert_eq!(live.status, TurnWorkItemStatus::Running);
                 let expected = match scenario {
                     Scenario::Unchanged => "prefix A",
-                    Scenario::Matching => "AB",
+                    Scenario::Matching | Scenario::Repeated => "AB",
+                    Scenario::Streaming => "ABC",
                     Scenario::Conflict | Scenario::Superseded => "prefix AB",
                 };
-                assert!(matches!(&range.ordered_items().next().unwrap().item,
+                assert!(matches!(&live.item,
                     TurnItem::AgentMessage { text, .. } if text == expected));
                 assert!(core.thread_semantic_in_flight("a").is_empty());
                 assert_eq!(
@@ -12603,6 +12601,7 @@ mod tests {
                 action: request.action.clone(),
                 reconciliation: None,
                 work_items: WorkItemsContinuation::default(),
+                work_page_retry: None,
             });
             let admit_fresh = || {
                 let next = core
@@ -17353,6 +17352,7 @@ pub struct ThreadSemanticRequest {
     action: SemanticTimelineRequestAction,
     reconciliation: Option<CachedTimelineReconciliation>,
     work_items: WorkItemsContinuation,
+    work_page_retry: Option<WorkPageConflicts>,
 }
 
 // Defensive retained-resource budget, not a measured throughput optimum. A job
@@ -17809,6 +17809,7 @@ impl ClientCore {
             action,
             reconciliation,
             work_items,
+            work_page_retry: None,
         }))
     }
     pub fn schedule_thread_semantic_request(
@@ -18421,20 +18422,17 @@ impl ClientCore {
                 if valid_scope(&page.workspace_id, &page.thread_id)
                     && expected_turn.as_deref() == Some(page.turn_id.as_str()) =>
             {
-                if let Err(error) = apply_requested_work_page(
+                if let PageApplication::Reread(conflicts) = apply_requested_work_page(
                     &mut store.semantic,
                     page,
                     mode,
                     initial_items.as_ref(),
+                    request.work_page_retry.as_ref(),
                 ) {
-                    succeeded = false;
-                    set_request_status(
-                        &mut store.semantic,
-                        &key,
-                        TimelineRequestStatus::Failed {
-                            message: error.to_string(),
-                        },
-                    );
+                    // Continue under the same admission and generation. Preparation
+                    // will capture a new baseline before issuing the second RPC.
+                    request.work_page_retry = Some(conflicts);
+                    return Some(request);
                 }
             }
             Ok(Page::Items(mut pages))
@@ -18638,6 +18636,7 @@ impl ClientCore {
         request.request_generation = next_generation;
         request.reconciliation = next_reconciliation;
         request.work_items = next_work_items;
+        request.work_page_retry = None;
         if release_recovery_reservation {
             // This is a new logical follow-up, not another page of the
             // recovery. Ordinary work must obtain ordinary admission rather
@@ -18671,35 +18670,58 @@ fn initial_work_item_snapshot(
     )
 }
 
+// Keep only the revisions of racing rows across the single reread.
+type WorkPageConflicts = HashMap<String, (i64, i64)>;
+
+enum PageApplication {
+    Applied,
+    Reread(WorkPageConflicts),
+}
+
 fn apply_requested_work_page(
     state: &mut SemanticTimelineState,
-    page: pioneer_protocol::TurnWorkPageResponse,
+    mut page: pioneer_protocol::TurnWorkPageResponse,
     mode: crate::timeline::semantic::WorkPageMergeMode,
     initial_items: Option<&HashMap<String, pioneer_protocol::TurnItem>>,
-) -> anyhow::Result<()> {
+    retry: Option<&WorkPageConflicts>,
+) -> PageApplication {
+    use pioneer_protocol::TurnWorkItemStatus::Running;
     if let Some(initial_items) = initial_items
         && let Some(range) = state
             .thread(&page.thread_id)
             .and_then(|thread| thread.work_range(&page.turn_id))
     {
-        let conflicts = page.items.iter().any(|incoming| {
-            incoming.status == pioneer_protocol::TurnWorkItemStatus::Running
+        let mut conflicts = WorkPageConflicts::new();
+        page.items.retain(|incoming| {
+            let revision = (
+                incoming.source_sequence,
+                incoming.source_updated_at_unix_micros,
+            );
+            let repeated = retry
+                .and_then(|previous| previous.get(&incoming.item_id))
+                .is_some_and(|old| revision <= *old);
+            let conflict = incoming.status == Running
                 && (mode == crate::timeline::semantic::WorkPageMergeMode::Reset
                     || crate::timeline::semantic::should_merge_turn_work_item(range, incoming))
                 && range.ordered_items().any(|current| {
                     current.item_id == incoming.item_id
-                        && current.status == pioneer_protocol::TurnWorkItemStatus::Running
-                        && initial_items.get(&current.item_id) != Some(&current.item)
+                        && current.status == Running
+                        && (repeated || initial_items.get(&current.item_id) != Some(&current.item))
                         && incoming.item != current.item
-                })
+                });
+            if conflict && retry.is_none() {
+                conflicts.insert(incoming.item_id.clone(), revision);
+            }
+            // During sustained streaming, keep the live body and hydrate the
+            // rest of the page. Terminal items always go through normal merging.
+            !conflict
         });
-        anyhow::ensure!(
-            !conflicts,
-            "Work history changed during initial loading; retry"
-        );
+        if !conflicts.is_empty() {
+            return PageApplication::Reread(conflicts);
+        }
     }
     crate::timeline::semantic::apply_turn_work_page(state, page, mode);
-    Ok(())
+    PageApplication::Applied
 }
 
 fn set_request_status(
@@ -18828,72 +18850,85 @@ impl ClientCore {
     fn fetch_thread_page<T>(
         &self,
         action: SemanticTimelineRequestAction,
-        fetch: impl FnOnce() -> anyhow::Result<T>,
-        apply: impl FnOnce(
+        fetch: impl Fn() -> anyhow::Result<T>,
+        apply: impl Fn(
             &mut SemanticTimelineState,
             &mut crate::conversation::Conversation,
             &str,
             &str,
             &T,
-        ) -> anyhow::Result<()>,
+            Option<&WorkPageConflicts>,
+        ) -> anyhow::Result<PageApplication>,
     ) -> anyhow::Result<T> {
         let request = self
             .begin_thread_semantic_request(action)?
             .ok_or_else(|| anyhow::anyhow!("Timeline request cancelled or already pending"))?;
-        let result = fetch();
-        let retryable = result.as_ref().err().is_some_and(timeline_error_retryable);
-        let mut registry = self
-            .thread_registry
-            .lock()
-            .expect("thread registry poisoned");
         let key = crate::timeline::semantic::semantic_timeline_request_key(&request.action);
-        anyhow::ensure!(
-            registry.timeline.accepts(key, request.request_generation),
-            "Timeline request cancelled"
-        );
-        let preserve_refresh_status = matches!(
-            &request.action,
-            SemanticTimelineRequestAction::ThreadTimelinePage { .. }
-        ) && !is_newest_refresh(&request.action)
-            && registry.timeline.has_failed_refresh(&request.id);
-        let store = registry
-            .stores
-            .get_mut(&request.id)
-            .ok_or_else(|| anyhow::anyhow!("Timeline request cancelled"))?;
-        anyhow::ensure!(
-            !self.is_stopped() && store.generation == request.generation,
-            "Timeline request cancelled"
-        );
-        let refresh_status = preserve_refresh_status.then(|| {
-            store
-                .semantic
-                .thread(&request.id)
-                .unwrap()
-                .top_level
-                .request_status
-                .clone()
-        });
-        let result = result.and_then(|page| {
-            apply(
-                &mut store.semantic,
-                &mut store.coordinator.conversation,
-                &store.coordinator.workspace_id,
-                &request.id,
-                &page,
-            )?;
-            Ok(page)
-        });
-        if let Some(status) = refresh_status {
-            set_request_status(&mut store.semantic, key, status);
-        } else if let Err(error) = &result {
-            set_request_status(
-                &mut store.semantic,
-                key,
-                crate::timeline::semantic::TimelineRequestStatus::Failed {
-                    message: format!("{error:#}"),
-                },
+        let mut retry = None;
+        let (mut registry, result, retryable) = loop {
+            let result = fetch();
+            let retryable = result.as_ref().err().is_some_and(timeline_error_retryable);
+            let mut registry = self
+                .thread_registry
+                .lock()
+                .expect("thread registry poisoned");
+            anyhow::ensure!(
+                registry.timeline.accepts(key, request.request_generation),
+                "Timeline request cancelled"
             );
-        }
+            let preserve_refresh_status = matches!(
+                &request.action,
+                SemanticTimelineRequestAction::ThreadTimelinePage { .. }
+            ) && !is_newest_refresh(&request.action)
+                && registry.timeline.has_failed_refresh(&request.id);
+            let store = registry
+                .stores
+                .get_mut(&request.id)
+                .ok_or_else(|| anyhow::anyhow!("Timeline request cancelled"))?;
+            anyhow::ensure!(
+                !self.is_stopped() && store.generation == request.generation,
+                "Timeline request cancelled"
+            );
+            let refresh_status = preserve_refresh_status.then(|| {
+                store
+                    .semantic
+                    .thread(&request.id)
+                    .unwrap()
+                    .top_level
+                    .request_status
+                    .clone()
+            });
+            let result = match result {
+                Ok(page) => match apply(
+                    &mut store.semantic,
+                    &mut store.coordinator.conversation,
+                    &store.coordinator.workspace_id,
+                    &request.id,
+                    &page,
+                    retry.as_ref(),
+                ) {
+                    Ok(PageApplication::Reread(conflicts)) => {
+                        retry = Some(conflicts);
+                        continue;
+                    }
+                    Ok(PageApplication::Applied) => Ok(page),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+            if let Some(status) = refresh_status {
+                set_request_status(&mut store.semantic, key, status);
+            } else if let Err(error) = &result {
+                set_request_status(
+                    &mut store.semantic,
+                    key,
+                    crate::timeline::semantic::TimelineRequestStatus::Failed {
+                        message: format!("{error:#}"),
+                    },
+                );
+            }
+            break (registry, result, retryable);
+        };
         let next_explicit = registry.timeline.take_pending_explicit(key);
         let next = registry.timeline.finish_with_retry(
             key,
@@ -18965,15 +19000,20 @@ impl ClientCore {
                 key,
                 params: params.clone(),
             },
-            || crate::transport::ws::command_sender::thread_timeline_page(transport, params),
-            |state, conversation, workspace, id, page| {
+            || {
+                crate::transport::ws::command_sender::thread_timeline_page(
+                    transport,
+                    params.clone(),
+                )
+            },
+            |state, conversation, workspace, id, page, _| {
                 anyhow::ensure!(
                     page.workspace_id == workspace && page.thread_id == id,
                     "Timeline response scope mismatch"
                 );
                 confirm_admission_page(conversation, page);
                 apply_thread_timeline_page(state, page.clone(), mode);
-                Ok(())
+                Ok(PageApplication::Applied)
             },
         )
     }
@@ -19039,19 +19079,20 @@ impl ClientCore {
                         &params.turn_id,
                     );
                 }
-                crate::transport::ws::command_sender::turn_work_page(transport, params)
+                crate::transport::ws::command_sender::turn_work_page(transport, params.clone())
             },
-            |state, _conversation, workspace, id, page| {
+            |state, _conversation, workspace, id, page, retry| {
                 anyhow::ensure!(
                     page.workspace_id == workspace && page.thread_id == id && page.turn_id == turn,
                     "Timeline response scope mismatch"
                 );
-                apply_requested_work_page(
+                Ok(apply_requested_work_page(
                     state,
                     page.clone(),
                     mode,
                     initial_items.borrow().as_ref(),
-                )
+                    retry,
+                ))
             },
         )
     }
@@ -19072,14 +19113,14 @@ impl ClientCore {
                 key,
                 params: params.clone(),
             },
-            || crate::transport::ws::command_sender::turn_work_items_get(transport, params),
-            |state, _conversation, workspace, id, page| {
+            || crate::transport::ws::command_sender::turn_work_items_get(transport, params.clone()),
+            |state, _conversation, workspace, id, page, _| {
                 anyhow::ensure!(
                     page.workspace_id == workspace && page.thread_id == id && page.turn_id == turn,
                     "Timeline response scope mismatch"
                 );
                 apply_turn_work_items_get_response(state, page.clone());
-                Ok(())
+                Ok(PageApplication::Applied)
             },
         )
     }
