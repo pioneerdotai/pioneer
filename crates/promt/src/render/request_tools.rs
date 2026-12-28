@@ -4,7 +4,7 @@ pub const REQUEST_TOOLS_HIDDEN_DOMAIN_SECTION_ID: &str = "request_tools.hidden_d
 pub const REQUEST_TOOLS_HIDDEN_DOMAIN_SECTION_TITLE: &str = "Hidden Tool Domains";
 
 pub fn render_request_tools_hidden_domain_catalog_prompt(computer_use_available: bool) -> String {
-    let mut lines = vec!["Call request_tools to open a domain.".to_owned()];
+    let mut lines = vec!["Use request_tools.".to_owned()];
 
     for (domain, tool_names) in pioneer_tools::builtin_tool_domain_map() {
         if *domain == pioneer_tools::BuiltinToolDomain::ComputerUse
@@ -12,7 +12,7 @@ pub fn render_request_tools_hidden_domain_catalog_prompt(computer_use_available:
         {
             continue;
         }
-        lines.push(format!("- {}: {}.", domain.as_str(), tool_names.join(" ")));
+        lines.push(format!("- {}: {}", domain.as_str(), tool_names.join(" ")));
     }
 
     lines.join("\n")
@@ -65,7 +65,7 @@ mod tests {
     fn request_tools_hidden_domain_catalog_lists_build_available_domains() {
         for computer_use_available in [false, true] {
             let catalog = render_request_tools_hidden_domain_catalog_prompt(computer_use_available);
-            assert!(catalog.contains("Call request_tools to open a domain."));
+            assert!(catalog.contains("Use request_tools."));
             for domain in ["threads", "memory", "task", "workflow", "artifact"] {
                 assert!(catalog.contains(&format!("- {domain}: ")));
             }
@@ -83,7 +83,7 @@ mod tests {
                     *domain != pioneer_tools::BuiltinToolDomain::ComputerUse || cua_available
                 })
                 .map(|(domain, tool_names)| {
-                    format!("- {}: {}.", domain.as_str(), tool_names.join(" "))
+                    format!("- {}: {}", domain.as_str(), tool_names.join(" "))
                 })
                 .collect::<Vec<_>>();
             assert_eq!(domain_lines, expected);
@@ -132,11 +132,7 @@ mod tests {
             section.title.as_deref(),
             Some(REQUEST_TOOLS_HIDDEN_DOMAIN_SECTION_TITLE)
         );
-        assert!(
-            section
-                .content
-                .contains("Call request_tools to open a domain.")
-        );
+        assert!(section.content.contains("Use request_tools."));
     }
 
     #[test]

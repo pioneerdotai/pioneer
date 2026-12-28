@@ -13158,11 +13158,11 @@ mod tests {
             assert!(
                 plan.bundle
                     .dynamic_system_text
-                    .contains("Call request_tools to open a domain."),
+                    .contains("Use request_tools."),
                 "tool-enabled instructions must explain how to open hidden domains"
             );
             for (domain, tool_names) in pioneer_tools::builtin_tool_domain_map() {
-                let expected = format!("- {}: {}.", domain.as_str(), tool_names.join(" "));
+                let expected = format!("- {}: {}", domain.as_str(), tool_names.join(" "));
                 let available = *domain != BuiltinToolDomain::ComputerUse || cua_available;
                 assert_eq!(
                     plan.bundle.dynamic_system_text.contains(expected.as_str()),
