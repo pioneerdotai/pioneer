@@ -355,6 +355,7 @@ pub(crate) fn test_config() -> AppConfig {
             calls: Default::default(),
             provider: GatewayProviderConfig::default(),
             database: GatewayDatabaseConfig {
+                index_maintenance: true,
                 development_url: None,
                 max_connections: 10,
                 connect_timeout_ms: 5_000,

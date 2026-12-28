@@ -1,6 +1,7 @@
 mod frozen_storage;
 pub(crate) mod html_previews;
 mod native_event_cleanup;
+pub(crate) mod physical_maintenance;
 mod projection_receipt_cleanup;
 
 #[cfg(test)]

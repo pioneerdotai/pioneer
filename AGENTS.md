@@ -34,12 +34,17 @@ Microsandbox uses its own SQLite database for the local Dev Apps sandbox
 registry. The keystore and external CLI runtimes also own their storage
 independently of the Gateway application database.
 
-The Gateway PostgreSQL runtime has two independent pools:
+Gateway uses two independent pools for application queries:
 
 - a reader pool with read-only sessions and transactions;
 - a writer pool that admits concurrent operations under the scoped scheduling
   limits. Use PostgreSQL transaction boundaries and row locks for invariants
   shared by concurrent writers.
+
+Only the bundled postmaster has a separate lazy pool of at most one session
+for physical index maintenance. Keep its catalog queries and concurrent DDL
+inside `pioneer-postgres-pools::physical`. Never route application queries
+or the `Maintenance` scheduling class to this pool.
 
 Application database access must go through the scoped database handle,
 `CrudStore`, and the domain repositories. Do not open ad hoc connections,
