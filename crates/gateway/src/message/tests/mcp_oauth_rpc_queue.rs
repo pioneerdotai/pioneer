@@ -221,6 +221,24 @@ async fn oauth_queue_cancellation_impl(
     let ws_server = tokio::spawn(async move {
         axum::serve(ws_listener, router).await.unwrap();
     });
+    let shutdown = |sockets: Vec<OAuthTestSocket>| async move {
+        // Let the Gateway finish writing queued notifications and its close
+        // frame before dropping the clients, including the second manager.
+        stop.send(true).unwrap();
+        for mut client in sockets {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let ClientMessage::Close(_) = client.next().await.unwrap().unwrap() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("Gateway must close the OAuth WebSocket on shutdown");
+        }
+        ws_server.abort();
+        oauth_server.abort();
+    };
     let (mut socket, _) = connect_async(format!("ws://{ws_address}/ws"))
         .await
         .unwrap();
@@ -244,24 +262,9 @@ async fn oauth_queue_cancellation_impl(
         .await
         .unwrap()
         .unwrap();
-    let server_id = row.id.unwrap();
+    let server_id = row.id.clone().unwrap();
     if replacement.is_some() || stale_rpc.is_some() {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if processor
-                    .mcp_service
-                    .runtime_snapshot("workspace", &workspace_id)
-                    .await
-                    .get(&server_id)
-                    .is_some_and(|snapshot| snapshot.state == pioneer_mcp::McpRuntimeState::Ready)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("enabled queue must be Ready before the targeted stale-event barrier");
+        wait_for_ready_installation(&processor, &row, 0).await;
     } else {
         // Install responds before its runtime reload finishes. Observe the
         // disabled projection without assuming that the snapshot exists yet.
@@ -334,7 +337,7 @@ async fn oauth_queue_cancellation_impl(
     let browser = browser.unwrap();
     let flow = browser["flow_id"].as_str().unwrap();
     if let Some((action, new_uuid)) = stale_rpc {
-        stale_rpc_replacement(
+        let current_socket = stale_rpc_replacement(
             &processor,
             &crud_store,
             &workspace_id,
@@ -350,10 +353,7 @@ async fn oauth_queue_cancellation_impl(
         )
         .await;
         processor.mcp_service.shutdown().await;
-        let _ = stop.send(true);
-        socket.close(None).await.unwrap();
-        ws_server.abort();
-        oauth_server.abort();
+        shutdown(vec![socket, current_socket]).await;
         return;
     }
 
@@ -502,11 +502,7 @@ async fn oauth_queue_cancellation_impl(
         let persistence = pioneer_mcp_oauth::OAuthPersistence::new(other_read.clone(), None);
         assert!(persistence.read(&server_id).await.unwrap().is_none());
         processor.mcp_service.shutdown().await;
-        let _ = stop.send(true);
-        socket_a.close(None).await.unwrap();
-        socket.close(None).await.unwrap();
-        ws_server.abort();
-        oauth_server.abort();
+        shutdown(vec![socket, socket_a]).await;
         return;
     }
     if preparing {
@@ -753,10 +749,7 @@ async fn oauth_queue_cancellation_impl(
             "disabled clear/retry must not start a runtime"
         );
         processor.mcp_service.shutdown().await;
-        let _ = stop.send(true);
-        socket.close(None).await.unwrap();
-        ws_server.abort();
-        oauth_server.abort();
+        shutdown(vec![socket]).await;
         return;
     }
     let other_bind = if blocked_bind {
@@ -922,10 +915,7 @@ async fn oauth_queue_cancellation_impl(
         assert_eq!(disabled.state, pioneer_mcp::McpRuntimeState::Disabled);
         assert_eq!(disabled.runtime_generation, 0);
         processor.mcp_service.shutdown().await;
-        let _ = stop.send(true);
-        socket.close(None).await.unwrap();
-        ws_server.abort();
-        oauth_server.abort();
+        shutdown(vec![socket]).await;
         return;
     }
     if let Some((new_uuid, state)) = replacement {
@@ -1014,28 +1004,11 @@ async fn oauth_queue_cancellation_impl(
             .unwrap()
             .unwrap();
         assert_eq!(current.id.as_deref() != Some(&server_id), new_uuid);
+        if !new_uuid {
+            assert_ne!(current.fingerprint, row.fingerprint);
+        }
         let current_id = current.id.as_deref().unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if processor
-                    .mcp_service
-                    .runtime_snapshot("workspace", &workspace_id)
-                    .await
-                    .get(current_id)
-                    .is_some_and(|snapshot| snapshot.state == pioneer_mcp::McpRuntimeState::Ready)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let before = processor
-            .mcp_service
-            .runtime_snapshot("workspace", &workspace_id)
-            .await[current_id]
-            .clone();
+        let before = wait_for_ready_installation(&processor, &current, 0).await;
         effect_release.notify_one();
         tokio::time::timeout(Duration::from_secs(3), effect_completed.notified())
             .await
@@ -1045,14 +1018,12 @@ async fn oauth_queue_cancellation_impl(
             .runtime_snapshot("workspace", &workspace_id)
             .await[current_id]
             .clone();
+        assert_eq!(after.fingerprint, before.fingerprint);
         assert_eq!(after.runtime_generation, before.runtime_generation);
         assert_eq!(after.state, before.state);
         assert_eq!(after.status_reason, before.status_reason);
         processor.mcp_service.shutdown().await;
-        let _ = stop.send(true);
-        socket.close(None).await.unwrap();
-        ws_server.abort();
-        oauth_server.abort();
+        shutdown(vec![socket]).await;
         return;
     }
     socket
@@ -1108,10 +1079,7 @@ async fn oauth_queue_cancellation_impl(
     } else {
         assert!(record.unwrap().credentials.is_none());
     }
-    let _ = stop.send(true);
-    socket.close(None).await.unwrap();
-    ws_server.abort();
-    oauth_server.abort();
+    shutdown(vec![socket]).await;
 }
 
 #[pioneer_postgres_test::postgres_test(flavor = "multi_thread", worker_threads = 2)]
@@ -1471,6 +1439,34 @@ async fn oauth_scope_phase(phase: &'static str) {
     service.shutdown().await;
 }
 
+// Install acknowledges the write before reload. When the UUID is reused, the
+// previous configuration can still be Ready until its runtime stops.
+async fn wait_for_ready_installation(
+    processor: &MessageProcessor,
+    row: &pioneer_crud::McpServerInstallationRecord,
+    after_generation: u64,
+) -> pioneer_mcp::McpServerRuntimeSnapshot {
+    let id = row.id.as_deref().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(snapshot) = processor
+                .mcp_service
+                .runtime_snapshot(&row.scope_kind, &row.scope_key)
+                .await
+                .remove(id)
+                && snapshot.fingerprint == row.fingerprint
+                && snapshot.runtime_generation > after_generation
+                && snapshot.state == pioneer_mcp::McpRuntimeState::Ready
+            {
+                return snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the current MCP installation must be Ready for its persisted configuration")
+}
+
 async fn await_oauth_wire_response(
     socket: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -1667,7 +1663,7 @@ async fn stale_rpc_replacement(
     new_uuid: bool,
     token_release: Arc<tokio::sync::Notify>,
     persistence: pioneer_mcp_oauth::OAuthPersistence,
-) {
+) -> OAuthTestSocket {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     struct Release(Arc<tokio::sync::Notify>);
@@ -1732,26 +1728,9 @@ async fn stale_rpc_replacement(
         .unwrap();
     let id = current.id.as_deref().unwrap();
     assert_eq!(id != old_id, new_uuid);
-    // Install responds before reload publishes the replacement runtime. The
-    // old UUID has no snapshot after uninstall; a same-UUID update may still
-    // expose the old Ready snapshot. Require the current fingerprint as well.
-    let initial_generation = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Some(snapshot) = processor
-                .mcp_service
-                .runtime_snapshot("workspace", workspace)
-                .await
-                .get(id)
-                && snapshot.state == pioneer_mcp::McpRuntimeState::Ready
-                && snapshot.fingerprint == current.fingerprint
-            {
-                break snapshot.runtime_generation;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("replacement runtime must be Ready for its current configuration before consent");
+    let initial_generation = wait_for_ready_installation(processor, &current, 0)
+        .await
+        .runtime_generation;
     current_socket.send(ClientMessage::Text(json!({"jsonrpc":"2.0","id":"current-signin_______","method":"mcp/oauth","params":{"workspace_id":workspace,"server_id":id,"name":"queue","action":{"kind":"sign_in","redirect_uri":"http://127.0.0.1:37643/oauth/mcp/callback"}}}).to_string().into())).await.unwrap();
     let fresh = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -1793,28 +1772,7 @@ async fn stale_rpc_replacement(
     })
     .await
     .expect("current consent must durably authorize before releasing the stale RPC");
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let snapshot = processor
-                .mcp_service
-                .runtime_snapshot("workspace", workspace)
-                .await[id]
-                .clone();
-            if snapshot.state == pioneer_mcp::McpRuntimeState::Ready
-                && snapshot.runtime_generation > initial_generation
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let before = processor
-        .mcp_service
-        .runtime_snapshot("workspace", workspace)
-        .await[id]
-        .clone();
+    let before = wait_for_ready_installation(processor, &current, initial_generation).await;
     let record = persistence.read(id).await.unwrap().unwrap();
     assert!(record.credentials.is_some());
     assert!(record.pending_consent.is_none());
@@ -1845,13 +1803,14 @@ async fn stale_rpc_replacement(
         .runtime_snapshot("workspace", workspace)
         .await[id]
         .clone();
+    assert_eq!(after.fingerprint, before.fingerprint);
     assert_eq!(after.runtime_generation, before.runtime_generation);
     assert_eq!(after.state, before.state);
     assert_eq!(after.status_reason, before.status_reason);
     if new_uuid {
         assert!(persistence.read(old_id).await.unwrap().is_none());
     }
-    current_socket.close(None).await.unwrap();
+    current_socket
 }
 
 #[pioneer_postgres_test::postgres_test(flavor = "multi_thread", worker_threads = 4)]
