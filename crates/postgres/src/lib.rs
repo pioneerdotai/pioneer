@@ -21,6 +21,7 @@ use url::Url;
 use uuid::Uuid;
 
 pub mod apps;
+mod startup;
 mod tuning;
 
 #[cfg(windows)]
@@ -334,7 +335,7 @@ impl BundledPostgres {
             let deadline = Instant::now() + START_TIMEOUT;
             loop {
                 if let Some(status) = child.try_wait()? {
-                    last_exit = Some(status);
+                    last_exit = Some((status, child.startup_diagnostic().await));
                     break;
                 }
                 if let Ok(connection) =
@@ -360,8 +361,8 @@ impl BundledPostgres {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        let status = last_exit.expect("every unsuccessful launch observed an exit");
-        anyhow::bail!("bundled postgres exited before readiness ({status})")
+        let (status, reason) = last_exit.expect("every unsuccessful launch observed an exit");
+        anyhow::bail!("bundled postgres exited before readiness ({status}, {reason})")
     }
 
     async fn prepare(&self) -> Result<()> {
@@ -460,27 +461,38 @@ impl BundledPostgres {
 }
 
 enum Postmaster {
-    Standard(Box<dyn ChildWrapper>),
+    Standard(Box<dyn ChildWrapper>, startup::Diagnostics),
     #[cfg(windows)]
     Restricted(windows::RestrictedChild),
 }
 
 impl Postmaster {
-    fn spawn(command: Command) -> std::io::Result<Self> {
+    fn spawn(mut command: Command) -> std::io::Result<Self> {
         #[cfg(windows)]
         if windows::has_administrator_group()? {
             return windows::RestrictedChild::spawn(command.as_std()).map(Self::Restricted);
         }
+        command.stderr(Stdio::piped());
         let mut command = CommandWrap::from(command);
         command.wrap(KillOnDrop);
         #[cfg(windows)]
         command.wrap(process_wrap::tokio::JobObject);
-        command.spawn().map(Self::Standard)
+        let mut child = command.spawn()?;
+        let stderr = child.stderr().take().expect("piped PostgreSQL stderr");
+        Ok(Self::Standard(child, startup::Diagnostics::capture(stderr)))
+    }
+
+    async fn startup_diagnostic(&mut self) -> &'static str {
+        match self {
+            Self::Standard(_, diagnostics) => diagnostics.reason().await,
+            #[cfg(windows)]
+            Self::Restricted(_) => "diagnostics unavailable",
+        }
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match self {
-            Self::Standard(child) => child.try_wait(),
+            Self::Standard(child, _) => child.try_wait(),
             #[cfg(windows)]
             Self::Restricted(child) => child.try_wait(),
         }
@@ -488,7 +500,7 @@ impl Postmaster {
 
     async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         match self {
-            Self::Standard(child) => child.wait().await,
+            Self::Standard(child, _) => child.wait().await,
             #[cfg(windows)]
             Self::Restricted(child) => child.wait().await,
         }
@@ -538,12 +550,14 @@ async fn recover_postmaster(runtime: &Runtime, cluster: &Cluster) -> Result<()> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error).context("read private postmaster status"),
     };
-    // PostgreSQL handles stale PID files itself. Only request shutdown after
-    // authenticating and checking the live listener's data directory.
+    // Only request shutdown after authenticating and checking the live
+    // listener's data directory. An authentication error alone proves nothing.
     let Some(port) = postmaster_port(&pid_file) else {
         return Ok(());
     };
     let Ok(connection) = Database::connect(cluster.options(port, "postgres", 1)).await else {
+        #[cfg(unix)]
+        startup::recover_reused_pid(cluster, &pid_file, port).await?;
         return Ok(());
     };
     let matches = verify_cluster(&connection, &cluster.directory).await;
