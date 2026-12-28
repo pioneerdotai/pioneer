@@ -164,6 +164,7 @@ pub struct ClientFfiConfig {
 pub struct ClientFfiInitializeResult {
     pub initialized: bool,
     pub boundary_version: u32,
+    pub supports_change_batch_after_sequence: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -232,6 +233,8 @@ fn install_rustls_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+const CLIENT_SUBSCRIPTION_CAPACITY: usize = 64;
+
 impl ClientFfiRuntime {
     fn initialize(&self, config_json: &str) -> Result<ClientFfiInitializeResult, String> {
         let config = if config_json.trim().is_empty() {
@@ -250,6 +253,7 @@ impl ClientFfiRuntime {
         Ok(ClientFfiInitializeResult {
             initialized: true,
             boundary_version: 3,
+            supports_change_batch_after_sequence: true,
         })
     }
 
@@ -269,19 +273,9 @@ impl ClientFfiRuntime {
         let request = serde_json::from_str::<client_binding::ClientIntentDispatchDto>(input_json)
             .map_err(|_| "invalid Client intent request".to_owned())?;
         client_binding::validate_schema_version(request.schema_version)?;
-        let begin = matches!(
-            &request.intent,
-            pioneer_client::core::ClientIntent::Composer {
-                intent: pioneer_client::composer::store::ComposerIntent::BeginOperation { .. }
-            }
-        )
-        .then(|| request.intent.clone());
+        let receipt = client_binding::IntentReceipt::from(&request.intent);
         let transition = self.core.dispatch(request.intent);
-        Ok(if let Some(begin) = begin {
-            client_binding::intent_transition_dto(&begin, transition)
-        } else {
-            client_binding::transition_dto(transition)
-        })
+        Ok(client_binding::intent_transition_dto(receipt, transition))
     }
 
     fn observe_client_scope(&self, scope: ClientScope) -> Result<(), String> {
@@ -357,13 +351,24 @@ impl ClientFfiRuntime {
         let subscription = subscriptions
             .get(&request.scope)
             .ok_or_else(|| "Client scope subscription is unavailable".to_owned())?;
-        let mut changes = Vec::new();
-        for _ in 0..request.maximum_items {
-            let Some(event) = subscription.try_next() else {
-                break;
-            };
-            changes.push(client_binding::change_dto(event));
-        }
+        // The journal and command receipts can deliver the same publication first.
+        // Discard acknowledged entries *before* materializing their full payloads.
+        let limit = usize::from(request.maximum_items);
+        let changes = std::iter::from_fn(|| subscription.try_next())
+            .take(CLIENT_SUBSCRIPTION_CAPACITY.max(limit))
+            .filter(|event| {
+                use pioneer_client::core::ClientSubscriptionEvent::*;
+                let sequence = match event {
+                    Publication { sequence, .. } => *sequence,
+                    ResnapshotRequired {
+                        latest_sequence, ..
+                    } => *latest_sequence,
+                };
+                request.after_sequence.is_none_or(|after| sequence > after)
+            })
+            .take(limit)
+            .map(client_binding::change_dto)
+            .collect();
         Ok(client_binding::ClientChangeBatchDto {
             schema_version: client_binding::CLIENT_BINDING_SCHEMA_VERSION,
             changes,
@@ -491,7 +496,8 @@ impl ClientFfiRuntime {
         if subscriptions.len() >= 256 {
             return Err("Client scope capacity exceeded".into());
         }
-        let capacity = NonZeroUsize::new(64).expect("fixed Client queue capacity is non-zero");
+        let capacity = NonZeroUsize::new(CLIENT_SUBSCRIPTION_CAPACITY)
+            .expect("fixed Client queue capacity is non-zero");
         let subscription = self.core.subscribe(scope.clone(), capacity);
         subscriptions.insert(scope, subscription);
         Ok(())
