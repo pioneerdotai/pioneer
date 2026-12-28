@@ -28,9 +28,6 @@ impl TaskLaunchInput {
         &self,
         target: Option<&LinkedTaskTarget>,
     ) -> Result<ResourceRequest, ToolError> {
-        if self.capabilities.len() > pioneer_protocol::TURN_EXECUTION_CAPABILITY_MAX_COUNT {
-            return Err(ToolError::invalid_arguments("Too many task capabilities"));
-        }
         let mut request = ResourceRequest::default();
         if !self.capabilities.is_empty()
             && (!self.selection.skill_ids.is_empty() || !self.selection.mcp_server_ids.is_empty())
@@ -386,10 +383,22 @@ mod tests {
         input.selection.mcp_server_ids.clear();
         input.capabilities.push(tool("two"));
         assert!(input.resources(target.as_ref()).is_err());
-        input.capabilities = vec![tool("one"); 64];
-        assert_eq!(input.resources(target.as_ref()).unwrap().selected.len(), 64);
-        input.capabilities.push(tool("one"));
-        assert!(input.resources(target.as_ref()).is_err());
+        input.capabilities = (0..513)
+            .map(|i| {
+                let mut reference = tool("one");
+                let TurnCapabilityKind::McpTool { raw_tool_name, .. } =
+                    &mut reference.selection.kind
+                else {
+                    unreachable!()
+                };
+                *raw_tool_name = format!("read_{i}");
+                reference.selection.id = format!("mcp-tool:workspace:demo:read_{i}");
+                reference
+            })
+            .collect();
+        let request = input.resources(target.as_ref()).unwrap();
+        assert_eq!(request.selected.len(), 513);
+        assert_eq!(request.installations.len(), 1);
         assert!(
             serde_json::from_value::<TaskLaunchInput>(json!({"skillIds":[]}))
                 .unwrap()
@@ -398,9 +407,9 @@ mod tests {
                 .is_empty()
         );
         let schema = super::super::task_create_schema();
-        assert_eq!(
-            schema["$defs"]["AgentToolLaunchSelection"]["properties"]["capabilities"]["maxItems"],
-            64
-        );
+        let capabilities =
+            &schema["$defs"]["AgentToolLaunchSelection"]["properties"]["capabilities"];
+        assert!(capabilities.is_object());
+        assert!(capabilities.get("maxItems").is_none());
     }
 }

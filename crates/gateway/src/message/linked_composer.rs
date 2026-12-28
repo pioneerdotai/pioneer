@@ -1,6 +1,8 @@
 //! Interactive dispatch over the existing authenticated Task link. The
 //! principal comes from the connection, the executor from the published space.
-use super::{MessageProcessor, RequestContext, events, message_turn};
+use super::{
+    MessageProcessor, RequestContext, events, linked_catalog::CatalogRejection, message_turn,
+};
 use crate::authorization::{
     AuthorizationExternalError, ExecutionAuthorizationAdmission, ResourceAction,
     RuntimeDraftCreator,
@@ -38,11 +40,11 @@ impl MessageProcessor {
                     causes = error.chain().count(),
                     "linked composer submission failed"
                 );
-                self.send_error(
-                    c.connection_id(),
-                    AuthorizationExternalError::Unavailable.response(id),
-                )
-                .await
+                let reply = match error.downcast_ref::<CatalogRejection>() {
+                    Some(rejection) => rejection.response(id),
+                    None => AuthorizationExternalError::Unavailable.response(id),
+                };
+                self.send_error(c.connection_id(), reply).await
             }
         }
     }
@@ -186,7 +188,7 @@ impl MessageProcessor {
                     },
                 )
                 .await
-                .map_err(|_| anyhow::anyhow!("target unavailable"))?;
+                .map_err(CatalogRejection::from)?;
             let option = catalog
                 .executors
                 .iter()
@@ -213,13 +215,13 @@ impl MessageProcessor {
                 .find(|p| {
                     p.machine.id == target.gateway_id && p.composer && p.tasks && p.compatible
                 })
-                .context("peer offline")?;
+                .ok_or(CatalogRejection::Offline)?;
             let grant = store
                 .link_grants(&peer.pairing, Some(workspace))
                 .await?
                 .into_iter()
                 .find(|g| g.remote.as_ref() == Some(&target.publication_id))
-                .context("grant withdrawn")?;
+                .ok_or(CatalogRejection::Hidden)?;
             let (_, attachments) = self
                 .check_resource_request(
                     workspace,

@@ -1447,11 +1447,6 @@ impl TaskToolHandler {
             }
             presentation = merge_task_capabilities(presentation, requested);
         }
-        if presentation.len() > pioneer_protocol::TURN_EXECUTION_CAPABILITY_MAX_COUNT {
-            return Err(ToolError::invalid_arguments(
-                "immediate Task capabilities exceed the Turn limit",
-            ));
-        }
         self.processor
             .normalize_selected_turn_capabilities(
                 self.context.workspace_id.as_str(),
@@ -5800,7 +5795,6 @@ fn task_create_schema() -> JsonValue {
             schema["$defs"][k] = v.clone();
         }
     }
-    references["maxItems"] = json!(pioneer_protocol::TURN_EXECUTION_CAPABILITY_MAX_COUNT);
     references["description"] = json!(
         "References returned by task_capabilities_list for this target. Do not combine with skillIds or mcpServerIds."
     );

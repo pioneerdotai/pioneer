@@ -18,6 +18,76 @@ use std::sync::{Arc, Weak};
 
 struct Source(Weak<MessageProcessor>);
 
+/// Only disclose catalog state for an already visible destination. A missing
+/// publication and a withdrawn grant have the same non-disclosing response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CatalogRejection {
+    Hidden,
+    Offline,
+    Incompatible,
+    Unavailable,
+    ResourceChanged,
+    InstallationChanged,
+    InvalidSelection,
+}
+
+impl From<Problem> for CatalogRejection {
+    fn from(problem: Problem) -> Self {
+        match problem {
+            Problem::Forbidden | Problem::Revoked => Self::Hidden,
+            Problem::Unreachable | Problem::Paused => Self::Offline,
+            Problem::Incompatible => Self::Incompatible,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl CatalogRejection {
+    pub(super) fn response(
+        self,
+        id: pioneer_protocol::RequestId,
+    ) -> pioneer_protocol::JsonRpcErrorResponse {
+        use pioneer_protocol::*;
+        const INTERNAL_ERROR_CODE: i64 = -32603;
+        let (code, reason) = match self {
+            Self::Hidden => {
+                return crate::authorization::AuthorizationExternalError::NotFound.response(id);
+            }
+            Self::Offline => (INTERNAL_ERROR_CODE, "linked_gateway_offline"),
+            Self::Incompatible => (INVALID_PARAMS_CODE, "linked_gateway_incompatible"),
+            Self::Unavailable => (INTERNAL_ERROR_CODE, "linked_catalog_unavailable"),
+            Self::ResourceChanged => (INVALID_PARAMS_CODE, "linked_resource_changed"),
+            Self::InstallationChanged => (INVALID_PARAMS_CODE, "linked_mcp_installation_changed"),
+            Self::InvalidSelection => (INVALID_PARAMS_CODE, "invalid_resource_selection"),
+        };
+        JsonRpcErrorResponse {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id: Some(id),
+            error: JsonRpcError {
+                code,
+                message: reason.to_owned(),
+                data: Some(json!({ "code": reason })),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for CatalogRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Hidden => "target unavailable",
+            Self::Offline => "linked gateway offline",
+            Self::Incompatible => "linked gateway incompatible",
+            Self::Unavailable => "target resource catalog unavailable",
+            Self::ResourceChanged => "resource no longer available in selected workspace",
+            Self::InstallationChanged => "MCP installation changed",
+            Self::InvalidSelection => "invalid resource selection",
+        })
+    }
+}
+
+impl std::error::Error for CatalogRejection {}
+
 // Constructed only after verifying publication on this authenticated pairing.
 pub(super) struct PublishedSpace(String);
 impl PublishedSpace {
@@ -624,10 +694,10 @@ impl MessageProcessor {
                     let _ = self.send_json(c.connection_id(), &reply).await;
                 }
             }
-            Err(_) => {
+            Err(problem) => {
                 self.send_error(
                     c.connection_id(),
-                    crate::authorization::AuthorizationExternalError::NotFound.response(request.id),
+                    CatalogRejection::from(problem).response(request.id),
                 )
                 .await
             }
@@ -691,15 +761,14 @@ impl MessageProcessor {
         };
         let peer = peers
             .into_iter()
-            .find(|p| {
-                p.machine.id == id
-                    && visible.contains(&p.pairing)
-                    && p.status == Status::Online
-                    && p.composer
-                    && p.compatible
-                    && p.tasks
-            })
+            .find(|p| p.machine.id == id && visible.contains(&p.pairing))
             .ok_or(Problem::Forbidden)?;
+        if peer.status != Status::Online {
+            return Err(Problem::Unreachable);
+        }
+        if !peer.composer || !peer.compatible || !peer.tasks {
+            return Err(Problem::Incompatible);
+        }
         let grants = self.grants(&peer.pairing, Some(local)).await?;
         let spaces = publications(links, &peer).await?;
         output.workspaces = spaces
@@ -969,18 +1038,17 @@ impl MessageProcessor {
         Vec<pioneer_protocol::TurnCapability>,
         Vec<pioneer_protocol::UserMessageAttachment>,
     )> {
-        use anyhow::{Context, ensure};
+        use anyhow::ensure;
         use pioneer_protocol::TurnCapabilityKind as K;
-        ensure!(
-            request.selected.len() <= pioneer_protocol::TURN_EXECUTION_CAPABILITY_MAX_COUNT,
-            "too many selected resources"
-        );
         let mut seen = std::collections::HashSet::new();
         let mut snapshots: Vec<(ResourceSection, Vec<ResourceRow>)> = vec![];
         let mut verified = Vec::new();
         let mut pins = std::collections::BTreeMap::new();
         for selected in &request.selected {
-            ensure!(seen.insert(&selected.id), "duplicate resource");
+            ensure!(
+                seen.insert(&selected.id),
+                CatalogRejection::InvalidSelection
+            );
             let section = match &selected.kind {
                 K::Skill { .. } | K::SkillPack { .. } => ResourceSection::Skills,
                 K::App { .. } => ResourceSection::Apps,
@@ -996,7 +1064,7 @@ impl MessageProcessor {
                         server_id: request
                             .installations
                             .get(&key)
-                            .context("missing MCP installation")?
+                            .ok_or(CatalogRejection::InvalidSelection)?
                             .clone(),
                     }
                 }
@@ -1008,7 +1076,7 @@ impl MessageProcessor {
                     Some((peer, publication)) => self
                         .linked_resource_rows(peer, workspace, publication, section.clone())
                         .await
-                        .map_err(|_| anyhow::anyhow!("target resource catalog unavailable"))?,
+                        .map_err(CatalogRejection::from)?,
                     None => {
                         self.workspace_resource_rows(workspace, &section, None)
                             .await?
@@ -1023,7 +1091,7 @@ impl MessageProcessor {
                     let c = resource_choice(&section, r);
                     (c.id == selected.id && c.kind == selected.kind).then_some((r, c))
                 })
-                .context("resource no longer available in selected workspace")?;
+                .ok_or(CatalogRejection::ResourceChanged)?;
             if let ResourceRow::Mcp {
                 server_id,
                 scope,
@@ -1038,7 +1106,10 @@ impl MessageProcessor {
             }
             verified.push(choice);
         }
-        ensure!(pins == request.installations, "MCP installation changed");
+        ensure!(
+            pins == request.installations,
+            CatalogRejection::InstallationChanged
+        );
         let attachments = if remote.is_some() {
             let rows = || snapshots.iter().flat_map(|(_, rows)| rows.iter());
             let packs = rows()
@@ -1088,5 +1159,25 @@ impl MessageProcessor {
             launch.execution.selected_capabilities = normalized.task_selection();
         }
         Ok(normalized)
+    }
+}
+
+#[cfg(test)]
+mod catalog_rejection_tests {
+    use super::{CatalogRejection, Problem};
+    use pioneer_protocol::RequestId;
+
+    #[test]
+    fn visible_offline_gateway_is_distinct_from_a_hidden_publication() {
+        let reason = |problem| {
+            CatalogRejection::from(problem)
+                .response(RequestId::new("a".repeat(21)).unwrap())
+                .error
+                .message
+        };
+        assert_eq!(reason(Problem::Forbidden), "not_found");
+        assert_eq!(reason(Problem::Revoked), reason(Problem::Forbidden));
+        assert_eq!(reason(Problem::Unreachable), "linked_gateway_offline");
+        assert_eq!(reason(Problem::Incompatible), "linked_gateway_incompatible");
     }
 }

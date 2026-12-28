@@ -463,7 +463,7 @@ pub(crate) async fn run_codex_mcp_local_provider_probe(
     }
     drop(coordinator);
     Ok(CodexMcpLocalProviderProbeEvidence {
-        tool_count: max_tools,
+        tool_count: tool_names.len(),
         max_config_origins,
         config_artifact_digest: artifact.artifact_digest,
         effective_mcp_servers_fingerprint: artifact.effective_mcp_servers_fingerprint,
@@ -478,9 +478,13 @@ fn codex_readiness_tool_names(max_tools: usize) -> Result<Vec<String>> {
     if max_tools == 0 {
         bail!("Codex readiness tool limit must be greater than zero");
     }
-    let mut names = Vec::with_capacity(max_tools);
+    // The readiness check exercises the bridge with synthetic names. Its
+    // sample size must not scale with the live schema byte budget.
+    const PROBE_SAMPLE_SIZE: usize = 512;
+    let sample_size = max_tools.min(PROBE_SAMPLE_SIZE);
+    let mut names = Vec::with_capacity(sample_size);
     names.push(CODEX_READINESS_ALLOWED_TOOL.to_owned());
-    for index in 1..max_tools {
+    for index in 1..sample_size {
         names.push(format!("pioneer_readiness_allowed_{index:08}"));
     }
     Ok(names)
@@ -3370,7 +3374,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_readiness_probe_materializes_the_configured_tool_limit() {
+    fn codex_readiness_probe_samples_within_the_configured_tool_limit() {
         let names = codex_readiness_tool_names(512).expect("readiness tool names");
         assert_eq!(names.len(), 512);
         assert_eq!(
@@ -3385,6 +3389,8 @@ mod tests {
             names.iter().collect::<std::collections::HashSet<_>>().len(),
             512
         );
+        assert_eq!(codex_readiness_tool_names(3_145_728).unwrap(), names);
+        assert_eq!(codex_readiness_tool_names(12).unwrap().len(), 12);
         assert!(codex_readiness_tool_names(0).is_err());
     }
 

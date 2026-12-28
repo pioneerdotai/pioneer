@@ -299,6 +299,26 @@ async fn task_parent_pinning_uses_server_expansion_and_preserves_a_native_ceilin
         launch.execution.selected_capabilities[0].label.as_deref(),
         Some("authoritative-parent")
     );
+    use super::super::packages::{PluginAdmission, lock_plugin_selection};
+    let snapshot = normalized.plugin_selection.as_ref().unwrap();
+    let admit = |mode| {
+        lock_plugin_selection(
+            &harness.crud_store,
+            &harness.processor.plugin_mutation_locks,
+            &harness.workspace_id,
+            snapshot,
+            mode,
+        )
+    };
+    let first = admit(PluginAdmission::Task).await.unwrap();
+    assert!(admit(PluginAdmission::Immediate).await.is_err());
+    let mut waiting = Box::pin(admit(PluginAdmission::Task));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    drop(first);
+    let second = waiting.await.unwrap();
+    assert_eq!(second.len(), 1);
+    drop(second);
+
     let restored = harness
         .processor
         .normalize_task_launch_capabilities(&harness.workspace_id, &launch.execution)
@@ -342,6 +362,7 @@ async fn task_parent_pinning_uses_server_expansion_and_preserves_a_native_ceilin
         )
         .await
         .unwrap();
+    assert!(admit(PluginAdmission::Task).await.is_err());
     assert!(
         harness
             .processor

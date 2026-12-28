@@ -340,8 +340,6 @@ impl<'de> Deserialize<'de> for ChildAgentLaunchGrantSet {
 
 impl ChildAgentLaunchGrantSet {
     pub const VERSION: u32 = CHILD_LAUNCH_GRANT_VERSION_V2;
-    pub const MAX_SKILLS: usize = 256;
-    pub const MAX_MCP_SERVERS: usize = 256;
 
     pub fn new(
         mut identities: Vec<AgentIdentityProjection>,
@@ -434,11 +432,6 @@ fn validate_child_launch_grant_shape(
     grant: &ChildAgentLaunchGrantSet,
 ) -> Result<(), ChildAgentLaunchGrantSetError> {
     validate_child_launch_grant_entries(&grant.identities)?;
-    if grant.skill_ids.len() > ChildAgentLaunchGrantSet::MAX_SKILLS
-        || grant.mcp_server_ids.len() > ChildAgentLaunchGrantSet::MAX_MCP_SERVERS
-    {
-        return Err(ChildAgentLaunchGrantSetError::CapacityExceeded);
-    }
     if grant
         .skill_ids
         .windows(2)

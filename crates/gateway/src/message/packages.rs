@@ -2288,10 +2288,20 @@ impl MessageProcessor {
         task: &pioneer_protocol::Task,
         turn: &str,
     ) -> anyhow::Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
-        if self.crud_store.get_plugin_selection(turn).await?.is_some() {
-            return self
-                .acquire_plugin_launch_guards(&task.workspace_id, turn)
-                .await;
+        if let Some(snapshot) = self.crud_store.get_plugin_selection(turn).await? {
+            let guards = lock_plugin_selection(
+                &self.crud_store,
+                &self.plugin_mutation_locks,
+                &task.workspace_id,
+                &snapshot,
+                PluginAdmission::Task,
+            )
+            .await?;
+            anyhow::ensure!(
+                self.crud_store.get_plugin_selection(turn).await?.as_ref() == Some(&snapshot),
+                "plugins.selection_changed"
+            );
+            return Ok(guards);
         }
         let Some(launch) = self
             .crud_store
@@ -2307,11 +2317,12 @@ impl MessageProcessor {
         let Some(snapshot) = normalized.plugin_selection else {
             return Ok(Vec::new());
         };
-        let guards = acquire_plugin_selection_admission(
+        let guards = lock_plugin_selection(
             self.crud_store.as_ref(),
             &self.plugin_mutation_locks,
             &task.workspace_id,
             &snapshot,
+            PluginAdmission::Task,
         )
         .await?;
         self.crud_store
@@ -3169,14 +3180,46 @@ pub(super) async fn acquire_plugin_selection_admission(
     workspace: &str,
     snapshot: &pioneer_protocol::PluginSelectionSnapshot,
 ) -> anyhow::Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
-    let mut parents = snapshot.parents.clone();
+    lock_plugin_selection(
+        store,
+        gates,
+        workspace,
+        snapshot,
+        PluginAdmission::Immediate,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PluginAdmission {
+    Immediate,
+    Task,
+}
+
+pub(super) async fn lock_plugin_selection(
+    store: &pioneer_crud::CrudStore,
+    gates: &PluginMutationLocks,
+    workspace: &str,
+    snapshot: &pioneer_protocol::PluginSelectionSnapshot,
+    admission: PluginAdmission,
+) -> anyhow::Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+    // An accepted Task cannot ask the caller to retry a transient collision.
+    // Queue in a single order, then check the pinned revisions under the locks.
+    let mut parents = snapshot.parents.iter().collect::<Vec<_>>();
     parents.sort_by(|a, b| a.id.cmp(&b.id));
+    anyhow::ensure!(
+        parents.windows(2).all(|pair| pair[0].id != pair[1].id),
+        "plugins.duplicate_parent"
+    );
     let mut guards = Vec::with_capacity(parents.len());
     for selected in parents {
-        let guard = super::mutation_mutex(gates, &selected.id)
-            .await
-            .try_lock_owned()
-            .map_err(|_| anyhow::anyhow!("plugins.busy"))?;
+        let gate = super::mutation_mutex(gates, &selected.id).await;
+        let guard = match admission {
+            PluginAdmission::Immediate => gate
+                .try_lock_owned()
+                .map_err(|_| anyhow::anyhow!("plugins.busy"))?,
+            PluginAdmission::Task => gate.lock_owned().await,
+        };
         let parent = store
             .find_package_installation(&selected.id)
             .await?

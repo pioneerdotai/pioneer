@@ -4117,16 +4117,14 @@ fn validate_plugin_expansion(
             pioneer_protocol::TurnCapabilityKind::Plugin { .. }
                 | pioneer_protocol::TurnCapabilityKind::App { .. }
         )
-    }) || capabilities.len() > 256
-        || capabilities.iter().any(|c| {
-            !matches!(
-                c.kind,
-                pioneer_protocol::TurnCapabilityKind::Skill { pack_id: None, .. }
-                    | pioneer_protocol::TurnCapabilityKind::McpServer { .. }
-                    | pioneer_protocol::TurnCapabilityKind::McpTool { .. }
-            )
-        })
-    {
+    }) || capabilities.iter().any(|c| {
+        !matches!(
+            c.kind,
+            pioneer_protocol::TurnCapabilityKind::Skill { pack_id: None, .. }
+                | pioneer_protocol::TurnCapabilityKind::McpServer { .. }
+                | pioneer_protocol::TurnCapabilityKind::McpTool { .. }
+        )
+    }) {
         bail!("invalid prepared plugin capabilities");
     }
     Ok(())
@@ -4135,9 +4133,8 @@ fn validate_plugin_expansion(
 #[cfg(test)]
 mod plugin_expansion_tests {
     use super::*;
-    // Sources only: NOT_RUN / NOT_COMPILED. Exercises the actual boundary.
     #[test]
-    fn public_and_internal_capability_limits_have_separate_trust_boundaries() {
+    fn large_selections_still_require_trusted_plugin_expansion() {
         let plugin_id = "P".repeat(21);
         let parent = pioneer_protocol::TurnCapability {
             id: pioneer_protocol::plugin_capability_key(&plugin_id),
@@ -4182,8 +4179,9 @@ mod plugin_expansion_tests {
             })
             .collect();
         assert!(validate_plugin_expansion(&params, &leaves[..256]).is_ok());
-        assert!(validate_plugin_expansion(&params, &leaves).is_err());
-        params.capabilities = leaves[..65].to_vec();
+        assert!(validate_plugin_expansion(&params, &leaves).is_ok());
+        params.capabilities = leaves.clone();
+        assert!(pioneer_protocol::validate_turn_execution_envelope(&params).is_ok());
         assert!(validate_plugin_expansion(&params, &leaves[..256]).is_err());
         params.capabilities = vec![parent.clone()];
         assert!(validate_plugin_expansion(&params, &[parent]).is_err());

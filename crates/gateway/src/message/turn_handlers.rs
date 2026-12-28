@@ -255,6 +255,27 @@ impl TurnStartFailure {
         Self::internal(format!("{error:#}")).with_task_error(stage, error)
     }
 
+    pub(super) fn into_task_capability_error(self) -> anyhow::Error {
+        use pioneer_tasks::{
+            TaskStartCause as Cause, TaskStartFailure, TaskStartReason as Reason, TaskStartStage,
+        };
+        let (cause, reason) = match self.public_code {
+            pioneer_protocol::PublicErrorCode::InvalidInput => {
+                (Cause::Validation, Reason::CapabilityProjectionInvalid)
+            }
+            _ => (Cause::Unclassified, Reason::CapabilityResolutionUncertain),
+        };
+        let public = crate::public_error::build_public_error(
+            self.public_code,
+            pioneer_protocol::PublicErrorStage::Admission,
+        );
+        self.task_failure
+            .unwrap_or_else(|| TaskStartFailure::new(TaskStartStage::ExecutorStart, cause))
+            .with_reason(reason)
+            .with_public_error(public)
+            .into()
+    }
+
     fn into_task_failure(
         self,
     ) -> (
@@ -1746,7 +1767,7 @@ impl MessageProcessor {
         let mut normalized = self
             .normalize_selected_turn_capabilities(workspace, &requested)
             .await
-            .map_err(|error| anyhow::anyhow!(error))?;
+            .map_err(TurnStartFailure::into_task_capability_error)?;
         if normalized.plugin_selection.is_some() {
             let granted = super::agent_action_tools::launch_selection_capabilities(selection)?;
             let snapshot = normalized
@@ -2076,11 +2097,6 @@ impl MessageProcessor {
                                 id,
                                 parent_id: plugin_id.clone(),
                             });
-                        if plugin_selection.children.len() > 256 {
-                            return Err(TurnStartFailure::invalid_input(
-                                "plugin expansion limit exceeded",
-                            ));
-                        }
                         let eligible = match &leaf.kind {
                             TurnCapabilityKind::Skill { skill_id, .. } => plugin_skill_projection.as_ref().and_then(|projection|projection.get(skill_id))
                                 .copied()
@@ -2338,11 +2354,6 @@ impl MessageProcessor {
             }
         }
 
-        if !plugin_selection.parents.is_empty() && execution.len() > 256 {
-            return Err(TurnStartFailure::invalid_input(
-                "Expanded plugin selection exceeds the internal capability limit",
-            ));
-        }
         Ok(NormalizedTurnCapabilities {
             plugin_capability_ids,
             plugin_selection: (!plugin_selection.parents.is_empty()).then_some(plugin_selection),
@@ -6314,8 +6325,12 @@ impl MessageProcessor {
                     guards
                 } else {
                     drop(early.take());
-                    match super::packages::acquire_plugin_selection_admission(
-                        self.crud_store.as_ref(), &self.plugin_mutation_locks, &thread.workspace_id, snapshot,
+                    let admission = match &execution_authority {
+                        TurnExecutionAuthority::Fresh(_) => super::packages::PluginAdmission::Immediate,
+                        TurnExecutionAuthority::Durable { .. } => super::packages::PluginAdmission::Task,
+                    };
+                    match super::packages::lock_plugin_selection(
+                        self.crud_store.as_ref(), &self.plugin_mutation_locks, &thread.workspace_id, snapshot, admission,
                     ).await {
                         Ok(guards) => guards,
                         Err(error) => { send_turn_start_failure!(acquire_plugin_admission, format!("plugin admission changed; refresh selection: {error}")); return None; }

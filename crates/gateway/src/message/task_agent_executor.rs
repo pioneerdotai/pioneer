@@ -2317,7 +2317,7 @@ impl TaskAgentExecutor {
                     launch.capabilities.as_slice(),
                 )
                 .await
-                .map_err(|message| anyhow!(message))
+                .map_err(super::turn_handlers::TurnStartFailure::into_task_capability_error)
                 .context("failed to normalize composer work capabilities")?;
             // The hidden child is already admitted when CLI preparation runs,
             // so its canonical capabilities must be executable Skill IDs too.
@@ -3221,16 +3221,22 @@ impl TaskAgentExecutor {
             .await?;
 
             if child_mode == ThreadMode::Agent {
-                let action_binding = processor
-                    .prepare_agent_action_binding(
-                        child_turn_id.clone(),
-                        crate::message::agent_action_tools::AgentActionRuntimeBinding::new(
-                            action_adapter,
-                            action_options,
-                            action_capabilities,
-                        ),
-                    )
-                    .await?;
+                let action_binding = close_admitted_task_turn_on_error(
+                    processor,
+                    child_thread_id.as_str(),
+                    child_turn_id.as_str(),
+                    processor
+                        .prepare_agent_action_binding(
+                            child_turn_id.clone(),
+                            crate::message::agent_action_tools::AgentActionRuntimeBinding::new(
+                                action_adapter,
+                                action_options,
+                                action_capabilities,
+                            ),
+                        )
+                        .await,
+                )
+                .await?;
                 processor
                     .register_agent_action_binding(child_turn_id.clone(), action_binding)
                     .await;
@@ -3355,7 +3361,12 @@ impl TaskAgentExecutor {
             }
         }
         let runtime_permission_profile = turn_permission_profile;
-        let _plugin_launch = processor.acquire_task_plugin_launch_guards(task, child_turn_id.as_str()).await?;
+        let _plugin_launch = close_admitted_task_turn_on_error(
+            processor,
+            child_thread_id.as_str(),
+            child_turn_id.as_str(),
+            processor.acquire_task_plugin_launch_guards(task, child_turn_id.as_str()).await,
+        ).await?;
         if subscription {
             match Box::pin(close_admitted_task_turn_on_error(
                 processor, child_thread_id.as_str(), child_turn_id.as_str(),
