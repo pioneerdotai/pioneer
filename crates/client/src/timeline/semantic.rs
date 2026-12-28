@@ -4506,7 +4506,12 @@ fn merge_top_level_loaded_range(
     extends_before: bool,
     extends_after: bool,
 ) {
-    if was_empty || merge_mode == TopLevelPageMergeMode::Reset {
+    // Live rows can extend past either end of the first persisted page.
+    // Both initial pagination boundaries must come from that page.
+    if was_empty
+        || cache.loaded_range == Default::default()
+        || merge_mode == TopLevelPageMergeMode::Reset
+    {
         cache.loaded_range = page.into();
         return;
     }

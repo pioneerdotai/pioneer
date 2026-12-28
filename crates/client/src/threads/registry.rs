@@ -10483,6 +10483,73 @@ mod tests {
     }
 
     #[test]
+    fn draft_history_waits_for_promotion_then_loads_the_first_page() {
+        let core = core();
+        let transport = DraftTransport(Default::default());
+        let id = core
+            .create_workspace_thread_draft(&transport, "ws", ThreadVisibility::Private)
+            .unwrap();
+        let (sender, receiver) = crate::threads::history_scheduler::channel();
+        *core.thread_request_sender.lock().unwrap() = Some(sender);
+        let generation = core.thread_registry.lock().unwrap().stores[&id].generation;
+        core.refresh_thread_timeline_generation(&id, Some(generation));
+        assert!(
+            receiver.try_recv().is_err(),
+            "draft has no persisted history"
+        );
+        assert!(core.thread_semantic_in_flight(&id).is_empty());
+
+        assert!(core.promote_thread(&id));
+        core.refresh_thread_timeline(&id);
+        let request = reconciliation_request(&receiver);
+        assert_eq!(request.id, id);
+        assert!(is_newest_refresh(&request.action));
+    }
+
+    #[test]
+    fn first_live_turn_after_empty_history_uses_newest_without_a_cached_range_walk() {
+        use crate::timeline::semantic::{TimelineRequestStatus, TopLevelPageMergeMode};
+        let core = core();
+        core.upsert_thread(thread("a", "ws"));
+        core.apply_thread_timeline_page(
+            reconciliation_page(vec![], false, false),
+            TopLevelPageMergeMode::Reset,
+        );
+        core.apply_thread_conversation_event("ws", local("a"), None);
+        let snapshot = core.thread_semantic_snapshot("a");
+        let cache = &snapshot.thread("a").unwrap().top_level;
+        assert!(cache.has_loaded_page && !cache.is_empty());
+        assert!(cache.loaded_range.before_cursor.is_none());
+        assert!(cache.loaded_range.after_cursor.is_none());
+        // The server has persisted the user message but the live work row
+        // already extends beyond the page it will return.
+        let live = cache.ordered_blocks().cloned().collect::<Vec<_>>();
+        assert!(live.len() > 1);
+        let (sender, receiver) = crate::threads::history_scheduler::channel();
+        *core.thread_request_sender.lock().unwrap() = Some(sender);
+        core.refresh_thread_timeline("a");
+        let request = reconciliation_request(&receiver);
+        let transport = ReconciliationTransport {
+            calls: Default::default(),
+            reply: |_, params: &ThreadTimelinePageParams| {
+                Ok(reconciliation_server_page(&live[..1], params))
+            },
+        };
+        complete_semantic_operation(&core, &transport, request);
+        assert_eq!(transport.calls.borrow().len(), 1);
+        assert_eq!(
+            transport.calls.borrow()[0].anchor,
+            TimelinePageAnchor::Newest
+        );
+        let snapshot = core.thread_semantic_snapshot("a");
+        let cache = &snapshot.thread("a").unwrap().top_level;
+        assert_eq!(cache.request_status, TimelineRequestStatus::Ready);
+        assert!(cache.loaded_range.before_cursor.is_some());
+        assert!(cache.loaded_range.after_cursor.is_some());
+        assert_eq!(cache.ordered_blocks().count(), live.len());
+    }
+
+    #[test]
     fn canonical_pages_accept_lower_server_timestamps_and_preserve_live_changes_after_begin() {
         use crate::timeline::semantic::{TimelineRequestStatus, TopLevelPageMergeMode};
         let (core, receiver) = reconciliation_core();
@@ -17373,6 +17440,7 @@ const CACHED_TIMELINE_PAGE_LIMIT: u32 = 100;
 const CACHED_TIMELINE_REQUEST_BUDGET: usize = 32;
 
 struct CachedTimelineReconciliation {
+    has_cached_range: bool,
     first_cursor: Option<pioneer_protocol::TimelineCursor>,
     last_cursor: Option<pioneer_protocol::TimelineCursor>,
     last_sort_key: String,
@@ -17412,6 +17480,7 @@ impl CachedTimelineReconciliation {
             .blocks_by_id;
         let baseline_bytes = semantic_buffer_size(baseline, SEMANTIC_CONTINUATION_BYTE_LIMIT);
         let mut walk = Self {
+            has_cached_range: cache.loaded_range != Default::default(),
             first_cursor: cache.loaded_range.before_cursor.clone(),
             last_cursor: cache.loaded_range.after_cursor.clone(),
             last_sort_key: cache.ordered_blocks().last()?.sort_key.clone(),
@@ -17464,6 +17533,9 @@ impl CachedTimelineReconciliation {
         use pioneer_protocol::TimelinePageAnchor;
         self.remaining = self.remaining.saturating_sub(1);
         let next = match &self.anchor {
+            // An empty page followed by live blocks has a baseline to protect,
+            // but no server-issued range to revisit after the newest page.
+            TimelinePageAnchor::Newest if !self.has_cached_range => return Ok(false),
             TimelinePageAnchor::Newest => {
                 // Read the far boundary separately so a result just after the last
                 // cached block is included even when a forward page ends on it.
@@ -22482,7 +22554,12 @@ impl ClientCore {
 
     fn refresh_thread_timeline_generation(&self, id: &str, expected_store: Option<u64>) {
         use crate::timeline::semantic::*;
-        if self.thread_snapshot(id).is_none() {
+        // A runtime draft accepts thread/open for live delivery. History only
+        // becomes readable once the first turn promotes this specific thread.
+        if self
+            .thread_snapshot(id)
+            .is_none_or(|snapshot| snapshot.draft_thread_id.as_deref() == Some(id))
+        {
             return;
         }
         let _ = self.schedule_thread_semantic_request_generation(
