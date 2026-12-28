@@ -265,23 +265,6 @@ pub(crate) async fn prepare_history(
     .await
 }
 
-pub(crate) async fn source_payload(
-    store: &CrudStore,
-    workspace: &str,
-    thread: &str,
-    source: &mut SourceRecord,
-) -> Result<String> {
-    if let Some(payload) = source.payload.take() {
-        #[cfg(test)]
-        let _raw_payloads = observe_payload_batch(std::slice::from_ref(&payload));
-        return Ok(payload);
-    }
-    let payload = reference_payload(store, workspace, thread, &source.reference).await?;
-    #[cfg(test)]
-    let _raw_payloads = observe_payload_batch(std::slice::from_ref(&payload));
-    Ok(payload)
-}
-
 pub(super) async fn take_source_payload_batch(
     store: &CrudStore,
     workspace: &str,

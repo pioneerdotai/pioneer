@@ -14824,7 +14824,7 @@ async fn assert_concurrent_collaborative_tasks_receive_independent_frozen_comman
         "cross-page transport copies preserve the first capture and logical context exactly"
     );
     let mut child_history = assembled.clone();
-    crate::compaction::frozen::hydrate_accepted_own(
+    crate::compaction::frozen::hydrate_accepted_own_literal(
         crud_store.as_ref(),
         &workspace_id,
         parent_thread_id,
@@ -14835,7 +14835,7 @@ async fn assert_concurrent_collaborative_tasks_receive_independent_frozen_comman
     .await
     .unwrap();
     let once = child_history.clone();
-    crate::compaction::frozen::hydrate_accepted_own(
+    crate::compaction::frozen::hydrate_accepted_own_literal(
         crud_store.as_ref(),
         &workspace_id,
         parent_thread_id,

@@ -14629,7 +14629,7 @@ async fn check_nested_task_basis(legacy: bool) {
                 .all(|message| message.provenance.as_ref().unwrap().thread_id == "thread")
         );
         let mut hydrated = history.clone();
-        super::frozen::hydrate_accepted_own(
+        super::frozen::hydrate_accepted_own_literal(
             &f.store,
             "ws",
             "child",
