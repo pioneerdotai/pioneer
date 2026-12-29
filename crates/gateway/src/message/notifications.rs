@@ -2402,8 +2402,8 @@ impl MessageProcessor {
         value: &T,
     ) -> anyhow::Result<()> {
         let payload = serde_json::to_string(value)?;
-        if super::catalog_reads::in_progress() {
-            return Box::pin(super::catalog_reads::deliver(self, connection_id, payload)).await;
+        if let Some(access) = super::catalog_reads::Access::for_reply(connection_id) {
+            return Box::pin(access.deliver(self, payload)).await;
         }
         self.session_manager.send_text(connection_id, payload).await
     }

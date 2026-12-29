@@ -804,11 +804,7 @@ pub(crate) async fn run_normal_connection_inner(
     };
     let dispatch_text =
         |context, payload: String| dispatch_owned(context, Message::Text(payload.into()));
-    let catalogs = config
-        .gateway
-        .thread
-        .parallel_catalog_reads
-        .then(|| Arc::new(catalog_reads::Lane::default()));
+    let catalogs = Arc::new(catalog_reads::Lane::default());
     let mut ordinary = None;
     let read_result = std::panic::AssertUnwindSafe(async {
         loop {
@@ -903,7 +899,7 @@ pub(crate) async fn run_normal_connection_inner(
                         request.as_ref().map_or("other", |r| method_label(&r.method))
                     };
                     let barrier = !handlers.catalogs.is_empty() && catalog_barrier(request.as_ref());
-                    let catalog = catalogs.as_ref().zip(request.as_ref()).filter(|(_, r)| catalog_reads::eligible(r));
+                    let catalog = request.as_ref().filter(|r| catalog_reads::eligible(r));
                     let renewal = request.as_ref().filter(|request| request.method == pioneer_protocol::constants::methods::AUTH_ACCESS_RENEW);
                     let mut renewal_failed = false;
                     let mut ingress_alive = true;
@@ -940,7 +936,7 @@ pub(crate) async fn run_normal_connection_inner(
                                 .await;
                             } else {
                                 let mut catalog_ready = None;
-                                let mode = if let Some((lane, request)) = catalog {
+                                let mode = if let Some(request) = catalog {
                                     // Each retained request owns a bounded frame. Never fall back
                                     // to ordinary ingress when the catalog budget is exhausted.
                                     if handlers.reap().is_err() {
@@ -964,7 +960,7 @@ pub(crate) async fn run_normal_connection_inner(
                                     let mut ctx = connection_context.clone();
                                     ctx.ingress = Some(Box::new(arrived));
                                     let read = catalog_reads::run(
-                                        lane.clone(), auth_service.clone(), message_processor.clone(),
+                                        catalogs.clone(), auth_service.clone(), message_processor.clone(),
                                         ctx, payload.to_string(), selected,
                                     );
                                     if handlers.admit(ConnectionRequestClass::Catalog, read).is_err() {

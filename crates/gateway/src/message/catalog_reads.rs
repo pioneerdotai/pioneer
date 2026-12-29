@@ -93,7 +93,7 @@ impl Lane {
     }
 }
 
-struct Access {
+pub(super) struct Access {
     auth: Arc<GatewayAuthService>,
     connection: ConnectionContext,
     request: JsonRpcRequest,
@@ -148,6 +148,33 @@ pub(super) fn admitted(context: &RequestContext, request: &JsonRpcRequest) {
 }
 
 impl Access {
+    pub(super) fn for_reply(id: ConnectionId) -> Option<Arc<Self>> {
+        CURRENT
+            .try_with(|ticket| {
+                ticket.permit.get()?;
+                let access = ticket.access.get()?;
+                (access.connection.connection_id() == id).then(|| access.clone())
+            })
+            .ok()
+            .flatten()
+    }
+
+    pub(super) async fn deliver(
+        &self,
+        processor: &MessageProcessor,
+        payload: String,
+    ) -> anyhow::Result<()> {
+        processor
+            .session_manager
+            .send_catalog_response(
+                self.connection.connection_id(),
+                self.connection.principal(),
+                payload,
+                || self.check(processor),
+            )
+            .await
+    }
+
     async fn check(&self, processor: &MessageProcessor) -> anyhow::Result<()> {
         let result = Box::pin(self.authorize(processor)).await;
         if result.is_err() {
@@ -249,34 +276,4 @@ pub(super) async fn models(
         Ok(read) => Ok(read.models.into_inner().expect("initialized model read")),
         Err(read) => Ok(read.models.get().expect("initialized model read").clone()),
     }
-}
-
-pub(super) fn in_progress() -> bool {
-    CURRENT
-        .try_with(|ticket| ticket.permit.get().is_some())
-        .unwrap_or(false)
-}
-
-pub(super) async fn deliver(
-    processor: &MessageProcessor,
-    id: ConnectionId,
-    payload: String,
-) -> anyhow::Result<()> {
-    let Some(access) = CURRENT
-        .try_with(|ticket| {
-            ticket.permit.get()?;
-            let access = ticket.access.get()?;
-            (access.connection.connection_id() == id).then(|| access.clone())
-        })
-        .ok()
-        .flatten()
-    else {
-        return processor.session_manager.send_text(id, payload).await;
-    };
-    let sessions = &processor.session_manager;
-    sessions
-        .send_catalog_response(id, access.connection.principal(), payload, || {
-            access.check(processor)
-        })
-        .await
 }

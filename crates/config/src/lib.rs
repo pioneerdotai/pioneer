@@ -1071,19 +1071,12 @@ impl Default for GatewayHookRecoveryConfig {
     }
 }
 
-pub const fn default_parallel_catalog_reads() -> bool {
-    true
-}
-
 pub const fn default_recent_window_hours() -> u16 {
     48
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GatewayThreadConfig {
-    /// Allow validated catalog reads to overlap thread subscriptions and history.
-    #[serde(default = "default_parallel_catalog_reads")]
-    pub parallel_catalog_reads: bool,
     #[serde(default = "default_recent_window_hours")]
     pub recent_window_hours: u16,
     #[serde(default)]

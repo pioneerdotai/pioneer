@@ -1333,18 +1333,6 @@ impl OutboundSocket {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     ) {
-        Self::with_catalogs(f, stalled, true).await
-    }
-
-    async fn with_catalogs(
-        f: &Fixture,
-        stalled: bool,
-        parallel_catalog_reads: bool,
-    ) -> (
-        Self,
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    ) {
         use axum::{Router, extract::ws::WebSocketUpgrade, routing::get};
         let (stop, stop_rx) = watch::channel(false);
         let (finished, completion) = tokio::sync::oneshot::channel();
@@ -1385,7 +1373,6 @@ impl OutboundSocket {
                             concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/default.toml")
                         ))
                         .unwrap();
-                        config.gateway.thread.parallel_catalog_reads = parallel_catalog_reads;
                         if stalled {
                             config.gateway.outbound.write_timeout_ms = 50;
                         }
@@ -1487,56 +1474,6 @@ async fn catalog_wait_allows_open_start_and_newest_before_the_provider_returns()
         wire.completion.await.unwrap().unwrap();
         wire.server.abort_and_join().await;
     }).await.expect("history and subscriptions must not wait for catalog completion");
-}
-
-#[pioneer_postgres_test::postgres_test]
-async fn disabled_parallel_catalog_reads_preserve_serial_replies_and_control_bypass() {
-    use futures_util::SinkExt;
-    use tokio_tungstenite::tungstenite::Message as ClientMessage;
-    let f = Fixture::new().await;
-    tokio::time::timeout(Duration::from_secs(15), async {
-        let (mut wire, _block, _entered) = OutboundSocket::with_catalogs(&f, false, false).await;
-        wire.start_writer.send(()).unwrap();
-        wire.socket
-            .send(ClientMessage::Text(
-                rpc(
-                    "models",
-                    methods::PROVIDER_MODELS_LIST,
-                    json!({"workspace_id":f.workspace,"provider":"openai"}),
-                )
-                .into(),
-            ))
-            .await
-            .unwrap();
-        f.gate.entered.notified().await;
-        for frame in [
-            rpc("open", methods::THREAD_OPEN, json!({"thread_id":THREAD})),
-            rpc(
-                "marker",
-                methods::TURN_CANCEL,
-                json!({"thread_id":THREAD,"turn_id":TURN}),
-            ),
-        ] {
-            wire.socket
-                .send(ClientMessage::Text(frame.into()))
-                .await
-                .unwrap();
-        }
-        // The control marker proves ingress has consumed the open frame.
-        let marker = next_socket_reply(&mut wire.socket).await;
-        assert_eq!(marker["id"], id("marker"), "{marker}");
-        f.gate.release.notify_one();
-        for label in ["models", "open"] {
-            let reply = next_socket_reply(&mut wire.socket).await;
-            assert_eq!(reply["id"], id(label), "{reply}");
-            assert!(reply.get("error").is_none(), "{reply}");
-        }
-        wire.stop.send(true).unwrap();
-        wire.completion.await.unwrap().unwrap();
-        wire.server.abort_and_join().await;
-    })
-    .await
-    .expect("the fallback must keep subscriptions behind discovery");
 }
 
 #[pioneer_postgres_test::postgres_test]
