@@ -133,6 +133,7 @@ pub(crate) struct ConnectionHandlers {
     voice_cancels: JoinSet<()>,
     waits: JoinSet<()>,
     catalogs: JoinSet<()>,
+    catalog_reads: Arc<catalog_reads::Lane>,
     reads: JoinSet<()>,
     package_jobs: JoinSet<()>,
     app_package_bytes: Option<Arc<tokio::sync::Semaphore>>,
@@ -804,7 +805,6 @@ pub(crate) async fn run_normal_connection_inner(
     };
     let dispatch_text =
         |context, payload: String| dispatch_owned(context, Message::Text(payload.into()));
-    let catalogs = Arc::new(catalog_reads::Lane::default());
     let mut ordinary = None;
     let read_result = std::panic::AssertUnwindSafe(async {
         loop {
@@ -877,6 +877,10 @@ pub(crate) async fn run_normal_connection_inner(
                     // This transport control request deliberately bypasses domain dispatch;
                     // auth/refresh remains restricted to credential issuance.
                     let request = serde_json::from_str::<pioneer_protocol::JsonRpcRequest>(&payload).ok();
+                    if request.is_none() && let Some(id) = catalog_reads::cancellation(&payload) {
+                        handlers.catalog_reads.cancel(&id);
+                        continue;
+                    }
                     if let Some(class) = request.as_ref().and_then(|request| connection_request_class(request, payload.len())) {
                         if handlers.admit(class, dispatch_text(connection_context.clone(), payload.to_string())).is_err() {
                             if matches!(class, ConnectionRequestClass::VoiceCancel) {
@@ -960,7 +964,7 @@ pub(crate) async fn run_normal_connection_inner(
                                     let mut ctx = connection_context.clone();
                                     ctx.ingress = Some(Box::new(arrived));
                                     let read = catalog_reads::run(
-                                        catalogs.clone(), auth_service.clone(), message_processor.clone(),
+                                        handlers.catalog_reads.clone(), auth_service.clone(), message_processor.clone(),
                                         ctx, payload.to_string(), selected,
                                     );
                                     if handlers.admit(ConnectionRequestClass::Catalog, read).is_err() {
@@ -1266,6 +1270,19 @@ where
     D: Fn(crate::request_context::ConnectionContext, String) -> C,
     C: Future<Output = ()> + Send + 'static,
 {
+    // A cancellation can be queued behind the very write that is waiting
+    // for this lookup. Only bypass that write for already admitted IDs.
+    if mode == IngressMode::DrainCatalogs {
+        for index in (0..deferred.len()).rev() {
+            if let Message::Text(text) = &deferred[index]
+                && let Some(id) = catalog_reads::cancellation(text)
+                && handlers.catalog_reads.cancel(&id)
+            {
+                deferred.remove(index);
+                handlers.ingress_times.remove(index);
+            }
+        }
+    }
     let mut deferred_bytes: usize = deferred
         .iter()
         .map(|message| match message {
@@ -1394,6 +1411,14 @@ where
                             continue;
                         }
                     }
+                }
+                // Otherwise keep FIFO order so earlier followers can join
+                // before the first caller retires.
+                if mode == IngressMode::DrainCatalogs
+                    && let Message::Text(payload) = &message
+                    && let Some(id) = catalog_reads::cancellation(payload)
+                    && handlers.catalog_reads.cancel(&id) {
+                    continue;
                 }
                 if deferred.len() >= MAX_DEFERRED_FRAMES
                     || bytes > MAX_DEFERRED_BYTES.saturating_sub(deferred_bytes) {

@@ -5,14 +5,13 @@ use crate::auth::GatewayAuthService;
 use crate::authorization::AuthorizationExternalError;
 use crate::request_context::{CanonicalMethod, ConnectionContext, RequestContext};
 use crate::session::ConnectionId;
-use pioneer_protocol::{JsonRpcRequest, ModelPurpose, ProviderModelInfo, constants::methods};
-use pioneer_provider::Provider;
+use pioneer_protocol::{JsonRpcRequest, RequestId, constants::methods};
 use std::cell::{Cell, OnceCell};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 const ACTIVE: usize = 2;
-pub(crate) const MAX_OUTSTANDING: usize = 16;
+pub(crate) use pioneer_protocol::constants::MAX_OUTSTANDING_CATALOG_READS as MAX_OUTSTANDING;
 pub(crate) const MAX_FRAME: usize = 64 * 1024;
 
 pub(crate) fn eligible(request: &JsonRpcRequest) -> bool {
@@ -27,27 +26,12 @@ pub(crate) fn eligible(request: &JsonRpcRequest) -> bool {
     request.jsonrpc == pioneer_protocol::JSONRPC_VERSION
         && explicit("workspace_id")
         && (request.method != methods::CLI_RUNTIME_THREAD_BINDING_GET || explicit("thread_id"))
-        && matches!(
-            request.method.as_str(),
-            methods::PROVIDER_LIST
-                | methods::PROVIDER_MODELS_LIST
-                | methods::PROVIDER_DECISION_MODELS_LIST
-                | methods::PROVIDER_EMBEDDING_MODELS_LIST
-                | methods::PROVIDER_TRANSCRIPTION_MODELS_LIST
-                | methods::CLI_RUNTIME_LIST
-                | methods::CLI_RUNTIME_GET
-                | methods::CLI_RUNTIME_STATUS
-                // Refresh is a snapshot alias. It does not schedule a probe.
-                | methods::CLI_RUNTIME_REFRESH
-                | methods::CLI_RUNTIME_THREAD_BINDING_GET
-                | methods::CLI_RUNTIME_LIST_MODELS
-                | methods::SKILLS_LIST
-        )
+        && pioneer_protocol::constants::is_catalog_read(&request.method)
 }
 
 pub(crate) struct Lane {
     slots: Arc<Semaphore>,
-    flights: Mutex<Vec<Weak<ModelRead>>>,
+    flights: Mutex<Vec<Flight>>,
 }
 
 impl Default for Lane {
@@ -59,48 +43,98 @@ impl Default for Lane {
     }
 }
 
-struct ModelRead {
-    workspace: String,
-    provider: Arc<dyn Provider>,
-    purpose: ModelPurpose,
-    models: tokio::sync::OnceCell<Vec<ProviderModelInfo>>,
+// Parse the body only once when a reply has more than one recipient.
+type SharedBody = Arc<serde_json::Map<String, serde_json::Value>>;
+
+#[derive(serde::Serialize)]
+struct SharedReply<'a> {
+    id: &'a RequestId,
+    #[serde(flatten)]
+    body: &'a serde_json::Map<String, serde_json::Value>,
+}
+
+// Every caller owns an admitted socket task, including followers. Join before
+// acquiring a permit so an entire burst uses one slot and one provider call.
+struct Flight {
+    owner: Arc<Access>,
+    owner_live: bool,
+    followers: Vec<(RequestId, oneshot::Sender<Option<SharedBody>>)>,
+    stop: oneshot::Sender<()>,
 }
 
 impl Lane {
-    // Share only the raw selection result. Every RPC still runs its own
-    // authorization, model disclosure policy, serialization and delivery.
-    fn model_read(
+    fn join(
         &self,
-        workspace: &str,
-        provider: &Arc<dyn Provider>,
-        purpose: ModelPurpose,
-    ) -> Arc<ModelRead> {
+        access: &Arc<Access>,
+        stop: oneshot::Sender<()>,
+    ) -> Option<oneshot::Receiver<Option<SharedBody>>> {
         let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
-        flights.retain(|f| f.strong_count() > 0);
-        if let Some(read) = flights.iter().filter_map(Weak::upgrade).find(|f| {
-            f.workspace == workspace && Arc::ptr_eq(&f.provider, provider) && f.purpose == purpose
-        }) {
-            return read;
+        if let Some(flight) = flights.iter_mut().find(|f| f.owner.matches(access)) {
+            let (tx, rx) = oneshot::channel();
+            flight.followers.push((access.request.id.clone(), tx));
+            return Some(rx);
         }
-        let read = Arc::new(ModelRead {
-            workspace: workspace.to_owned(),
-            provider: provider.clone(),
-            purpose,
-            models: Default::default(),
+        flights.push(Flight {
+            owner: access.clone(),
+            owner_live: true,
+            followers: Vec::new(),
+            stop,
         });
-        flights.push(Arc::downgrade(&read));
-        read
+        None
     }
+
+    fn take(&self, owner: &Access) -> Option<Flight> {
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        let index = flights
+            .iter()
+            .position(|f| std::ptr::eq(f.owner.as_ref(), owner))?;
+        Some(flights.swap_remove(index))
+    }
+
+    pub(crate) fn cancel(&self, id: &RequestId) -> bool {
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        for (index, flight) in flights.iter_mut().enumerate() {
+            if flight.owner.request.id == *id {
+                flight.owner_live = false;
+            } else if let Some(i) = flight.followers.iter().position(|(other, _)| other == id) {
+                let (_, reply) = flight.followers.swap_remove(i);
+                let _ = reply.send(None);
+            } else {
+                continue;
+            }
+            if !flight.owner_live && flight.followers.is_empty() {
+                let _ = flights.swap_remove(index).stop.send(());
+            }
+            return true;
+        }
+        false
+    }
+}
+
+pub(crate) fn cancellation(text: &str) -> Option<RequestId> {
+    if text.len() > 512 || !text.contains(pioneer_protocol::constants::CATALOG_CANCEL) {
+        return None;
+    }
+    let notification: serde_json::Value = serde_json::from_str(text).ok()?;
+    if notification["jsonrpc"] != pioneer_protocol::JSONRPC_VERSION
+        || notification["method"] != pioneer_protocol::constants::CATALOG_CANCEL
+        || notification.get("id").is_some()
+    {
+        return None;
+    }
+    RequestId::new(notification["params"]["id"].as_str()?).ok()
 }
 
 pub(super) struct Access {
     auth: Arc<GatewayAuthService>,
     connection: ConnectionContext,
     request: JsonRpcRequest,
+    revision: u64,
 }
 
 struct Ticket {
     lane: Arc<Lane>,
+    stop: Cell<Option<oneshot::Sender<()>>>,
     selected: Cell<Option<oneshot::Sender<()>>>,
     permit: OnceCell<OwnedSemaphorePermit>,
     auth: Arc<GatewayAuthService>,
@@ -117,7 +151,9 @@ pub(crate) async fn run(
     payload: String,
     selected: oneshot::Sender<()>,
 ) {
+    let (stop, cancelled) = oneshot::channel();
     let ticket = Ticket {
+        stop: Cell::new(Some(stop)),
         lane,
         selected: Cell::new(Some(selected)),
         permit: OnceCell::new(),
@@ -128,26 +164,48 @@ pub(crate) async fn run(
     // the sender releases ingress only after dispatch has finished.
     CURRENT
         .scope(ticket, async {
-            processor.process_request(&connection, &payload).await
+            tokio::select! {
+                biased;
+                Ok(()) = cancelled => {},
+                () = processor.process_request(&connection, &payload) => {},
+            }
+            // Early exits (including denial after waiting) must wake every follower.
+            CURRENT.with(|ticket| {
+                if let Some(access) = ticket.access.get() {
+                    let _ = ticket.lane.take(access);
+                }
+            });
         })
         .await;
 }
 
 // Keep the normalized request that actually passed admission, after the
 // dispatcher has removed the wire-only tracing fields.
-pub(super) fn admitted(context: &RequestContext, request: &JsonRpcRequest) {
+pub(super) fn admitted(
+    processor: &MessageProcessor,
+    context: &RequestContext,
+    request: &JsonRpcRequest,
+) {
     let _ = CURRENT.try_with(|ticket| {
         ticket.access.get_or_init(|| {
             Arc::new(Access {
                 auth: ticket.auth.clone(),
                 connection: context.connection().clone(),
                 request: request.clone(),
+                revision: processor.authorization_invalidation_hub.observed_revision(),
             })
         });
     });
 }
 
 impl Access {
+    fn matches(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.connection.principal() == other.connection.principal()
+            && self.request.method == other.request.method
+            && self.request.params == other.request.params
+    }
+
     pub(super) fn for_reply(id: ConnectionId) -> Option<Arc<Self>> {
         CURRENT
             .try_with(|ticket| {
@@ -164,6 +222,25 @@ impl Access {
         processor: &MessageProcessor,
         payload: String,
     ) -> anyhow::Result<()> {
+        let Some(flight) = CURRENT.with(|ticket| ticket.lane.take(self)) else {
+            return Ok(());
+        };
+        if !flight.followers.is_empty() {
+            let mut body: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&payload)?;
+            body.remove("id");
+            let shared = Arc::new(body);
+            for (_, reply) in flight.followers {
+                let _ = reply.send(Some(shared.clone()));
+            }
+        }
+        if !flight.owner_live {
+            return Ok(());
+        }
+        self.send(processor, payload).await
+    }
+
+    async fn send(&self, processor: &MessageProcessor, payload: String) -> anyhow::Result<()> {
         processor
             .session_manager
             .send_catalog_response(
@@ -193,6 +270,10 @@ impl Access {
     }
 
     async fn authorize(&self, processor: &MessageProcessor) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.revision == processor.authorization_invalidation_hub.observed_revision(),
+            "catalog authorization changed"
+        );
         let current = processor
             .session_manager
             .connection_context(self.connection.connection_id())
@@ -225,18 +306,40 @@ impl Access {
 /// Called immediately after the handler's last connection selection effect.
 /// No ticket is present for calls outside the normal WebSocket pump.
 pub(super) async fn selected(processor: &MessageProcessor) -> bool {
-    let Some((slots, access)) = CURRENT
+    let Some((slots, access, follower)) = CURRENT
         .try_with(|ticket| {
             let access = ticket.access.get()?.clone();
             let signal = ticket.selected.take()?;
+            let follower = ticket
+                .lane
+                .join(&access, ticket.stop.take().expect("one catalog admission"));
             let _ = signal.send(());
-            Some((ticket.lane.slots.clone(), access))
+            Some((ticket.lane.slots.clone(), access, follower))
         })
         .ok()
         .flatten()
     else {
         return true;
     };
+    if let Some(reply) = follower {
+        let id = &access.request.id;
+        let payload = match reply.await {
+            Ok(None) => return false,
+            Ok(Some(body)) => serde_json::to_string(&SharedReply { id, body: &body }),
+            Err(_) => {
+                serde_json::to_string(&AuthorizationExternalError::Unavailable.response(id.clone()))
+            }
+        };
+        match payload {
+            Ok(payload) => {
+                if let Err(error) = Box::pin(access.send(processor, payload)).await {
+                    tracing::debug!(%error, "catalog follower retired");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "catalog response serialization failed"),
+        }
+        return false;
+    }
     let permit = match slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -258,22 +361,4 @@ pub(super) async fn selected(processor: &MessageProcessor) -> bool {
         let _ = ticket.permit.set(permit);
     });
     true
-}
-
-pub(super) async fn models(
-    workspace: &str,
-    provider: &Arc<dyn Provider>,
-    purpose: ModelPurpose,
-) -> anyhow::Result<Vec<ProviderModelInfo>> {
-    let Ok(read) = CURRENT.try_with(|ticket| ticket.lane.model_read(workspace, provider, purpose))
-    else {
-        return provider.list_models_for_selection(purpose).await;
-    };
-    read.models
-        .get_or_try_init(|| provider.list_models_for_selection(purpose))
-        .await?;
-    match Arc::try_unwrap(read) {
-        Ok(read) => Ok(read.models.into_inner().expect("initialized model read")),
-        Err(read) => Ok(read.models.get().expect("initialized model read").clone()),
-    }
 }

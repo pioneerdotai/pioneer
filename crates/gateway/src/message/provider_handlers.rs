@@ -30,7 +30,7 @@ impl MessageProcessor {
         let provider = self
             .provider_registry
             .get_or_create_for_workspace(workspace_id, provider_id)?;
-        let mut models = super::catalog_reads::models(workspace_id, &provider, purpose).await?;
+        let mut models = provider.list_models_for_selection(purpose).await?;
         // The collection key belongs to the selected workspace connection.
         // An adapter may use a registered alias for its own provider name.
         if let Some(definition) = pioneer_provider::provider_definition(provider_id) {
@@ -535,7 +535,7 @@ impl MessageProcessor {
             }
         };
 
-        match super::catalog_reads::models(&workspace_id, &provider, purpose).await {
+        match provider.list_models_for_selection(purpose).await {
             Ok(models) => {
                 let result = ProviderListModelsResponse {
                     provider: params.provider.clone(),
@@ -678,12 +678,9 @@ impl MessageProcessor {
             }
         };
 
-        match super::catalog_reads::models(
-            &workspace_id,
-            &provider,
-            pioneer_protocol::ModelPurpose::Transcription,
-        )
-        .await
+        match provider
+            .list_models_for_selection(pioneer_provider::selection::ModelPurpose::Transcription)
+            .await
         {
             Ok(models) => {
                 let result = ProviderListModelsResponse {

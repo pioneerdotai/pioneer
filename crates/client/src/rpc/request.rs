@@ -125,7 +125,8 @@ impl std::error::Error for JsonRpcResponseError {}
 
 pub type JsonRpcResponseResult = std::result::Result<JsonValue, JsonRpcResponseError>;
 /// A single local request lifetime shared by the waiter, transport and queued frame.
-/// Retiring it never cancels work that may already have reached the gateway.
+/// A claimed catalog read can retire its own waiter on the same socket.
+/// Retiring a waiter never rolls back a mutation.
 #[derive(Clone)]
 pub struct JsonRpcResponseSender {
     state: Arc<Mutex<RequestState>>,
@@ -146,6 +147,7 @@ struct RequestState {
     response: Option<Sender<JsonRpcResponseResult>>,
     deadline: Instant,
     write_started: bool,
+    cancel_catalog: Option<(tokio::sync::mpsc::OwnedPermit<String>, String)>,
     write_finished: Option<Instant>,
     write_receipt: Option<Arc<std::sync::atomic::AtomicBool>>,
     control_slot: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -185,6 +187,7 @@ impl JsonRpcResponseSender {
                 response: Some(response),
                 deadline,
                 write_started: false,
+                cancel_catalog: None,
                 write_finished: None,
                 write_receipt: None,
                 control_slot: None,
@@ -282,6 +285,17 @@ impl JsonRpcResponseSender {
         true
     }
 
+    pub(crate) fn reserve_catalog_cancel(
+        &self,
+        slot: tokio::sync::mpsc::OwnedPermit<String>,
+        id: String,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if state.response.is_some() {
+            state.cancel_catalog = Some((slot, id));
+        }
+    }
+
     pub(crate) fn retire_on_drop(&self) -> impl Drop + use<> {
         RequestWaitGuard(Arc::downgrade(&self.state))
     }
@@ -311,6 +325,7 @@ impl JsonRpcResponseSender {
             observation,
             observation_live,
             write_finished,
+            cancel_catalog,
         ) = {
             let mut state = self.state.lock().unwrap();
             (
@@ -322,6 +337,10 @@ impl JsonRpcResponseSender {
                 state.observation.take(),
                 state.observation_live.take(),
                 state.write_finished,
+                state
+                    .cancel_catalog
+                    .take()
+                    .filter(|_| state.write_started && response.is_none()),
             )
         };
         // insert holds state before registry; release state before acquiring
@@ -330,6 +349,9 @@ impl JsonRpcResponseSender {
             self.remove_registration(registration);
         }
         drop(control_slot);
+        if let Some((slot, id)) = cancel_catalog {
+            slot.send(id);
+        }
         use pioneer_observability::scenario::Outcome;
         let response_outcome = match response.as_ref() {
             Some(Ok(_)) => Outcome::Confirmed,

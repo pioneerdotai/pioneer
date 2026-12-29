@@ -437,6 +437,30 @@ pub mod methods {
     ];
 }
 
+/// One-way transport notification. Only a read on the sending socket can be retired.
+pub const CATALOG_CANCEL: &str = "catalog/cancel";
+
+pub const MAX_OUTSTANDING_CATALOG_READS: usize = 16;
+
+pub fn is_catalog_read(method: &str) -> bool {
+    matches!(
+        method,
+        methods::PROVIDER_LIST
+                | methods::PROVIDER_MODELS_LIST
+                | methods::PROVIDER_DECISION_MODELS_LIST
+                | methods::PROVIDER_EMBEDDING_MODELS_LIST
+                | methods::PROVIDER_TRANSCRIPTION_MODELS_LIST
+                | methods::CLI_RUNTIME_LIST
+                | methods::CLI_RUNTIME_GET
+                | methods::CLI_RUNTIME_STATUS
+                // Refresh is a snapshot alias. It does not schedule a probe.
+                | methods::CLI_RUNTIME_REFRESH
+                | methods::CLI_RUNTIME_THREAD_BINDING_GET
+                | methods::CLI_RUNTIME_LIST_MODELS
+                | methods::SKILLS_LIST
+    )
+}
+
 pub mod events {
     pub const ACCESS_CHANGED: &str = "access/changed";
     pub const AUTHORIZATION_PROJECTION_CHANGED: &str = "authorization/projection_changed";

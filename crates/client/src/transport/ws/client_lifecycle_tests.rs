@@ -460,6 +460,74 @@ impl JsonRpcRequestTransport for ReceiptTransport {
 }
 
 #[tokio::test]
+async fn retiring_a_written_catalog_read_cancels_only_its_own_id() {
+    use pioneer_protocol::constants::{CATALOG_CANCEL, methods};
+    timeout(Duration::from_secs(10), async {
+        let mut f = Fixture::start().await;
+        f.consume_initial_heartbeat().await;
+        let binding = request(&f.commands, methods::CLI_RUNTIME_THREAD_BINDING_GET);
+        assert_eq!(f.next_request().await["id"], binding.id);
+        binding.response.cancel();
+        binding.response.cancel();
+        let retired = f.next_request().await;
+        assert_eq!(retired["method"], CATALOG_CANCEL);
+        assert!(retired.get("id").is_none());
+        assert_eq!(retired["params"]["id"], binding.id);
+
+        let mutation = request(&f.commands, methods::THREAD_START);
+        assert_eq!(f.next_request().await["id"], mutation.id);
+        mutation.response.cancel();
+        let models = request(&f.commands, methods::PROVIDER_MODELS_LIST);
+        assert_eq!(f.next_request().await["id"], models.id);
+        f.reply(&models.id).await;
+        assert!(receive(models.rx).await.is_ok());
+        models.response.cancel();
+        let marker = request(&f.commands, "synthetic/marker");
+        assert_eq!(f.next_request().await["id"], marker.id);
+        f.peer.send(Message::Close(None)).await.unwrap();
+        f.task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_full_catalog_cancel_queue_still_admits_history_and_releases_every_slot() {
+    use pioneer_protocol::constants::{CATALOG_CANCEL, MAX_OUTSTANDING_CATALOG_READS, methods};
+    timeout(Duration::from_secs(10), async {
+        let mut f = Fixture::start().await;
+        f.consume_initial_heartbeat().await;
+        let mut active = Vec::new();
+        for _ in 0..MAX_OUTSTANDING_CATALOG_READS {
+            let call = request(&f.commands, methods::PROVIDER_MODELS_LIST);
+            assert_eq!(f.next_request().await["id"], call.id);
+            active.push(call);
+        }
+        let overflow = request(&f.commands, methods::PROVIDER_MODELS_LIST);
+        assert_eq!(
+            receive(overflow.rx).await.unwrap_err(),
+            crate::rpc::JsonRpcResponseError::transport("catalog.busy")
+        );
+        let page = request(&f.commands, methods::THREAD_TIMELINE_PAGE);
+        assert_eq!(f.next_request().await["id"], page.id);
+        for call in &active {
+            call.response.cancel();
+        }
+        for call in active {
+            let notification = f.next_request().await;
+            assert_eq!(notification["method"], CATALOG_CANCEL);
+            assert_eq!(notification["params"]["id"], call.id);
+        }
+        let fresh = request(&f.commands, methods::PROVIDER_MODELS_LIST);
+        assert_eq!(f.next_request().await["id"], fresh.id);
+        f.peer.send(Message::Close(None)).await.unwrap();
+        f.task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cancel_bypasses_ordinary_backlog_without_displacing_pong_or_reader() {
     timeout(Duration::from_secs(10), async {
         let mut f = Fixture::start().await;

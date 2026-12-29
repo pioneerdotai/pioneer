@@ -833,11 +833,27 @@ async fn connection_writer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     mut voice_cancels: tokio::sync::mpsc::Receiver<WriterFrame>,
     connection_id: u64,
 ) -> String {
+    // A retiring waiter targets only the writer that claimed its frame. Never
+    // compete for the single Pong/renewal slot or carry IDs across reconnects.
+    let (retire, mut retired) = tokio::sync::mpsc::channel::<String>(
+        pioneer_protocol::constants::MAX_OUTSTANDING_CATALOG_READS,
+    );
     let mut prefer_cancel = true;
     let mut fenced = std::collections::VecDeque::new();
     loop {
         let cancel = async {
-            tokio::select! { frame = cancels.recv() => frame, frame = voice_cancels.recv() => frame }
+            tokio::select! {
+                frame = cancels.recv() => frame,
+                frame = voice_cancels.recv() => frame,
+                Some(id) = retired.recv() => {
+                    let payload = serde_json::json!({
+                        "jsonrpc": pioneer_protocol::JSONRPC_VERSION,
+                        "method": pioneer_protocol::constants::CATALOG_CANCEL,
+                        "params": {"id": id}
+                    });
+                    Some(WriterFrame::new(Message::Text(payload.to_string().into()), None))
+                }
+            }
         };
         tokio::pin!(cancel);
         let from_fence = !fenced.is_empty();
@@ -883,12 +899,29 @@ async fn connection_writer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         let Some(frame) = frame else {
             return "websocket writer channel closed".to_owned();
         };
+        let mut finalize = false;
         if !from_fence
-            && matches!(&frame.message, Message::Text(text)
-            if serde_json::from_str::<serde_json::Value>(text).ok()
-                .and_then(|v| v.get("method").and_then(|v| v.as_str()).map(str::to_owned))
-                .is_some_and(|method| method == pioneer_protocol::constants::methods::VOICE_SESSION_FINALIZE))
+            && let Message::Text(text) = &frame.message
+            && let Ok(rpc) = serde_json::from_str::<serde_json::Value>(text)
+            && let Some(method) = rpc["method"].as_str()
         {
+            finalize = method == pioneer_protocol::constants::methods::VOICE_SESSION_FINALIZE;
+            if pioneer_protocol::constants::is_catalog_read(method)
+                && let (Some(request), Some(id)) = (&frame.request, rpc["id"].as_str())
+            {
+                let id = id.to_owned();
+                // Reserve before claiming the write. Retirement cannot lose a
+                // cancellation to a full queue, even during rapid navigation.
+                let Ok(slot) = retire.clone().try_reserve_owned() else {
+                    let _ = request.send(Err(crate::rpc::JsonRpcResponseError::transport(
+                        "catalog.busy",
+                    )));
+                    continue;
+                };
+                request.reserve_catalog_cancel(slot, id);
+            }
+        }
+        if finalize {
             // Capture only the already admitted prefix. The voice budget still
             // owns every payload while this bounded writer-local fence drains.
             let prefix = voice.len();

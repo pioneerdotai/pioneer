@@ -3172,6 +3172,9 @@ impl ClientCore {
             Vec::new(),
         );
         drop(registry);
+        if !added && demand != ClientDemand::Visible {
+            self.retire_hidden_binding(id);
+        }
         if added {
             self.request_thread_presentation(id);
             if let Some(workspace) = restored_workspace {
@@ -3226,6 +3229,9 @@ impl ClientCore {
             .get(id)
             .map(|store| store.coordinator.workspace_id.clone());
         drop(registry);
+        if combined != ClientDemand::Visible {
+            self.retire_hidden_binding(id);
+        }
         if combined != ClientDemand::Suspended {
             self.request_thread_presentation(id);
         }
@@ -7313,6 +7319,44 @@ mod tests {
         core.shutdown();
         wait_history_owner_exit(&waiting);
         assert!(!next_a.is_active());
+    }
+
+    #[test]
+    fn leaving_a_thread_retires_its_binding_only_after_the_last_visible_view_leaves() {
+        for visible in [false, true] {
+            let core = crate::catalog_test_support::settings_client();
+            core.upsert_thread(thread("a", "ws"));
+            core.upsert_thread(thread("b", "ws"));
+            core.activate_thread(Some("a"), Some("ws"));
+            let scope = ClientScope::Timeline {
+                thread_id: "a".into(),
+            };
+            core.thread_demand_changed(
+                &scope,
+                if visible {
+                    ClientDemand::Visible
+                } else {
+                    ClientDemand::Suspended
+                },
+            );
+            let (sender, receiver) = crate::threads::history_scheduler::channel();
+            *core.thread_request_sender.lock().unwrap() = Some(sender);
+            core.schedule_thread_cli_binding("a", "ws").unwrap();
+            let (reservation, _job) = receiver.take_ready_by(|_| true).unwrap();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let response = crate::rpc::JsonRpcResponseSender::new(
+                tx,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            );
+            assert!(receiver.attach(reservation, response.clone()));
+            core.activate_thread(Some("b"), Some("ws"));
+            assert_eq!(response.is_active(), visible);
+            if visible {
+                core.thread_demand_changed(&scope, ClientDemand::Suspended);
+            }
+            assert!(!response.is_active());
+            assert!(!receiver.applicable(reservation));
+        }
     }
 
     #[test]
@@ -19323,6 +19367,10 @@ pub(crate) enum HistoryIdentity {
         turn_id: String,
         attempt: u64,
     },
+    Binding {
+        id: String,
+        generation: u64,
+    },
     Store {
         id: String,
         generation: u64,
@@ -19331,7 +19379,10 @@ pub(crate) enum HistoryIdentity {
 impl HistoryIdentity {
     pub(crate) fn thread(&self) -> &str {
         match self {
-            Self::Semantic { id, .. } | Self::Store { id, .. } | Self::Resume { id, .. } => id,
+            Self::Semantic { id, .. }
+            | Self::Binding { id, .. }
+            | Self::Store { id, .. }
+            | Self::Resume { id, .. } => id,
             Self::Read(r) => &r.thread_id,
         }
     }
@@ -19364,7 +19415,7 @@ impl HistoryIdentity {
                     && store.coordinator.resume.in_progress
                     && store.coordinator.conversation.in_flight_turn_id() == Some(turn_id.as_str())
             }),
-            Self::Store { id, generation } => registry
+            Self::Binding { id, generation } | Self::Store { id, generation } => registry
                 .stores
                 .get(id)
                 .is_some_and(|s| s.generation == *generation),
@@ -19408,7 +19459,7 @@ impl ThreadControllerRequest {
                 id: r.id.clone(),
                 generation: r.generation,
             },
-            Self::Binding { id, generation, .. } => HistoryIdentity::Store {
+            Self::Binding { id, generation, .. } => HistoryIdentity::Binding {
                 id: id.clone(),
                 generation: *generation,
             },
@@ -19582,6 +19633,37 @@ impl ThreadRegistry {
 }
 
 impl ClientCore {
+    // A subscription can survive navigation. Retire only the binding requested
+    // by the old view, and keep it if another visible view still needs it.
+    pub(crate) fn retire_hidden_binding(&self, id: &str) {
+        let sender = self
+            .thread_request_sender
+            .lock()
+            .expect("thread request sender poisoned")
+            .clone();
+        let Some(sender) = sender else { return };
+        let registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        if registry.navigation.active_thread_id() == Some(id)
+            || registry
+                .stores
+                .get(id)
+                .is_some_and(|store| store.demand == ClientDemand::Visible)
+        {
+            return;
+        }
+        let retired = sender.retire_history(
+            |identity| !matches!(identity, HistoryIdentity::Binding { id: target, .. } if target == id),
+            |request| !matches!(request, ThreadControllerRequest::Binding { id: target, .. } if target == id),
+        );
+        drop(registry);
+        for response in retired {
+            response.cancel();
+        }
+    }
+
     pub(crate) fn retire_thread_controller_jobs(&self) {
         let sender = self
             .thread_request_sender

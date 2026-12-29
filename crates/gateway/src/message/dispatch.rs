@@ -529,7 +529,7 @@ impl MessageProcessor {
                                 }
                             };
 
-                            super::catalog_reads::admitted(&context, &request);
+                            super::catalog_reads::admitted(self, &context, &request);
                             // Large start workflows expose dedicated erased futures so constructing them does
                             // not share one native stack frame with every branch in the dispatch match.
                             let handler = if matches!(

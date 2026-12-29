@@ -1476,6 +1476,156 @@ async fn catalog_wait_allows_open_start_and_newest_before_the_provider_returns()
     }).await.expect("history and subscriptions must not wait for catalog completion");
 }
 
+fn cancel_catalog(label: &str) -> tokio_tungstenite::tungstenite::Message {
+    tokio_tungstenite::tungstenite::Message::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "method": pioneer_protocol::constants::CATALOG_CANCEL,
+            "params": { "id": id(label) }
+        })
+        .to_string()
+        .into(),
+    )
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn queued_catalog_duplicates_share_one_lookup_after_the_original_waiter_leaves() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+    let f = Fixture::new().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (mut wire, _block, _entered) = OutboundSocket::new(&f, false).await;
+        wire.start_writer.send(()).unwrap();
+        let mut seeds = Vec::new();
+        for label in ["cold_a", "cold_b"] {
+            let cold = f
+                .processor
+                .workspace_manager
+                .create_workspace(label, Some("Test"))
+                .await
+                .unwrap();
+            seeds.push(rpc(
+                label,
+                methods::CLI_RUNTIME_LIST,
+                json!({"workspace_id":cold.id}),
+            ));
+        }
+        // Occupy both slots before the first model read reaches the provider.
+        let seed = f.processor.gateway_settings_update_lock.lock().await;
+        for frame in seeds {
+            wire.socket
+                .send(ClientMessage::Text(frame.into()))
+                .await
+                .unwrap();
+        }
+        for label in ["owner", "gone", "keep1", "keep2"] {
+            wire.socket
+                .send(ClientMessage::Text(
+                    rpc(
+                        label,
+                        methods::PROVIDER_MODELS_LIST,
+                        json!({"workspace_id":f.workspace,"provider":"openai"}),
+                    )
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        }
+        for label in ["owner", "gone"] {
+            wire.socket.send(cancel_catalog(label)).await.unwrap();
+        }
+        wire.socket
+            .send(ClientMessage::Text(
+                rpc("open", methods::THREAD_OPEN, json!({"thread_id":THREAD})).into(),
+            ))
+            .await
+            .unwrap();
+        let opened = next_socket_reply(&mut wire.socket).await;
+        assert_eq!(opened["id"], id("open"), "{opened}");
+        assert!(opened.get("error").is_none());
+        assert!(f.gate.entered.notified().now_or_never().is_none());
+        drop(seed);
+        f.gate.entered.notified().await;
+        // Only one provider invocation can pass this gate.
+        f.gate.release.notify_one();
+        let mut replies = HashSet::new();
+        for _ in 0..4 {
+            let reply = next_socket_reply(&mut wire.socket).await;
+            assert!(reply.get("error").is_none(), "{reply}");
+            replies.insert(reply["id"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(
+            replies,
+            HashSet::from([id("cold_a"), id("cold_b"), id("keep1"), id("keep2")])
+        );
+        wire.stop.send(true).unwrap();
+        wire.completion.await.unwrap().unwrap();
+        wire.server.abort_and_join().await;
+    })
+    .await
+    .expect("queued duplicates must share one provider invocation");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn last_catalog_cancellation_drops_active_work_without_closing_the_socket() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+    let f = Fixture::new().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (mut wire, _block, _entered) = OutboundSocket::new(&f, false).await;
+        wire.start_writer.send(()).unwrap();
+        for label in ["first", "second"] {
+            wire.socket
+                .send(ClientMessage::Text(
+                    rpc(
+                        label,
+                        methods::PROVIDER_MODELS_LIST,
+                        json!({"workspace_id":f.workspace,"provider":"openai"}),
+                    )
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        }
+        f.gate.entered.notified().await;
+        wire.socket.send(cancel_catalog("first")).await.unwrap();
+        wire.socket
+            .send(ClientMessage::Text(
+                rpc("one", methods::THREAD_OPEN, json!({"thread_id":THREAD})).into(),
+            ))
+            .await
+            .unwrap();
+        let opened = next_socket_reply(&mut wire.socket).await;
+        assert_eq!(opened["id"], id("one"), "{opened}");
+        assert!(opened.get("error").is_none());
+        assert!(f.gate.exited.notified().now_or_never().is_none());
+
+        // The serial workspace selection must not block the cancellation
+        // that frees it. Do not release the provider gate.
+        wire.socket
+            .send(ClientMessage::Text(
+                rpc(
+                    "select",
+                    methods::WORKSPACE_SELECT,
+                    json!({"workspace_id":f.workspace,"make_current":false}),
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+        wire.socket.send(cancel_catalog("second")).await.unwrap();
+        f.gate.exited.notified().await;
+        let selected = next_socket_reply(&mut wire.socket).await;
+        assert_eq!(selected["id"], id("select"), "{selected}");
+        assert!(selected.get("error").is_none(), "{selected}");
+        wire.stop.send(true).unwrap();
+        wire.completion.await.unwrap().unwrap();
+        wire.server.abort_and_join().await;
+    })
+    .await
+    .expect("last cancellation must release discovery without a provider reply");
+}
+
 #[pioneer_postgres_test::postgres_test]
 async fn cold_cli_seed_cannot_delay_history_or_restore_its_workspace() {
     use futures_util::SinkExt;

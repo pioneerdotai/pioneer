@@ -242,9 +242,19 @@ impl Eq for Request {}
 struct Collection {
     publication: Arc<ProviderCollectionPublication>,
     request: Option<Request>,
+    active: Option<crate::rpc::RequestBudget>,
     demand: usize,
     waiters: BTreeMap<u64, mpsc::SyncSender<Arc<ProviderCollectionPublication>>>,
 }
+impl Collection {
+    fn retire(&mut self) {
+        self.request = None;
+        if let Some(active) = self.active.take() {
+            active.cancel();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ProviderStore {
     collections: BTreeMap<ProviderCollectionKey, Collection>,
@@ -257,6 +267,9 @@ pub(crate) struct ProviderStore {
 impl ProviderStore {
     pub(crate) fn stop(&mut self) {
         self.sender.take();
+        for state in self.collections.values_mut() {
+            state.retire();
+        }
         self.collections.clear();
     }
 }
@@ -579,6 +592,7 @@ impl ClientCore {
                     runtime_models: None,
                 }),
                 request: None,
+                active: None,
                 demand: 0,
                 waiters: BTreeMap::new(),
             });
@@ -593,7 +607,7 @@ impl ClientCore {
                 .expect("provider demand exhausted");
         }
         if !allowed {
-            state.request = None;
+            state.retire();
             let mut next = (*state.publication).clone();
             next.request = ProviderLoadState::Forbidden;
             next.failure = None;
@@ -653,7 +667,7 @@ impl ClientCore {
         if state.demand > 0 || !state.waiters.is_empty() || state.request.is_none() {
             return self.navigation_outcome(ClientTransitionOutcome::Noop);
         }
-        state.request = None;
+        state.retire();
         let mut next = (*state.publication).clone();
         next.request = ProviderLoadState::Cancelled;
         next.failure = None;
@@ -702,16 +716,23 @@ impl ClientCore {
             self.cancel_unused_provider_collection(state);
         }
     }
-    fn provider_collection_request_current(&self, request: &Request) -> bool {
-        !self.is_stopped()
-            && self.provider_runtime_epoch() == request.epoch
-            && self
-                .provider_store
-                .lock()
-                .expect("provider store poisoned")
-                .collections
-                .get(&request.key)
-                .is_some_and(|state| state.request.as_ref() == Some(request))
+    fn begin_provider_collection_rpc(
+        &self,
+        request: &Request,
+    ) -> Option<crate::rpc::RequestBudget> {
+        if self.is_stopped() || self.provider_runtime_epoch() != request.epoch {
+            return None;
+        }
+        let mut store = self.provider_store.lock().expect("provider store poisoned");
+        let state = store.collections.get_mut(&request.key)?;
+        if state.request.as_ref() != Some(request) || state.active.is_some() {
+            return None;
+        }
+        let budget = crate::rpc::RequestBudget::new(
+            std::time::Instant::now() + crate::rpc::RPC_REQUEST_TIMEOUT,
+        );
+        state.active = Some(budget.clone());
+        Some(budget)
     }
     fn complete_provider_collection(&self, request: Request, result: anyhow::Result<Response>) {
         if self.is_stopped()
@@ -731,6 +752,7 @@ impl ClientCore {
         else {
             return;
         };
+        state.active = None;
         state.request = None;
         let mut next = (*state.publication).clone();
         let result = match result {
@@ -848,7 +870,7 @@ impl ClientCore {
                 continue;
             }
             let demanded = state.demand > 0 || !state.waiters.is_empty();
-            state.request = None;
+            state.retire();
             let mut next = (*state.publication).clone();
             next.models.clear();
             next.runtime_models = None;
@@ -890,7 +912,7 @@ impl ClientCore {
     pub(crate) fn invalidate_provider_collections(&self) {
         let mut owner = self.provider_store.lock().expect("provider store poisoned");
         for state in owner.collections.values_mut() {
-            state.request = None;
+            state.retire();
             let mut next = (*state.publication).clone();
             next.providers.clear();
             next.definitions.clear();
@@ -955,16 +977,22 @@ impl ClientCore {
                     let Some(core) = weak.upgrade() else {
                         return;
                     };
-                    if !core.provider_collection_request_current(&request) {
+                    use crate::transport::ws::command_sender as rpc;
+                    let Some(budget) = core.begin_provider_collection_rpc(&request) else {
                         continue;
-                    }
-                    let sender = core.transport_runtime().ws_command_sender();
+                    };
+                    let sender = crate::rpc::BudgetedTransport {
+                        transport: core.transport_runtime().ws_command_sender(),
+                        budget,
+                    };
                     drop(core);
                     let key = &request.key;
                     let result = match &key.collection {
-                        ProviderCollection::Catalog => sender
-                            .provider_list(list::provider_list_params(&key.workspace_id))
-                            .map(Response::Catalog),
+                        ProviderCollection::Catalog => rpc::provider_list(
+                            &sender,
+                            list::provider_list_params(&key.workspace_id),
+                        )
+                        .map(Response::Catalog),
                         ProviderCollection::Models { provider, purpose } => {
                             if purpose.is_media() && !list::is_api_provider_key(provider) {
                                 // A stale saved runtime must never trigger CLI/ACP discovery for media generation.
@@ -975,31 +1003,33 @@ impl ClientCore {
                             } else if let Some(runtime) =
                                 list::runtime_id_from_cli_runtime_provider_key(provider)
                             {
-                                sender
-                                    .cli_runtime_list_models(list::cli_runtime_list_models_params(
+                                rpc::cli_runtime_list_models(
+                                    &sender,
+                                    list::cli_runtime_list_models_params(
                                         &key.workspace_id,
                                         runtime,
-                                    ))
-                                    .map(Response::RuntimeModels)
+                                    ),
+                                )
+                                .map(Response::RuntimeModels)
                             } else {
                                 let mut params =
                                     list::provider_list_models_params(&key.workspace_id, provider);
                                 params.purpose = *purpose;
                                 match purpose {
                                     ProviderModelKind::Decision => {
-                                        sender.provider_list_decision_models(params)
+                                        rpc::provider_list_decision_models(&sender, params)
                                     }
                                     ProviderModelKind::Embeddings => {
-                                        sender.provider_list_embedding_models(params)
+                                        rpc::provider_list_embedding_models(&sender, params)
                                     }
                                     ProviderModelKind::Transcription => {
-                                        sender.provider_list_transcription_models(params)
+                                        rpc::provider_list_transcription_models(&sender, params)
                                     }
                                     ProviderModelKind::Chat
                                     | ProviderModelKind::Image
                                     | ProviderModelKind::Video
                                     | ProviderModelKind::Speech => {
-                                        sender.provider_list_models(params)
+                                        rpc::provider_list_models(&sender, params)
                                     }
                                 }
                                 .map(Response::Models)
@@ -1278,7 +1308,7 @@ mod tests {
             &loading,
             &core.provider_collection_snapshot(&key).unwrap()
         ));
-        assert!(core.provider_collection_request_current(&request));
+        assert!(core.begin_provider_collection_rpc(&request).is_some());
         core.complete_provider_collection(request.clone(), Ok(models("openai", &["model"])));
         let ready = read.wait().unwrap();
         core.complete_provider_collection(request, Ok(models("openai", &["other"])));
@@ -1330,12 +1360,15 @@ mod tests {
         let first = core.read_provider_collection(key.clone(), false).unwrap();
         let second = core.read_provider_collection(key.clone(), false).unwrap();
         let stale = requests.try_recv().unwrap();
+        let budget = core.begin_provider_collection_rpc(&stale).unwrap();
         drop(first);
+        assert!(!budget.is_cancelled());
         assert_eq!(
             core.provider_collection_snapshot(&key).unwrap().request(),
             ProviderLoadState::Loading
         );
         drop(second);
+        assert!(budget.is_cancelled());
         let cancelled = core.provider_collection_snapshot(&key).unwrap();
         assert_eq!(cancelled.request(), ProviderLoadState::Cancelled);
         core.complete_provider_collection(stale.clone(), Ok(catalog(&["openai"])));
