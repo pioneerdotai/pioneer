@@ -45080,7 +45080,8 @@ async fn task_anchor_publication_scenario(scenario: &str) {
         return;
     }
 
-    // Exercise the real child lineage/resolver and parent subscription path.
+    // Subscribe to both timelines. Task previews are public, but reasoning
+    // bodies belong to the work detail request, even in the child thread.
     wait_for_thread_manager_turn_status(
         &processor.thread_manager,
         &lineage.child_thread_id,
@@ -45088,6 +45089,12 @@ async fn task_anchor_publication_scenario(scenario: &str) {
         TurnStatus::InProgress,
     )
     .await;
+    assert!(
+        processor
+            .thread_manager
+            .subscribe_connection(&lineage.child_thread_id, connection_id)
+            .await
+    );
     let reasoning_id = "task_child_reasoning";
     assert!(
         processor
@@ -45108,82 +45115,41 @@ async fn task_anchor_publication_scenario(scenario: &str) {
     let previous_lookups = processor
         .progress_item_type_lookup_count
         .load(Ordering::Relaxed);
-    processor
-        .handle_progress_agent_event(AgentProgressEvent::ItemDelta {
-            notification: ItemDeltaNotification {
-                workspace_id: workspace_id.clone(),
-                thread_id: lineage.child_thread_id.clone(),
-                turn_id: lineage.child_turn_id.clone(),
-                item_id: reasoning_id.into(),
-                delta: " 🦀**".into(),
-                stream: Some(ItemDeltaStream::Generic),
-                payload: None,
-                markdown: None,
-                markdown_version: None,
-            },
-        })
-        .await;
-    let forwarded = timeout(Duration::from_secs(2), async {
-        loop {
-            let live = recv_notification_by_method(&mut rx, events::ITEM_AGENT_MESSAGE_DELTA).await;
-            let live: ItemDeltaNotification = serde_json::from_value(live.params.unwrap()).unwrap();
-            if live.item_id == reasoning_id {
-                break live;
-            }
-        }
-    })
-    .await
-    .expect("child reasoning must reach the parent subscriber");
-    assert_eq!(forwarded.thread_id, thread_id);
-    assert_eq!(forwarded.turn_id, turn_id);
-    assert_eq!(forwarded.delta, " 🦀**");
-
-    // Exercise the actual forwarding resolver against a pending target startup.
-    // The source child is running; checking only its turn misses this dependency.
-    let pending_parent = timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(entry) = processor.foreground_starts.admit(thread_id, turn_id) {
-                break entry;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    processor
-        .handle_progress_agent_event(AgentProgressEvent::ItemDelta {
-            notification: ItemDeltaNotification {
-                workspace_id: workspace_id.clone(),
-                thread_id: lineage.child_thread_id.clone(),
-                turn_id: lineage.child_turn_id.clone(),
-                item_id: reasoning_id.into(),
-                delta: "withheld-parent-progress".into(),
-                stream: Some(ItemDeltaStream::AgentMessage),
-                payload: None,
-                markdown: None,
-                markdown_version: None,
-            },
-        })
-        .await;
-    while let Ok(Message::Text(text)) = rx.try_recv() {
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for stream in [ItemDeltaStream::Generic, ItemDeltaStream::AgentMessage] {
+        processor
+            .handle_progress_agent_event(AgentProgressEvent::ItemDelta {
+                notification: ItemDeltaNotification {
+                    workspace_id: workspace_id.clone(),
+                    thread_id: lineage.child_thread_id.clone(),
+                    turn_id: lineage.child_turn_id.clone(),
+                    item_id: reasoning_id.into(),
+                    delta: " 🦀**".into(),
+                    stream: Some(stream),
+                    payload: None,
+                    markdown: None,
+                    markdown_version: None,
+                },
+            })
+            .await;
+    }
+    while let Ok(message) = rx.try_recv() {
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let value: JsonValue = serde_json::from_str(&text).unwrap();
+        let params = &value["params"];
         assert!(
-            value["params"]["delta"] != "withheld-parent-progress",
-            "child reasoning bypassed its actual parent's startup dependency"
+            params["delta"] != " 🦀**"
+                && !(params["item_id"] == reasoning_id && params.get("delta").is_some()),
+            "unexpected reasoning delta: {text}"
         );
     }
-    drop(pending_parent);
-
-    assert_eq!(
-        forwarded.markdown,
-        Some(super::markdown::parse_markdown_document("**проверка 🦀**"))
-    );
     assert_eq!(
         processor
             .progress_item_type_lookup_count
             .load(Ordering::Relaxed),
         previous_lookups,
-        "forwarding reuses the started item type cache"
+        "progress reuses the started item type cache"
     );
 
     processor

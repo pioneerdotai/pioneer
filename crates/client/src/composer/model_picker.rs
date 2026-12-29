@@ -985,7 +985,9 @@ impl ClientCore {
             self.request_composer_model_picker(work.identity, kind, false);
         }
     }
-    pub(crate) fn cancel_composer_model_picker(&self, thread: &str) {
+    // Teardown can run under the authorization lock. Only dismissal of the
+    // picker on a live composer may resume observations that read authorization.
+    pub(crate) fn cancel_composer_model_picker(&self, thread: &str) -> bool {
         let mut store = self.composer_store.lock().expect("composer store poisoned");
         if let Some(current) = store.model_pickers.get(thread).cloned() {
             let mut next = (*current).clone();
@@ -1000,13 +1002,18 @@ impl ClientCore {
             next.models_request.state = ComposerCatalogRequestState::Cancelled;
             self.publish_composer_model_picker(&mut store, next);
             store.model_pickers.remove(thread);
-            if !current.closed && !store.suspended.contains(thread) {
-                drop(store);
-                self.observe_composer_runtime(thread, None, false);
-                self.observe_composer_model_display(thread, None);
-            }
+            return !current.closed && !store.suspended.contains(thread);
+        }
+        false
+    }
+
+    fn dismiss_composer_model_picker(&self, thread: &str) {
+        if self.cancel_composer_model_picker(thread) {
+            self.observe_composer_runtime(thread, None, false);
+            self.observe_composer_model_display(thread, None);
         }
     }
+
     pub(crate) fn composer_model_picker_subscription_changed(
         &self,
         scope: &ClientScope,
@@ -1031,7 +1038,7 @@ impl ClientCore {
             if *count == 0 {
                 store.model_picker_subscriptions.remove(thread_id);
                 drop(store);
-                self.cancel_composer_model_picker(thread_id);
+                self.dismiss_composer_model_picker(thread_id);
             }
         }
     }
@@ -1053,7 +1060,7 @@ impl ClientCore {
         }
         store.model_picker_suspended.insert(thread_id.clone());
         drop(store);
-        self.cancel_composer_model_picker(thread_id);
+        self.dismiss_composer_model_picker(thread_id);
     }
     pub(super) fn enqueue_target(&self, work: super::target::TargetWork) -> bool {
         self.composer_model_picker_requests
@@ -1822,10 +1829,17 @@ mod tests {
                 ));
                 // Also closes the non-deferred session; apply has already happened.
                 core.composer_model_picker_intent(ComposerModelPickerIntent::Close { identity });
-                assert!(Arc::ptr_eq(
-                    &resolved,
-                    &core.composer_snapshot("a").unwrap()
-                ));
+                let closed = published_selection(&core, target, true);
+                assert!(resolved.has_same_submission_prerequisites(&closed));
+                assert_eq!(closed.model_display(), resolved.model_display());
+                if list::is_api_provider_key(target) {
+                    // Only the open picker needed the CLI runtime snapshot.
+                    assert!(closed.runtime_selection().is_none());
+                } else {
+                    assert!(Arc::ptr_eq(&resolved, &closed));
+                }
+                assert!(display.is_empty());
+                assert!(core.provider_runtime_request_for_test("ws").is_none());
             }
         }
     }

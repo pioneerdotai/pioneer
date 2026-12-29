@@ -5560,7 +5560,29 @@ async fn early_public_stop_and_cli_initial_attempt_share_the_exact_writer_fence(
                     .status,
                 pioneer_crud::CliRuntimeTurnAttemptStatus::Interrupted
             );
-            assert!(!harness.cli_session.interrupts.lock().await.is_empty());
+            // Stop won before dispatch, so there is no native turn to interrupt.
+            // The activation task must close MCP and release its session lease.
+            timeout(Duration::from_secs(5), async {
+                while processor
+                    .cli_runtime_session_turn_leases
+                    .lock()
+                    .await
+                    .contains_key(turn)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancelled activation retained the CLI session lease");
+            assert!(
+                harness
+                    .cli_session
+                    .mcp_terminals
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|id| id == turn)
+            );
         }
         assert!(
             store

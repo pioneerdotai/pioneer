@@ -335,6 +335,7 @@ fn ready_native_composer_requires_application_draw_and_once_only_acknowledgement
             action,
         });
     }
+    core.confirm_selected_model_for_test("a", "workspace");
     assert!(
         core.composer_snapshot("a")
             .unwrap()
