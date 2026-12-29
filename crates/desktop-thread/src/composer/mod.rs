@@ -92,7 +92,10 @@ impl ComposerView {
     }
 
     fn composer_scoped_write_allowed(&self) -> bool {
-        if !self.composer_domain().mode_policy().uses_model {
+        if self.composer_domain().workflow_answer().is_some() {
+            self.thread_presentation_capabilities(&self.thread_id)
+                .is_some_and(|p| p.can_respond_to_agent_requests)
+        } else if !self.composer_domain().mode_policy().uses_model {
             self.can_write_active_thread_presentation()
         } else {
             self.can_start_active_thread_agent_presentation()

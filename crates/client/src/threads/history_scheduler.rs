@@ -219,7 +219,10 @@ impl ThreadControllerSender {
             return Ok(());
         }
         if pending.active.iter().any(|a| {
-            !a.retired && a.identity.semantic() && a.identity == item.value.history_identity()
+            !a.retired
+                && (a.identity.semantic()
+                    || matches!(a.identity, super::registry::HistoryIdentity::Binding { .. }))
+                && a.identity == item.value.history_identity()
         }) {
             if let Some((queue, bytes)) = &item.queue {
                 queue.coalesced_send(*bytes);
@@ -260,7 +263,9 @@ impl ThreadControllerReceiver {
         let barrier_waiting = p.jobs.iter().any(|item| {
             !matches!(
                 item.value,
-                ThreadControllerRequest::Semantic(_) | ThreadControllerRequest::Subscribe(_)
+                ThreadControllerRequest::Semantic(_)
+                    | ThreadControllerRequest::Subscribe(_)
+                    | ThreadControllerRequest::Binding { .. }
             )
         });
         let eligible = |item: &Item| {
@@ -268,22 +273,38 @@ impl ThreadControllerReceiver {
                 return true;
             }
             let key = item.value.history_identity();
-            p.active.is_empty()
+            // A binding reads catalog data. Keep one in flight independently of
+            // the two history reservations, including for the same thread.
+            let binding = |id: &super::registry::HistoryIdentity| {
+                matches!(id, super::registry::HistoryIdentity::Binding { .. })
+            };
+            if binding(&key) {
+                return !p.active.iter().any(|a| binding(&a.identity));
+            }
+            let history = || p.active.iter().filter(|a| !binding(&a.identity));
+            history().next().is_none()
                 || (key.semantic()
                     && !barrier_waiting
-                    && p.active.len() < 2
-                    && p.active
-                        .iter()
+                    && history().count() < 2
+                    && history()
                         .all(|a| a.identity.semantic() && a.identity.thread() != key.thread()))
         };
         let low = p
             .jobs
             .iter()
             .position(|i| eligible(i) && !interactive(&i.value));
-        let high = p
-            .jobs
-            .iter()
-            .position(|i| eligible(i) && interactive(&i.value));
+        // Within the interactive budget, admit a visible subscription or
+        // first page before older viewport reads. Keep FIFO within each class.
+        let mut high = None;
+        for (index, item) in p.jobs.iter().enumerate() {
+            let opening = item.value.starts_opening();
+            if (high.is_none() || opening) && eligible(item) && interactive(&item.value) {
+                high = Some(index);
+                if opening {
+                    break;
+                }
+            }
+        }
         let index = if p.interactive_streak >= INTERACTIVE_BURST {
             low.or(high)
         } else {

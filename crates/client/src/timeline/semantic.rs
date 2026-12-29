@@ -404,6 +404,14 @@ impl TurnWorkRangeCache {
         ids
     }
 
+    pub(crate) fn work_items_to_refresh(&self) -> Vec<TurnWorkItemId> {
+        let mut ids = self.running_work_item_ids();
+        ids.extend(self.stale_work_item_ids().into_iter().map(str::to_owned));
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     pub fn running_work_item_ids(&self) -> Vec<TurnWorkItemId> {
         let mut ids = self
             .items_by_id
@@ -434,6 +442,7 @@ pub fn terminal_turn_work_reconciliation(
     };
     let running_work_item_ids = state
         .thread(thread_id)
+        .filter(|thread| !thread.work_details_collapsed(turn_id))
         .and_then(|thread| thread.work_range(turn_id))
         .map(TurnWorkRangeCache::running_work_item_ids)
         .unwrap_or_default();
@@ -555,6 +564,14 @@ impl ThreadSemanticTimelineState {
                 turn_id,
                 ..TurnWorkRangeCache::default()
             })
+    }
+
+    pub(crate) fn work_details_collapsed(&self, turn_id: &str) -> bool {
+        // Live item changes can arrive before their group.
+        self.cached_turn_work_block(turn_id).map_or_else(
+            || self.expansion.decision_for_turn(turn_id) == TurnWorkExpansionDecision::Collapsed,
+            |work| !resolve_work_expanded(work, &self.expansion),
+        )
     }
 
     pub fn cached_turn_work_block(&self, turn_id: &str) -> Option<&TurnWorkBlock> {

@@ -1906,10 +1906,12 @@ mod tests {
             gateway_links::{Machine, Space, Status},
             linked_tasks::{ComposerExecutor, ComposerGateway},
         };
+        let auth = core.current_auth_ticket();
         let mut store = core.composer_store.lock().unwrap();
         let draft = Arc::make_mut(store.drafts.get_mut("a").unwrap());
         let id = draft.draft_id();
         let t = &mut draft.targets;
+        t.discovery_ticket = Some(auth);
         t.editing = true;
         t.gateway = publication.map(|_| "B".to_string());
         t.workspace = publication.map(String::from);

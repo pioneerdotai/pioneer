@@ -21,6 +21,7 @@ use std::sync::Arc;
 struct ComposerThreadInputs {
     workspace_id: String,
     is_draft: bool,
+    is_closed: bool,
     has_in_flight_turn: bool,
     is_cancelling: bool,
     conversation_can_submit: bool,
@@ -336,14 +337,17 @@ impl ComposerView {
         let input = self.composer_input.as_ref()?;
         // Pending creation, missing authorization and stale draft owners do
         // not provide a safe baseline for suppressing a notification.
-        coordinator.thread()?;
+        let is_closed =
+            coordinator.thread()?.status == pioneer_client::threads::scope::ThreadStatus::Closed;
         self.identity_input.as_ref()?.current_auth.as_ref()?;
         input.authorization_fingerprint()?;
         if coordinator.workspace_id.is_empty() || input.thread_id() != self.composer_key {
             return None;
         }
         // Only modes that observe the tools catalog need its revision fence.
-        let catalog_revision = if input.domain().mode_policy().allows_tools {
+        let catalog_revision = if input.domain().mode_policy().allows_tools
+            && !input.domain().skill_selections.is_empty()
+        {
             let catalog = self.client.composer_catalog_snapshot(&self.composer_key)?;
             if catalog.thread_id != self.composer_key || catalog.draft_id != input.draft_id() {
                 return None;
@@ -363,6 +367,7 @@ impl ComposerView {
         Some(ComposerThreadInputs {
             workspace_id: coordinator.workspace_id.clone(),
             is_draft,
+            is_closed,
             has_in_flight_turn: active.has_in_flight_turn(),
             is_cancelling: active.is_cancelling_turn(),
             conversation_can_submit: thread.conversation().can_submit_message(),
@@ -452,6 +457,7 @@ impl ComposerView {
         }
         if let Some(input) = &self.composer_input
             && input.domain().mode_policy().allows_tools
+            && !input.domain().skill_selections.is_empty()
         {
             self.client.composer_catalog_intent(
                 pioneer_client::composer::catalog::ComposerCatalogIntent::Observe {
@@ -1565,7 +1571,7 @@ mod tests {
                 fixture.synchronize();
                 fixture.composer.read_with(fixture.cx, |view, _| {
                     let inputs = view.thread_inputs().expect("synchronized composer");
-                    assert_eq!(inputs.catalog_revision.is_some(), mode == ThreadMode::Agent);
+                    assert!(inputs.catalog_revision.is_none());
                 });
                 notifications.set(0);
                 fixture.update_thread_metadata();
@@ -1915,6 +1921,9 @@ mod tests {
                         action,
                     });
                 }
+                fixture
+                    .client
+                    .confirm_selected_model_for_test("a", "workspace");
                 for catalog in [
                     None,
                     Some(StartupStageState::Pending),
@@ -2184,6 +2193,9 @@ mod tests {
                 &fixture.client,
                 serde_json::from_value(json!({"workspace_id":"workspace","revision":2,"runtime":runtime,"removed":false})).unwrap(),
             );
+            fixture
+                .client
+                .confirm_selected_model_for_test("a", "workspace");
             assert!(
                 fixture
                     .client

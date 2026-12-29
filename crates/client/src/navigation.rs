@@ -634,7 +634,7 @@ impl ClientCore {
         let transition = self.publish_navigation_observed(&mut registry, opening.as_ref());
         drop(registry);
         if let Some(id) = previous {
-            self.retire_hidden_binding(&id);
+            self.retire_hidden_thread_reads(&id);
         }
         transition
     }
@@ -733,7 +733,7 @@ impl ClientCore {
             let transition = self.publish_navigation_observed(&mut registry, opening.as_ref());
             drop(registry);
             if let Some(id) = previous {
-                self.retire_hidden_binding(&id);
+                self.retire_hidden_thread_reads(&id);
             }
             transition
         } else {

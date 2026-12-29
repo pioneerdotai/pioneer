@@ -1022,7 +1022,7 @@ impl ClientCore {
             None
         } else {
             policy.and_then(|policy| {
-                let mode = input.domain().selected_mode;
+                let mode = input.domain().mode_policy().mode;
                 let draft = workspace
                     .as_deref()
                     .is_some_and(|workspace| registry.navigation.draft(workspace) == Some(id));
@@ -1034,7 +1034,9 @@ impl ClientCore {
                     let permissions = crate::authorization::thread_presentation_capabilities(
                         snapshot.thread.as_ref().map(|thread| &thread.capabilities),
                     );
-                    if mode == pioneer_protocol::ThreadMode::Message {
+                    if input.domain().workflow_answer().is_some() {
+                        permissions.can_respond_to_agent_requests
+                    } else if mode == pioneer_protocol::ThreadMode::Message {
                         permissions.can_write
                     } else {
                         permissions.can_start_turn
@@ -1051,6 +1053,7 @@ impl ClientCore {
                     return None;
                 }
                 if mode != pioneer_protocol::ThreadMode::Message
+                    && input.targets.saved.is_none()
                     && !crate::composer::model_selection::has_complete_composer_model_selection(
                         input.domain().selected_provider.as_deref(),
                         input.domain().selected_model.as_deref(),
@@ -1063,7 +1066,22 @@ impl ClientCore {
                 {
                     return Some(ComposerReadiness::SetupRequired);
                 }
-                if mode != pioneer_protocol::ThreadMode::Message {
+                if mode != pioneer_protocol::ThreadMode::Message && input.targets.saved.is_some() {
+                    if input.targets.loading {
+                        return None;
+                    }
+                    if !input.model_ready_for_submission() {
+                        return Some(ComposerReadiness::SetupRequired);
+                    }
+                } else if mode != pioneer_protocol::ThreadMode::Message {
+                    use crate::composer::model_display::ComposerModelDisplayRequestState as State;
+                    match input.selected_model_request() {
+                        Some(State::Ready) => {}
+                        Some(State::Failed { .. } | State::Cancelled) => {
+                            return Some(ComposerReadiness::Degraded);
+                        }
+                        _ => return None,
+                    }
                     let selected_cli =
                         input.domain().selected_provider.as_deref().and_then(
                             crate::providers::list::runtime_id_from_cli_runtime_provider_key,
@@ -1077,26 +1095,15 @@ impl ClientCore {
                                 && selection.selected_provider == input.domain().selected_provider
                                 && Some(selection.workspace_id.as_str()) == workspace.as_deref()
                         })?;
-                        match &selection.request.state {
-                            crate::composer::catalog::ComposerCatalogRequestState::Idle
-                            | crate::composer::catalog::ComposerCatalogRequestState::Loading => {
-                                return None;
-                            }
-                            crate::composer::catalog::ComposerCatalogRequestState::Failed {
-                                ..
-                            }
-                            | crate::composer::catalog::ComposerCatalogRequestState::Cancelled => {
-                                return Some(ComposerReadiness::Degraded);
-                            }
-                            crate::composer::catalog::ComposerCatalogRequestState::Ready => {}
-                        }
+                        use crate::composer::catalog::ComposerCatalogRequestState as Request;
+                        use crate::providers::runtime::ProviderRuntimeRequestState as Discovery;
                         let discovery = runtime.as_ref().filter(|runtime| {
                             Some(runtime.workspace_id()) == workspace.as_deref()
                         })?;
-                        if *discovery.request()
-                            != crate::providers::runtime::ProviderRuntimeRequestState::Ready
+                        if selection.request.state == Request::Cancelled
+                            || *discovery.request() == Discovery::Cancelled
                         {
-                            return None;
+                            return Some(ComposerReadiness::Degraded);
                         }
                         let row = discovery
                             .runtimes()
@@ -1111,13 +1118,23 @@ impl ClientCore {
                         if input.selected_provider_ready() != ready {
                             return None;
                         }
-                        if row.is_some_and(|row| {
-                            row.runtime().status
-                                == crate::providers::types::RuntimeStatus::Initializing
-                        }) {
-                            return None;
-                        }
+                        // A repeat probe does not block Send while the authenticated
+                        // selection and the current runtime still agree on a usable row.
                         if !ready {
+                            if matches!(selection.request.state, Request::Failed { .. })
+                                || *discovery.request() == Discovery::Failed
+                            {
+                                return Some(ComposerReadiness::Degraded);
+                            }
+                            if selection.request.state != Request::Ready
+                                || *discovery.request() != Discovery::Ready
+                                || row.is_some_and(|row| {
+                                    row.runtime().status
+                                        == crate::providers::types::RuntimeStatus::Initializing
+                                })
+                            {
+                                return None;
+                            }
                             return Some(ComposerReadiness::SetupRequired);
                         }
                     }
@@ -1125,10 +1142,10 @@ impl ClientCore {
                 if input
                     .operation()
                     .is_some_and(|operation| operation.pending())
-                    || registry
-                        .stores
-                        .get(id)
-                        .is_some_and(|store| !store.coordinator.conversation.can_submit_message())
+                    || (mode != pioneer_protocol::ThreadMode::Message
+                        && registry.stores.get(id).is_some_and(|store| {
+                            !store.coordinator.conversation.can_submit_message()
+                        }))
                 {
                     return Some(ComposerReadiness::Busy);
                 }

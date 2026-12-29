@@ -747,7 +747,6 @@ impl TimelineView {
             self.avatar_http = None;
         }
         self.identity_input = identity;
-        let previous_connection = self.connection_state;
         self.connection_state = payload(ClientScope::Session)
             .and_then(|p| {
                 p.typed::<pioneer_client::gateway::session_controller::GatewaySessionPublication>()
@@ -802,13 +801,6 @@ impl TimelineView {
                     {
                         tracing::warn!(%error, "Thread binding admission failed");
                     }
-                    if previous_session.is_some()
-                        && previous_connection != GatewayConnectionState::Connected
-                    {
-                        self.reconcile_semantic_timeline_after_reconnect(cx);
-                    } else {
-                        self.request_semantic_thread_newest_page(self.thread_id.clone(), cx);
-                    }
                 }
             }
         }
@@ -826,11 +818,6 @@ impl TimelineView {
         } else {
             self.client.thread_capability_intent(
                 pioneer_client::threads::capabilities::ThreadCapabilityIntent::Observe {
-                    thread_id: self.thread_id.clone(),
-                },
-            );
-            self.client.thread_member_intent(
-                pioneer_client::threads::members::ThreadMemberIntent::Observe {
                     thread_id: self.thread_id.clone(),
                 },
             );

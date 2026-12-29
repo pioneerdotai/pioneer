@@ -13,6 +13,12 @@ impl ClientCore {
     ) -> anyhow::Result<()> {
         let opening = self.begin_opening(Some(id), source);
         let correlation = opening.correlation();
+        // An ID-only open selects its store after the ACK. Cover the gap
+        // until page admission, including concurrent opens and failures.
+        self.thread_registry
+            .lock()
+            .expect("thread registry poisoned")
+            .opening_selections += 1;
         let result = correlation.run(|| {
             anyhow::ensure!(
                 !id.trim().is_empty() && !self.is_stopped(),
@@ -20,6 +26,14 @@ impl ClientCore {
             );
             self.open_existing_thread_subscription(id, &opening)
         });
+        {
+            let mut registry = self
+                .thread_registry
+                .lock()
+                .expect("thread registry poisoned");
+            registry.opening_selections -= 1;
+            self.resume_directory_refresh(&mut registry);
+        }
         if let Err(error) = &result {
             opening.finish(super::opening::failure(error));
         }

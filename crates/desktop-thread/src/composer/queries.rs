@@ -199,7 +199,7 @@ impl ComposerView {
     pub(super) fn has_complete_composer_model_selection(&self) -> bool {
         self.composer_input
             .as_ref()
-            .is_some_and(|input| input.has_complete_model_selection())
+            .is_some_and(|input| input.model_ready_for_submission())
     }
     pub(super) fn composer_upload_in_progress(&self) -> bool {
         use pioneer_client::composer::store::ComposerOperationStatus;
@@ -229,22 +229,12 @@ impl ComposerView {
                     operation.kind == ComposerOperationKind::EditMessage && operation.pending()
                 })
     }
-    pub(super) fn thread_member_directory_loading(&self) -> bool {
-        self.thread_member_input.as_ref().is_some_and(|p| {
-            p.workspace_request == pioneer_client::threads::members::ThreadMemberReadState::Loading
-        })
-    }
 }
 
 use pioneer_client::providers::presentation::ProviderModelDisplayState;
 impl ComposerView {
     pub(super) fn composer_model_display_state(&self) -> ProviderModelDisplayState {
-        use pioneer_client::composer::model_display::ComposerModelDisplayRequestState;
-        let Some(input) = self
-            .composer_input
-            .as_ref()
-            .filter(|p| p.selected_provider_ready())
-        else {
+        let Some(input) = self.composer_input.as_ref() else {
             return ProviderModelDisplayState::Missing;
         };
         let domain = input.domain();
@@ -259,14 +249,10 @@ impl ComposerView {
             return ProviderModelDisplayState::Label(label.clone());
         }
         // Optional metadata can be missing on restore or during a refresh.
-        if domain.model_manually_selected
-            && let Some((_, model)) = selected
-        {
+        if let Some((_, model)) = selected {
             return ProviderModelDisplayState::Label(model.to_owned());
         }
-        if display.is_some_and(|d| d.request == ComposerModelDisplayRequestState::Loading)
-            || (display.is_none() && self.composer_model_selection_pending())
-        {
+        if self.composer_model_selection_pending() {
             ProviderModelDisplayState::Loading
         } else {
             ProviderModelDisplayState::Missing

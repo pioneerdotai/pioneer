@@ -53,7 +53,27 @@ pub struct ComposerModelPickerPublication {
     pub closed: bool,
     pub providers_request: ComposerCatalogRequest,
     pub models_request: ComposerCatalogRequest,
+    #[serde(skip)]
+    pub models_auth: (u64, Option<u64>),
 }
+pub(super) fn model_matches_purpose(
+    model: &ProviderModelInfo,
+    purpose: pioneer_protocol::ModelPurpose,
+) -> bool {
+    purpose.media_output().is_none_or(|modality| {
+        model.active != Some(false)
+            && model
+                .capabilities
+                .output_modalities
+                .as_ref()
+                .is_some_and(|output| {
+                    output
+                        .iter()
+                        .any(|value| value.eq_ignore_ascii_case(modality))
+                })
+    })
+}
+
 impl ComposerModelPickerPublication {
     fn use_published_models(&mut self, saved: &super::target::SavedTarget) {
         self.selector.set_published_providers(
@@ -500,6 +520,7 @@ impl ClientCore {
                 closed: false,
                 providers_request: Default::default(),
                 models_request: Default::default(),
+                models_auth: Default::default(),
             };
             if let Some(saved) = &draft.targets.saved {
                 let chosen = saved.destination.as_ref();
@@ -521,6 +542,14 @@ impl ClientCore {
                 next.selected_service_mode = None;
                 next.use_published_models(saved);
                 return self.publish_composer_model_picker(&mut store, next);
+            }
+            // Let the interactive picker own discovery while it is open.
+            // Releasing the background waiter keeps other consumers intact.
+            if matches!(
+                draft.selected_model_request(),
+                Some(super::model_display::ComposerModelDisplayRequestState::Loading)
+            ) {
+                self.invalidate_composer_model_display(&mut store, &thread_id);
             }
             let transition = self.publish_composer_model_picker(&mut store, next);
             drop(store);
@@ -711,6 +740,7 @@ impl ClientCore {
             request = None;
         }
         let remote = saved.is_some();
+        let closed = next.closed;
         if apply {
             self.apply_composer_model_picker_selection(&mut store, &next, &workspace);
         }
@@ -719,7 +749,7 @@ impl ClientCore {
         if let Some(request) = request {
             self.request_composer_model_picker(identity.clone(), request, false);
         }
-        if apply && !remote {
+        if (apply || closed) && !remote {
             // Reconcile the applied provider from the retained runtime snapshot,
             // outside the composer lock and without requesting a runtime refresh.
             self.observe_composer_runtime(&identity.thread_id, None, false);
@@ -912,20 +942,14 @@ impl ClientCore {
             }
             ModelPickerResult::Models(result) => match result {
                 Ok(mut response) => {
-                    if let Some(modality) = next.purpose.media_output() {
-                        response.models.retain(|model| {
-                            model.active != Some(false)
-                                && model.capabilities.output_modalities.as_ref().is_some_and(
-                                    |output| {
-                                        output
-                                            .iter()
-                                            .any(|value| value.eq_ignore_ascii_case(modality))
-                                    },
-                                )
-                        });
+                    if next.purpose.is_media() {
+                        response
+                            .models
+                            .retain(|model| model_matches_purpose(model, next.purpose));
                     }
                     next.selector.apply_provider_models_success(response);
                     next.models_request.state = ComposerCatalogRequestState::Ready;
+                    next.models_auth = work.auth;
                     next.validate_effort();
                 }
                 Err(message) => {
@@ -976,6 +1000,11 @@ impl ClientCore {
             next.models_request.state = ComposerCatalogRequestState::Cancelled;
             self.publish_composer_model_picker(&mut store, next);
             store.model_pickers.remove(thread);
+            if !current.closed && !store.suspended.contains(thread) {
+                drop(store);
+                self.observe_composer_runtime(thread, None, false);
+                self.observe_composer_model_display(thread, None);
+            }
         }
     }
     pub(crate) fn composer_model_picker_subscription_changed(
@@ -2632,6 +2661,7 @@ impl ClientMutationAuthority {
         providers: ProviderListResponse,
         models: ProviderListModelsResponse,
     ) {
+        let auth = core.current_auth_ticket();
         let mut store = core.composer_store.lock().expect("composer store poisoned");
         let current = store
             .model_pickers
@@ -2644,6 +2674,7 @@ impl ClientMutationAuthority {
         next.selector.apply_provider_models_success(models);
         next.providers_request.state = ComposerCatalogRequestState::Ready;
         next.models_request.state = ComposerCatalogRequestState::Ready;
+        next.models_auth = auth;
         core.publish_composer_model_picker(&mut store, next);
     }
 }

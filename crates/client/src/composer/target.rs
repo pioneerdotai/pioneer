@@ -56,6 +56,8 @@ pub struct TargetState {
     pub loading: bool,
     pub failed: bool,
     pub generation: u64,
+    #[serde(skip)]
+    pub(super) discovery_ticket: Option<(u64, Option<u64>)>,
 }
 pub(super) fn provider_label(e: &ComposerExecutor) -> String {
     match e.executor.backend {
@@ -144,10 +146,13 @@ impl TargetState {
             })
     }
     pub fn ready(&self, d: &ComposerDomainState) -> bool {
-        self.saved
-            .as_ref()
-            .and_then(|s| s.destination.as_ref())
-            .is_some()
+        !self.loading
+            && !self.failed
+            && self
+                .saved
+                .as_ref()
+                .and_then(|s| s.destination.as_ref())
+                .is_some()
             && d.selected_mode.uses_text_model()
             && d.attachments.is_empty()
             && ((d.capabilities.is_empty() && d.skill_selections.is_empty())
@@ -272,6 +277,23 @@ pub(super) struct TargetWork {
 }
 impl ClientCore {
     pub(crate) fn refresh_composer_targets(&self, thread: Option<&str>) {
+        // An explicit invalidation also expires the lookup for covered drafts.
+        // They will revalidate on activation without starting a background RPC now.
+        {
+            let mut store = self.composer_store.lock().expect("composer store poisoned");
+            for (key, draft) in &mut store.drafts {
+                if !draft.targets.editing
+                    && draft.targets.discovery_ticket.is_some()
+                    && thread.is_none_or(|id| composer_target_thread(key) == id)
+                {
+                    std::sync::Arc::make_mut(draft).targets.discovery_ticket = None;
+                }
+            }
+        }
+        self.prepare_thread_targets(thread);
+    }
+
+    pub(crate) fn prepare_thread_targets(&self, thread: Option<&str>) {
         let active = {
             let store = self.composer_store.lock().expect("composer store poisoned");
             store
@@ -286,7 +308,7 @@ impl ClientCore {
                 .collect::<Vec<_>>()
         };
         for (key, draft) in active {
-            self.choose_composer_target(&key, draft, TargetAction::Refresh);
+            self.update_composer_target(&key, draft, None);
         }
     }
 
@@ -296,6 +318,19 @@ impl ClientCore {
         draft: DraftId,
         action: TargetAction,
     ) -> ClientTransition {
+        self.update_composer_target(thread, draft, Some(action))
+    }
+
+    pub(super) fn update_composer_target(
+        &self,
+        thread: &str,
+        draft: DraftId,
+        action: Option<TargetAction>,
+    ) -> ClientTransition {
+        // Activation and the subscription ACK race. Check the ticket under
+        // the same lock that records it. A user retry always starts a lookup.
+        let prepare = action.is_none();
+        let action = action.unwrap_or(TargetAction::Refresh);
         // An unbound draft has no authenticated conversation to query.
         // The coordinator refreshes discovery when its scope becomes ready.
         if matches!(action, TargetAction::Refresh)
@@ -342,8 +377,30 @@ impl ClientCore {
         if let Some(name) = workspace {
             t.active_workspace = name;
         }
+        let returning_to_local =
+            matches!(action, TargetAction::Save) && t.gateway.is_none() && t.saved.is_some();
         let query = match action {
-            TargetAction::Refresh if !t.editing => true,
+            TargetAction::Refresh if !t.editing => {
+                // Local drafts need only the button label. Discovery starts
+                // when the user opens the picker or has a saved destination.
+                if t.saved.is_none()
+                    || (prepare && t.discovery_ticket == Some(auth))
+                    || !current.domain().mode_policy().uses_model
+                    || current.domain().workflow_answer().is_some()
+                {
+                    if *t == current.targets {
+                        return self.transition(
+                            &crate::core::ClientMutationAuthority { _private: () },
+                            vec![],
+                            vec![],
+                        );
+                    }
+                    return self.publish_composer_model_display(&mut store, next);
+                }
+                t.gateway = t.saved.as_ref().map(|s| s.pair.gateway_id.clone());
+                t.workspace = t.saved.as_ref().map(|s| s.pair.publication_id.clone());
+                true
+            }
             TargetAction::Open => {
                 t.cancel();
                 t.editing = true;
@@ -375,14 +432,24 @@ impl ClientCore {
             }
             TargetAction::Cancel => {
                 t.cancel();
+                // A cancelled picker may have interrupted verification of the
+                // saved destination. Revalidate it before accepting a send.
+                t.gateway = t.saved.as_ref().map(|s| s.pair.gateway_id.clone());
+                t.workspace = t.saved.as_ref().map(|s| s.pair.publication_id.clone());
+                t.saved.is_some()
+            }
+            TargetAction::Save
+                if (t.gateway.is_none() || t.discovery_ticket == Some(auth))
+                    && t.save(current.domain()) =>
+            {
                 false
             }
-            TargetAction::Save if t.save(current.domain()) => false,
             _ => return self.reject_intent(),
         };
         t.generation = t.generation.wrapping_add(1);
         t.failed = false;
         t.loading = query;
+        t.discovery_ticket = (query || t.saved.is_some()).then_some(auth);
         let work = TargetWork {
             thread: thread.into(),
             draft,
@@ -415,8 +482,17 @@ impl ClientCore {
                     next.draft.domain.selected_provider.as_deref(),
                 );
         }
+        if t.saved.is_some() && current.targets.saved.is_none() {
+            store.runtimes.remove(thread);
+            next.runtime_selection = None;
+            next.model_display = None;
+        }
         let transition = self.publish_composer_model_display(&mut store, next);
         drop(store);
+        if returning_to_local {
+            self.observe_composer_runtime(thread, None, false);
+            self.observe_composer_model_display(thread, None);
+        }
         if query && !self.enqueue_target(work.clone()) {
             self.finish_target(work, None)
         }
@@ -425,7 +501,9 @@ impl ClientCore {
     pub(super) fn load_target(&self, work: TargetWork) {
         if self.current_auth_ticket() != work.auth
             || self.composer_snapshot(&work.thread).is_none_or(|d| {
-                d.draft_id() != work.draft || d.targets.generation != work.generation
+                d.draft_id() != work.draft
+                    || d.targets.generation != work.generation
+                    || d.targets.discovery_ticket != Some(work.auth)
             })
         {
             return;
@@ -453,6 +531,7 @@ impl ClientCore {
             .filter(|p| {
                 p.draft_id() == work.draft
                     && p.targets.generation == work.generation
+                    && p.targets.discovery_ticket == Some(work.auth)
                     && p.targets.loading
             })
             .cloned()
@@ -466,13 +545,31 @@ impl ClientCore {
         if let Some(data) = result {
             if !t.editing
                 && let Some(saved) = &mut t.saved
-                && !data
+            {
+                let supported = data
                     .gateways
                     .iter()
-                    .any(|g| g.machine.id == saved.pair.gateway_id && g.supported)
-            {
-                saved.executors.clear();
-                saved.destination = None;
+                    .any(|g| g.machine.id == saved.pair.gateway_id && g.supported);
+                saved.executors = if supported {
+                    data.executors.clone()
+                } else {
+                    vec![]
+                };
+                saved.destination = saved.destination.take().filter(|destination| {
+                    saved.executors.iter().any(|e| {
+                        e.identity == destination.identity
+                            && e.executor.provider_id == destination.provider
+                            && e.executor.models.iter().any(|model| {
+                                model.id == destination.model
+                                    && destination.effort.as_ref().is_none_or(|effort| {
+                                        model
+                                            .reasoning
+                                            .as_ref()
+                                            .is_some_and(|r| r.effort_options.contains(effort))
+                                    })
+                            })
+                    })
+                });
             }
             t.gateways = data.gateways;
             t.spaces = data.workspaces;

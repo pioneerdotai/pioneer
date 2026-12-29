@@ -64,7 +64,7 @@ impl WorkspaceController {
         self.draft_retry = None;
         self.reconcile_draft = false;
     }
-    pub(super) fn wake(&self) {
+    pub(crate) fn wake(&self) {
         let queue = self
             .queue
             .as_ref()
@@ -125,16 +125,15 @@ impl WorkspaceController {
             .is_some_and(|retry| retry.plan.next_attempt_at <= now)
         {
             self.draft_retry.take().map(WorkspaceRequest::RetryDraft)
-        } else if let Some((workspace, connection)) = self.refresh.pop_first() {
-            Some(WorkspaceRequest::Refresh {
-                workspace,
-                connection,
-            })
+        } else if let Some(push) = self.push.pending.pop_first() {
+            Some(WorkspaceRequest::ReconcilePush(push))
         } else {
-            self.push
-                .pending
+            self.refresh
                 .pop_first()
-                .map(WorkspaceRequest::ReconcilePush)
+                .map(|(workspace, connection)| WorkspaceRequest::Refresh {
+                    workspace,
+                    connection,
+                })
         }
     }
 }
@@ -181,6 +180,50 @@ fn run_workspace_cycle(
         let Some(request) = request else {
             break;
         };
+        if let WorkspaceRequest::Refresh {
+            workspace,
+            connection,
+        } = &request
+        {
+            // Keep the coalesced hint until the visible page settles. Register
+            // the wake under the same lock that completes the page.
+            let mut registry = core
+                .thread_registry
+                .lock()
+                .expect("thread registry poisoned");
+            if registry.opening_history_pending()
+                && !registry.directory.authorization_reloads.contains(workspace)
+            {
+                registry.directory_refresh_deferred = true;
+                let urgent = {
+                    let mut controller = core
+                        .workspace_controller
+                        .lock()
+                        .expect("workspace controller poisoned");
+                    controller
+                        .refresh
+                        .entry(workspace.clone())
+                        .or_insert(*connection);
+                    registry
+                        .directory
+                        .authorization_reloads
+                        .iter()
+                        .find_map(|id| controller.refresh.remove_entry(id))
+                };
+                drop(registry);
+                let Some((workspace, connection)) = urgent else {
+                    break;
+                };
+                handle(
+                    &core,
+                    WorkspaceRequest::Refresh {
+                        workspace,
+                        connection,
+                    },
+                );
+                continue;
+            }
+        }
         handle(&core, request);
     }
     guard.finish(Outcome::Completed);

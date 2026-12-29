@@ -540,12 +540,8 @@ impl ThreadTimelineController {
         {
             return false;
         }
-        self.in_flight.remove(key);
-        self.requests.remove(key);
         self.pending.remove(key);
-        self.pending_explicit.remove(key);
-        self.durable_pages.remove(key);
-        self.scoped_pages.remove(key);
+        self.cancel_unstarted_page(key);
         true
     }
 
@@ -1021,6 +1017,15 @@ impl ThreadTimelineController {
             cancelled: self.cancel_unowned(),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn cancel_unstarted_page(&mut self, key: &PageKey) {
+        debug_assert!(!self.pending.contains_key(key));
+        self.in_flight.remove(key);
+        self.pending_explicit.remove(key);
+        self.requests.remove(key);
+        self.durable_pages.remove(key);
+        self.scoped_pages.remove(key);
     }
 
     fn cancel_unowned(&mut self) -> Vec<PageKey> {
@@ -1961,7 +1966,14 @@ impl crate::core::ClientCore {
 
     /// Applies normalized shell input using the same policy for direct Rust and FFI.
     pub fn timeline_intent(&self, intent: TimelineIntent) -> TimelineEffectPlan {
+        let exiting = match &intent {
+            TimelineIntent::Exit { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        };
         let mut plan = self.plan_timeline_intent(intent, self.timeline_now_ms());
+        if let Some(thread) = exiting {
+            self.retire_hidden_thread_reads(&thread);
+        }
         self.publish_timeline_cancellation(&plan.cancelled);
         for rejected in &plan.rejected {
             self.fail_timeline_admission(

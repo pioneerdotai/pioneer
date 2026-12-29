@@ -478,6 +478,8 @@ pub(crate) struct SurfaceDraft {
 
 #[derive(Default)]
 pub struct ThreadRegistry {
+    pub(crate) directory_refresh_deferred: bool,
+    pub(super) opening_selections: usize,
     pub(crate) opening: Option<opening::Selection>,
     pub(crate) timeline: crate::timeline::controller::ThreadTimelineController,
     current_principal_id: Option<String>,
@@ -1793,6 +1795,8 @@ impl ClientCore {
             sender.send_replace(true);
         }
         *registry = ThreadRegistry {
+            opening_selections: registry.opening_selections,
+            directory_refresh_deferred: registry.directory_refresh_deferred,
             stores,
             current_principal_id,
             directory,
@@ -3173,7 +3177,7 @@ impl ClientCore {
         );
         drop(registry);
         if !added && demand != ClientDemand::Visible {
-            self.retire_hidden_binding(id);
+            self.retire_hidden_thread_reads(id);
         }
         if added {
             self.request_thread_presentation(id);
@@ -3230,7 +3234,7 @@ impl ClientCore {
             .map(|store| store.coordinator.workspace_id.clone());
         drop(registry);
         if combined != ClientDemand::Visible {
-            self.retire_hidden_binding(id);
+            self.retire_hidden_thread_reads(id);
         }
         if combined != ClientDemand::Suspended {
             self.request_thread_presentation(id);
@@ -7436,6 +7440,32 @@ mod tests {
     }
 
     #[test]
+    fn visible_opening_precedes_already_queued_visible_refresh() {
+        let core = core();
+        for id in ["a", "b"] {
+            core.upsert_thread(thread(id, "ws"));
+            core.thread_demand_changed(
+                &ClientScope::Timeline {
+                    thread_id: id.into(),
+                },
+                ClientDemand::Visible,
+            );
+        }
+        let (sender, receiver) = crate::threads::history_scheduler::channel();
+        *core.thread_request_sender.lock().unwrap() = Some(sender);
+        core.refresh_thread_timeline("a");
+        let generation = core.thread_operation_token("b").unwrap().generation;
+        core.refresh_thread_timeline_generation("b", Some(generation));
+        let registry = core.thread_registry.lock().unwrap();
+        let (reservation, item) = receiver
+            .take_ready_by(|r| registry.controller_request_interactive(r))
+            .unwrap();
+        assert!(matches!(item.value, ThreadControllerRequest::Semantic(page) if page.id == "b"));
+        receiver.finish_active(reservation, None);
+        assert_eq!(reconciliation_request(&receiver).id, "a");
+    }
+
+    #[test]
     fn canonical_history_scheduler_enforces_two_active_semantic_reservations() {
         let core = crate::catalog_test_support::settings_client();
         let (sender, receiver) = crate::threads::history_scheduler::channel();
@@ -7476,6 +7506,16 @@ mod tests {
             }
             request
         };
+        *core.thread_request_sender.lock().unwrap() = Some(sender.clone());
+        core.activate_thread(Some("a"), Some("ws"));
+        core.schedule_thread_cli_binding("a", "ws").unwrap();
+        let (binding, item) = receiver
+            .take_ready_by(|r| matches!(r, ThreadControllerRequest::Binding { .. }))
+            .unwrap();
+        assert!(matches!(
+            receive(item),
+            ThreadControllerRequest::Binding { .. }
+        ));
         let (a, item) = receiver.take_ready_by(|_| false).unwrap();
         assert!(matches!(receive(item), ThreadControllerRequest::Semantic(r) if r.id == "a"));
         let (b, item) = receiver.take_ready_by(|_| false).unwrap();
@@ -7489,6 +7529,7 @@ mod tests {
         assert!(matches!(receive(item), ThreadControllerRequest::Semantic(r) if r.id == "c"));
         receiver.finish_active(c, None);
         receiver.finish_active(a, None);
+        receiver.finish_active(binding, None);
     }
 
     #[test]
@@ -7774,25 +7815,23 @@ mod tests {
                 .unwrap()
                 .timeline
                 .request_generation(&semantic_key);
-            // A serial job is a deterministic progress marker: it cannot begin
-            // until the held flight's logical finalization and release finish.
-            let generation = core.thread_operation_token("b").unwrap().generation;
-            core.thread_request_sender
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .send(ThreadControllerRequest::Binding {
-                    id: "b".into(),
-                    workspace: "ws".into(),
-                    generation,
-                })
-                .unwrap();
+            // Resume still needs an exclusive history reservation. Binding
+            // now runs independently and cannot serve as a completion fence.
+            core.apply_thread_conversation_event(
+                "ws",
+                ConversationEvent::TurnStarted {
+                    thread_id: "b".into(),
+                    turn: running_turn("marker"),
+                },
+                None,
+            );
+            core.schedule_thread_resume("b").unwrap();
             rotate_history_authority(&core);
             let (next, _) = requests
                 .recv_timeout(watchdog)
                 .expect("continuing-session rotation releases the barrier");
-            assert_eq!(next["method"], "cli_runtime/thread_binding/get");
+            assert_eq!(next["method"], "turn/get");
+            assert_eq!(next["params"]["turn_id"], "marker");
             assert!(!old.is_active());
             assert_eq!(
                 core.thread_operation_token("a").unwrap(),
@@ -9860,6 +9899,7 @@ mod tests {
             let mut request = reconciliation_request(&receiver);
             let request_store_generation = request.generation;
             let retired = ThreadSemanticRequest {
+                opening_page: false,
                 history_observation: None,
                 correlation: request.correlation.clone(),
                 consent: request.consent,
@@ -10600,6 +10640,37 @@ mod tests {
             core.fail_timeline_dispatch(&new);
             assert!(core.thread_semantic_in_flight("a").is_empty());
             assert_eq!(core.next_timeline_request_delay(), None);
+        }
+    }
+
+    #[test]
+    fn retiring_an_opening_discards_only_unstarted_pages_without_follow_up_demand() {
+        for follow_up in [false, true] {
+            let core = core();
+            core.upsert_thread(thread("a", "ws"));
+            core.upsert_thread(thread("b", "ws"));
+            core.activate_thread(Some("a"), Some("ws"));
+            let (sender, receiver) = crate::threads::history_scheduler::channel();
+            *core.thread_request_sender.lock().unwrap() = Some(sender);
+            let generation = core.thread_operation_token("a").unwrap().generation;
+            core.refresh_thread_timeline_generation("a", Some(generation));
+            if follow_up {
+                core.refresh_thread_timeline("a");
+            }
+            core.thread_demand_changed(
+                &ClientScope::Timeline {
+                    thread_id: "a".into(),
+                },
+                ClientDemand::Prefetch,
+            );
+            core.activate_thread(Some("b"), Some("ws"));
+            assert_eq!(core.thread_semantic_in_flight("a").is_empty(), !follow_up);
+            assert_eq!(
+                receiver
+                    .try_iter()
+                    .any(|item| matches!(item.value, ThreadControllerRequest::Semantic(_))),
+                follow_up
+            );
         }
     }
 
@@ -12390,6 +12461,43 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_work_defers_live_changes_until_expansion() {
+        let core = core();
+        core.upsert_thread(thread("a", "ws"));
+        let (sender, receiver) = crate::threads::history_scheduler::channel();
+        *core.thread_request_sender.lock().unwrap() = Some(sender);
+        assert!(core.set_thread_turn_work_expanded("a", "turn", false));
+        core.apply_thread_notification(GatewayNotification::TurnWorkItemsChanged(
+            TurnWorkItemsChangedNotification {
+                workspace_id: "ws".into(),
+                thread_id: "a".into(),
+                turn_id: "turn".into(),
+                changed_work_item_ids: vec!["item".into()],
+                removed_work_item_ids: vec![],
+                before_cursor: None,
+                after_cursor: None,
+                reason: TimelineChangeReason::LiveEvent,
+            },
+        ));
+        assert!(core.thread_semantic_in_flight("a").is_empty());
+        assert!(core.set_thread_turn_work_expanded("a", "turn", true));
+        let action = reconciliation_request(&receiver).action;
+        let SemanticTimelineRequestAction::TurnWorkItemsGet { params, .. } = action else {
+            panic!("expected the deferred work items");
+        };
+        assert_eq!(params.work_item_ids, vec!["item"]);
+        assert!(!core.set_thread_turn_work_expanded("a", "turn", true));
+        assert!(
+            core.thread_registry
+                .lock()
+                .unwrap()
+                .timeline
+                .pending
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn exact_work_refresh_batches_ids_without_changing_scope_or_reducing_in_the_shell() {
         struct Transport<'a>(&'a ClientCore, std::cell::RefCell<Vec<usize>>);
         impl crate::rpc::JsonRpcRequestTransport for Transport<'_> {
@@ -12710,6 +12818,7 @@ mod tests {
             let fresh_request = std::cell::RefCell::new(None);
             let fresh_loading = std::cell::RefCell::new(None);
             let late_old = reauthorized_before_completion.then(|| ThreadSemanticRequest {
+                opening_page: false,
                 history_observation: None,
                 correlation: request.correlation.clone(),
                 consent: request.consent,
@@ -15968,6 +16077,7 @@ mod tests {
                 turn,
             },
         ));
+        core.apply_thread_notification(reconciliation_notification(&["changed-before-ack"]));
         let mut foreign = thread("a", "wrong");
         foreign.preview = "must not publish".into();
         foreign.updated_at = 9;
@@ -15991,6 +16101,28 @@ mod tests {
         core.upsert_thread(later);
         release.send(()).unwrap();
         open.join().unwrap().unwrap();
+        let newest = SemanticTimelineRequestKey::ThreadNewest {
+            thread_id: "a".into(),
+        };
+        assert!(core.thread_semantic_in_flight("a").contains(&newest));
+        assert!(
+            !core
+                .thread_registry
+                .lock()
+                .unwrap()
+                .timeline
+                .pending
+                .contains_key(&newest)
+        );
+        core.apply_thread_notification(reconciliation_notification(&["changed-after-admission"]));
+        assert!(
+            core.thread_registry
+                .lock()
+                .unwrap()
+                .timeline
+                .pending
+                .contains_key(&newest)
+        );
         let snapshot = core.thread_snapshot("a").unwrap();
         let coordinator = snapshot.coordinator();
         assert_eq!(coordinator.thread().unwrap().preview, "newer after ACK");
@@ -16718,6 +16850,91 @@ mod tests {
     }
 
     #[test]
+    fn independent_view_defers_tree_and_drops_page_demand_before_ack() {
+        let (core, _, _, requests) = shared_subscription_core();
+        core.upsert_thread(thread("b", "ws"));
+        core.activate_thread(Some("b"), Some("ws"));
+        let scope = ClientScope::Timeline {
+            thread_id: "a".into(),
+        };
+        core.thread_demand_changed(&scope, ClientDemand::Visible);
+        let ThreadControllerRequest::Subscribe(request) = requests.try_recv().unwrap().value else {
+            panic!("expected subscription");
+        };
+        assert!(
+            core.thread_registry
+                .lock()
+                .unwrap()
+                .opening_history_pending()
+        );
+        core.thread_demand_changed(&scope, ClientDemand::Prefetch);
+        assert!(
+            !core
+                .thread_registry
+                .lock()
+                .unwrap()
+                .opening_history_pending()
+        );
+        core.execute_thread_subscription_request_using(
+            &request,
+            &SubscriptionAck(thread("a", "ws")),
+        );
+        assert!(core.thread_semantic_in_flight("a").is_empty());
+        core.thread_demand_changed(&scope, ClientDemand::Visible);
+        assert!(
+            core.thread_registry
+                .lock()
+                .unwrap()
+                .opening_history_pending()
+        );
+        assert!(is_newest_refresh(&reconciliation_request(&requests).action));
+    }
+
+    #[test]
+    fn covered_timeline_keeps_its_completed_page_on_the_same_subscription() {
+        let (core, _transport, responses, requests) = shared_subscription_core();
+        let open = {
+            let core = core.clone();
+            std::thread::spawn(move || core.open_thread_by_id("a"))
+        };
+        subscription_reply(&responses.recv_timeout(Duration::from_secs(2)).unwrap());
+        open.join().unwrap().unwrap();
+        assert!(
+            requests
+                .try_iter()
+                .any(|item| matches!(item.value, ThreadControllerRequest::Semantic(_)))
+        );
+        let key = SemanticTimelineRequestKey::ThreadNewest {
+            thread_id: "a".into(),
+        };
+        assert!(
+            core.thread_registry
+                .lock()
+                .unwrap()
+                .timeline
+                .finish_with_retry(&key, true, false, 0)
+                .is_none()
+        );
+        core.apply_thread_timeline_page(
+            reconciliation_page(vec![], false, false),
+            crate::timeline::semantic::TopLevelPageMergeMode::Reset,
+        );
+        let scope = ClientScope::Timeline {
+            thread_id: "a".into(),
+        };
+        core.thread_demand_changed(&scope, ClientDemand::Prefetch);
+        core.activate_thread(None, Some("ws"));
+        core.thread_demand_changed(&scope, ClientDemand::Visible);
+        core.schedule_thread_subscription("a", "ws");
+        assert!(!core.thread_semantic_in_flight("a").contains(&key));
+        assert!(
+            !requests
+                .try_iter()
+                .any(|item| matches!(item.value, ThreadControllerRequest::Semantic(_)))
+        );
+    }
+
+    #[test]
     fn scheduled_open_and_send_share_subscription_and_open_keeps_hydration() {
         for scheduled in [false, true] {
             let (core, transport, responses, requests) = shared_subscription_core();
@@ -16747,11 +16964,22 @@ mod tests {
                 core.execute_thread_subscription_request(queued);
             }
             assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert!(
+            core.schedule_thread_subscription("a", "ws");
+            assert_eq!(
                 requests
                     .try_iter()
-                    .any(|item| matches!(item.value, ThreadControllerRequest::Semantic(_))),
-                "Open hydrates after Send-leading acknowledgement"
+                    .filter(|item| matches!(item.value, ThreadControllerRequest::Semantic(_)))
+                    .count(),
+                1,
+                "a shared receipt admits one opening page"
+            );
+            assert!(
+                core.thread_registry
+                    .lock()
+                    .unwrap()
+                    .timeline
+                    .pending
+                    .is_empty()
             );
             let budget = crate::rpc::RequestBudget::new(Instant::now() + Duration::from_secs(2));
             assert_eq!(
@@ -17461,6 +17689,9 @@ pub(crate) struct PreparedSemanticRequest {
 
 /// An accepted request is tied to the incarnation of its source store.
 pub struct ThreadSemanticRequest {
+    // Only the first, unstarted page belongs to the opening view. Live
+    // invalidations, explicit refreshes and recovery keep their own demand.
+    opening_page: bool,
     history_observation: Option<OpeningMeasure>,
     correlation: Correlation,
     consent: OpeningConsent,
@@ -17918,6 +18149,10 @@ impl ClientCore {
             vec![],
         );
         Ok(Some(ThreadSemanticRequest {
+            opening_page: opening_initial
+                && expected_store.is_some()
+                && explicit_intent
+                && !recovery,
             history_observation,
             correlation,
             consent,
@@ -18205,6 +18440,7 @@ impl ClientCore {
         if let Some(obs) = &request.history_observation {
             obs.elapsed_stage(pioneer_observability::opening::Timing::HistoryQueue);
         }
+        request.opening_page = false;
         let key = semantic_timeline_request_key(&request.action).clone();
         let initial_items = {
             let registry = self
@@ -18940,8 +19176,11 @@ fn thread_reconcile_actions(
         SemanticTimelineLiveUpdate::TurnWorkItemsChanged(n)
             if !n.changed_work_item_ids.is_empty() =>
         {
+            // The reducer has already retained changed IDs and applied removals.
+            // Collapsed groups consume those IDs when expanded.
             let Some(range) = state
                 .thread(&n.thread_id)
+                .filter(|thread| !thread.work_details_collapsed(&n.turn_id))
                 .and_then(|thread| thread.work_range(&n.turn_id))
             else {
                 return vec![];
@@ -19266,6 +19505,7 @@ struct ThreadSubscriptionScope {
 #[derive(Clone, Debug)]
 struct ThreadSubscriptionReceipt {
     scope: ThreadSubscriptionScope,
+    hydration_claimed: bool,
     live: Arc<std::sync::Mutex<bool>>,
 }
 impl PartialEq for ThreadSubscriptionReceipt {
@@ -19296,7 +19536,6 @@ struct ThreadSubscriptionFlight {
     response: Option<crate::rpc::JsonRpcResponseSender>,
     result: Option<Result<(), ThreadSubscriptionFailure>>,
     hydrate: bool,
-    hydration_claimed: bool,
     cold_staging: Option<cold_open::ColdOpenStaging>,
 }
 impl Drop for ThreadSubscriptionFlight {
@@ -19508,6 +19747,11 @@ impl ThreadControllerRequest {
         }
     }
 
+    pub(super) fn starts_opening(&self) -> bool {
+        matches!(self, Self::Subscribe(_))
+            || matches!(self, Self::Semantic(page) if page.opening_page)
+    }
+
     pub(crate) fn observation_current(&self) -> bool {
         match self {
             Self::Semantic(request) => request.consent.current(),
@@ -19640,7 +19884,16 @@ impl ThreadRegistry {
         !retired.is_empty()
     }
 
-    fn needs_cli_binding(&self, id: &str) -> bool {
+    pub(crate) fn opening_history_pending(&self) -> bool {
+        self.opening_selections != 0
+            // A visible surface can have its own selection independent of navigation.
+            || self.stores.iter().any(|(id, store)| {
+                self.has_visible_thread_view(id)
+                    && (store.subscription_request.is_some() || self.timeline.has_active_refresh(id))
+            })
+    }
+
+    fn has_visible_thread_view(&self, id: &str) -> bool {
         (matches!(
             self.navigation.destination(),
             crate::navigation::SemanticDestination::Threads
@@ -19691,6 +19944,11 @@ impl ThreadRegistry {
                 .stores
                 .get(&read.thread_id)
                 .is_some_and(|s| s.demand == ClientDemand::Visible),
+            R::Semantic(request)
+                if request.opening_page && self.has_visible_thread_view(&request.id) =>
+            {
+                true
+            }
             R::Semantic(request) => self
                 .timeline
                 .dispatch_priority(
@@ -19706,40 +19964,88 @@ impl ThreadRegistry {
                                         store.demand == ClientDemand::Visible
                                     }))))
                 }),
-            R::Subscribe(request) => self
-                .stores
-                .get(&request.id)
-                .is_some_and(|s| s.demand == ClientDemand::Visible),
-            R::Binding { id, .. } => self
-                .stores
-                .get(id)
-                .is_some_and(|s| s.demand == ClientDemand::Visible),
+            R::Subscribe(request) => self.has_visible_thread_view(&request.id),
+            R::Binding { .. } => false,
             R::ResumeJob(_) | R::Resume => false,
         }
     }
 }
 
 impl ClientCore {
-    // A subscription can survive navigation. Retire only the binding requested
-    // by the old view, and keep it if another visible view still needs it.
-    pub(crate) fn retire_hidden_binding(&self, id: &str) {
+    // Leave shared subscriptions, live reconciliation and started page
+    // reads intact when the last view leaves.
+    pub(crate) fn retire_hidden_thread_reads(&self, id: &str) {
         let sender = self
             .thread_request_sender
             .lock()
             .expect("thread request sender poisoned")
             .clone();
         let Some(sender) = sender else { return };
-        let registry = self
+        let mut registry = self
             .thread_registry
             .lock()
             .expect("thread registry poisoned");
-        if registry.needs_cli_binding(id) {
+        if registry.has_visible_thread_view(id) {
             return;
         }
+        // The subscription may still serve a send. Drop just the departed
+        // view's request for a page, even if the ACK has not arrived yet.
+        if !registry.timeline.has_current_demand(id)
+            && let Some(request) = registry
+                .stores
+                .get(id)
+                .and_then(|s| s.subscription_request.as_ref())
+        {
+            request
+                .flight
+                .lock()
+                .expect("subscription flight poisoned")
+                .hydrate = false;
+        }
+        let key = SemanticTimelineRequestKey::ThreadNewest {
+            thread_id: id.to_owned(),
+        };
+        let mut cancelled = false;
         let retired = sender.retire_history(
             |identity| !matches!(identity, HistoryIdentity::Binding { id: target, .. } if target == id),
-            |request| !matches!(request, ThreadControllerRequest::Binding { id: target, .. } if target == id),
+            |request| match request {
+                ThreadControllerRequest::Binding { id: target, .. } => target != id,
+                ThreadControllerRequest::Semantic(page)
+                    if page.id == id && page.opening_page
+                        && registry.controller_request_current(request)
+                        && !registry.timeline.pending.contains_key(&key)
+                        && !registry.timeline.has_current_demand(id)
+                        && !registry.timeline.has_failed_refresh(id) => {
+                    cancelled = true;
+                    false
+                }
+                _ => true,
+            },
         );
+        if cancelled {
+            registry.timeline.cancel_unstarted_page(&key);
+            let store = registry.stores.get_mut(id).expect("queued page store");
+            store.opening_history_flight = None;
+            use crate::timeline::semantic::TimelineRequestStatus;
+            let level = &mut store.semantic.thread_mut(id).top_level;
+            level.request_status = if level.has_loaded_page {
+                TimelineRequestStatus::Ready
+            } else {
+                TimelineRequestStatus::Idle
+            };
+            // A covered view keeps its live receipt and any completed page.
+            // Only a request we actually removed needs admission on return.
+            if let Some(receipt) = store.subscription_receipt.as_mut() {
+                receipt.hydration_claimed = false;
+            }
+            let drafts = registry.publish(id);
+            self.transition_directory(
+                &mut registry,
+                &ClientMutationAuthority { _private: () },
+                drafts,
+                vec![],
+            );
+        }
         drop(registry);
         for response in retired {
             response.cancel();
@@ -20942,6 +21248,7 @@ impl ClientCore {
                 anyhow::anyhow!("thread_open_stale")
             })?;
         let workspace = store.coordinator.workspace_id.clone();
+        let previous = registry.navigation.active_thread_id().map(str::to_owned);
         let selection =
             registry
                 .navigation
@@ -20972,6 +21279,9 @@ impl ClientCore {
         );
         drop(registry);
         drop(identity);
+        if let Some(previous) = previous.filter(|previous| previous != id) {
+            self.retire_hidden_thread_reads(&previous);
+        }
         request
             .flight
             .lock()
@@ -21044,6 +21354,7 @@ impl ClientCore {
         };
         self.retire_thread_controller_jobs();
         if ready {
+            self.hydrate_thread_subscription_once(&request);
             return;
         }
         let retry_waiting = self
@@ -21343,7 +21654,6 @@ impl ClientCore {
                 response: None,
                 result: ready.then_some(Ok(())),
                 hydrate,
-                hydration_claimed: false,
                 cold_staging: (open_existing && workspace.is_empty()).then(Default::default),
             })),
             attempt: 0,
@@ -21521,7 +21831,7 @@ impl ClientCore {
         );
         // Navigation retires this job under the same lock. A delayed mount
         // must not enqueue it again after the last visible view has left.
-        if !registry.needs_cli_binding(id) {
+        if !registry.has_visible_thread_view(id) {
             return Ok(());
         }
         let generation = registry.stores[id].generation;
@@ -21853,7 +22163,14 @@ impl ClientCore {
                         &workspace,
                         event,
                     );
-                    cold_actions.extend(effects.actions);
+                    // The first Newest below starts after all staged changes.
+                    // Later LIVE notifications still schedule their own refresh.
+                    cold_actions.extend(
+                        effects
+                            .actions
+                            .into_iter()
+                            .filter(|action| !is_newest_refresh(action)),
+                    );
                     promoted_draft |= effects.promoted_draft;
                     pending_reductions.extend(effects.pending);
                     staged_drafts.extend(effects.drafts);
@@ -21879,6 +22196,7 @@ impl ClientCore {
                 scope.workspace = workspace;
                 ThreadSubscriptionReceipt {
                     scope,
+                    hydration_claimed: false,
                     live: request.live.clone(),
                 }
             });
@@ -22000,6 +22318,11 @@ impl ClientCore {
                 hook();
             }
         });
+        // Admit the page before releasing the subscription reservation so
+        // deferred tree reads cannot slip between the ACK and the page.
+        if current && result.is_ok() && hydrate {
+            self.hydrate_thread_subscription_once(request);
+        }
         let recheck_selection = if current
             && let Some(selection) = selection.as_ref()
             && result.as_ref().err().is_some_and(|error| {
@@ -22066,7 +22389,6 @@ impl ClientCore {
                     response: None,
                     result: None,
                     hydrate,
-                    hydration_claimed: false,
                     cold_staging: None,
                 }));
                 store.subscription_retry_at = Some(
@@ -22125,10 +22447,7 @@ impl ClientCore {
         drop(registry);
         self.notify_send_readiness();
         if current && result.is_ok() {
-            self.refresh_composer_targets(Some(&request.id));
-            if hydrate {
-                self.hydrate_thread_subscription_once(request);
-            }
+            self.prepare_thread_targets(Some(&request.id));
         }
         if recheck_selection && let Some(selection) = selection {
             self.schedule_thread_subscription(&request.id, &selection.workspace);
@@ -22196,17 +22515,29 @@ impl ClientCore {
     }
 
     fn hydrate_thread_subscription_once(&self, request: &ThreadSubscriptionRequest) {
-        let hydrate = {
-            let mut flight = request.flight.lock().expect("subscription flight poisoned");
-            if flight.hydrate
-                && !flight.hydration_claimed
-                && flight.result.as_ref().is_some_and(|result| result.is_ok())
-            {
-                flight.hydration_claimed = true;
-                true
-            } else {
-                false
+        {
+            let flight = request.flight.lock().expect("subscription flight poisoned");
+            if !flight.hydrate || !flight.result.as_ref().is_some_and(Result::is_ok) {
+                return;
             }
+        }
+        // A ready receipt can be observed by the view, navigation and the
+        // subscription worker through different flight objects. Only the
+        // acknowledged connection owns this initial page.
+        let hydrate = {
+            let mut registry = self
+                .thread_registry
+                .lock()
+                .expect("thread registry poisoned");
+            let Some(receipt) = registry
+                .stores
+                .get_mut(&request.id)
+                .and_then(|store| store.subscription_receipt.as_mut())
+                .filter(|receipt| Arc::ptr_eq(&receipt.live, &request.live))
+            else {
+                return;
+            };
+            !std::mem::replace(&mut receipt.hydration_claimed, true)
         };
         if hydrate {
             let mut hydration = OpeningMeasure::start_with_consent(
@@ -22384,7 +22715,7 @@ impl ClientCore {
                 if transport_guard.as_ref().is_some_and(|a| !a.1) {
                     return None;
                 }
-                if !access_lost && !registry.needs_cli_binding(id) {
+                if !access_lost && !registry.has_visible_thread_view(id) {
                     return None;
                 }
                 let Some(store) = registry
@@ -22756,17 +23087,11 @@ impl ClientCore {
                 turn.to_owned(),
             )
         };
-        let stale = if expanded {
+        let stale = if expanded && changed {
             state
                 .thread(id)
                 .and_then(|thread| thread.work_range(turn))
-                .map(|range| {
-                    range
-                        .stale_work_item_ids()
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
+                .map(|range| range.work_items_to_refresh())
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -22822,34 +23147,28 @@ impl ClientCore {
             return;
         };
         for (turn_id, range) in &thread.work_ranges_by_turn {
-            if thread
+            if !thread
                 .cached_turn_work_block(turn_id)
                 .is_some_and(|work| resolve_work_expanded(work, &thread.expansion))
             {
-                let _ = self.schedule_thread_semantic_request_generation(
-                    SemanticTimelineRequestAction::TurnWorkPage {
-                        key: SemanticTimelineRequestKey::TurnWorkInitial {
-                            thread_id: id.to_owned(),
-                            turn_id: turn_id.clone(),
-                        },
-                        params: pioneer_protocol::TurnWorkPageParams {
-                            thread_id: id.to_owned(),
-                            turn_id: turn_id.clone(),
-                            anchor: pioneer_protocol::TimelinePageAnchor::Newest,
-                            limit: Some(DEFAULT_TURN_WORK_PAGE_LIMIT),
-                        },
-                    },
-                    expected_store,
-                );
+                continue;
             }
-            let mut work_item_ids: Vec<_> = range
-                .stale_work_item_ids()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            work_item_ids.extend(range.running_work_item_ids());
-            work_item_ids.sort();
-            work_item_ids.dedup();
+            let _ = self.schedule_thread_semantic_request_generation(
+                SemanticTimelineRequestAction::TurnWorkPage {
+                    key: SemanticTimelineRequestKey::TurnWorkInitial {
+                        thread_id: id.to_owned(),
+                        turn_id: turn_id.clone(),
+                    },
+                    params: pioneer_protocol::TurnWorkPageParams {
+                        thread_id: id.to_owned(),
+                        turn_id: turn_id.clone(),
+                        anchor: pioneer_protocol::TimelinePageAnchor::Newest,
+                        limit: Some(DEFAULT_TURN_WORK_PAGE_LIMIT),
+                    },
+                },
+                expected_store,
+            );
+            let work_item_ids = range.work_items_to_refresh();
             if !work_item_ids.is_empty() {
                 let _ = self.schedule_thread_semantic_request_generation(
                     SemanticTimelineRequestAction::TurnWorkItemsGet {
@@ -23120,6 +23439,16 @@ impl ThreadRegistry {
 }
 
 impl ClientCore {
+    pub(super) fn resume_directory_refresh(&self, registry: &mut ThreadRegistry) {
+        if registry.directory_refresh_deferred && !registry.opening_history_pending() {
+            registry.directory_refresh_deferred = false;
+            self.workspace_controller
+                .lock()
+                .expect("workspace controller poisoned")
+                .wake();
+        }
+    }
+
     pub(crate) fn transition_directory(
         &self,
         registry: &mut ThreadRegistry,
@@ -23127,6 +23456,7 @@ impl ClientCore {
         mut drafts: Vec<ClientPublicationDraft>,
         effects: Vec<crate::core::ClientEffectPlan>,
     ) -> crate::core::ClientTransition {
+        self.resume_directory_refresh(registry);
         for workspace in std::mem::take(&mut registry.directory.dirty_workspaces) {
             let draft = registry.navigation.drafts.get(&workspace).cloned();
             if let Some(publication) =

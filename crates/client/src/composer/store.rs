@@ -317,7 +317,35 @@ impl ComposerPublication {
     pub fn selected_permission_mode_allowed(&self) -> bool {
         self.selected_permission_mode_allowed
     }
-    /// The selection gate used by Send, without model display/catalog metadata.
+    /// Use the selected route's existing lookup. A label or an effort
+    /// description is optional, but the model itself must be confirmed.
+    pub fn selected_model_request(
+        &self,
+    ) -> Option<&super::model_display::ComposerModelDisplayRequestState> {
+        let d = self.domain();
+        self.model_display
+            .as_ref()
+            .filter(|display| {
+                display.identity.draft_id == self.draft_id()
+                    && display.identity.thread_id == self.thread_id()
+                    && Some(display.key.provider.as_str()) == d.selected_provider.as_deref()
+                    && Some(display.key.model.as_str()) == d.selected_model.as_deref()
+                    && display.reasoning_effort == d.selected_reasoning_effort
+            })
+            .map(|display| &display.request)
+    }
+
+    pub fn model_ready_for_submission(&self) -> bool {
+        !self.domain().mode_policy().uses_model
+            || self.domain().workflow_answer().is_some()
+            || (self.has_complete_model_selection()
+                && (self.targets.saved.is_some()
+                    || matches!(
+                        self.selected_model_request(),
+                        Some(super::model_display::ComposerModelDisplayRequestState::Ready)
+                    )))
+    }
+
     pub fn has_complete_model_selection(&self) -> bool {
         if self.targets.saved.is_some() {
             return self.targets.ready(self.domain());
@@ -334,13 +362,16 @@ impl ComposerPublication {
     /// Compare only action prerequisites when acknowledging a rendered composer.
     /// User content, display metadata and ongoing operations do not fence startup.
     pub fn has_same_submission_prerequisites(&self, current: &Self) -> bool {
-        self.targets.saved == current.targets.saved
-            && self.draft_id() == current.draft_id()
+        let policy = current.domain().mode_policy();
+        self.draft_id() == current.draft_id()
             && self.authorization_fingerprint() == current.authorization_fingerprint()
-            && self.domain().selected_mode == current.domain().selected_mode
-            && (current.domain().selected_mode == pioneer_protocol::ThreadMode::Message
-                || (self.domain().selected_provider == current.domain().selected_provider
+            && self.domain().mode_policy().mode == policy.mode
+            && self.domain().workflow_answer() == current.domain().workflow_answer()
+            && (!policy.uses_model
+                || (self.targets.saved == current.targets.saved
+                    && self.domain().selected_provider == current.domain().selected_provider
                     && self.domain().selected_model == current.domain().selected_model
+                    && self.selected_model_request() == current.selected_model_request()
                     && self.selected_provider_ready() == current.selected_provider_ready()
                     && (current.selected_provider_ready()
                         || self.runtime_selection() == current.runtime_selection())))
@@ -1206,11 +1237,7 @@ impl ClientCore {
         if let Some(thread) = refresh
             && let Some(draft) = self.composer_snapshot(&thread)
         {
-            self.choose_composer_target(
-                &thread,
-                draft.draft_id(),
-                super::target::TargetAction::Refresh,
-            );
+            self.update_composer_target(&thread, draft.draft_id(), None);
         }
         self.observe_opening_core();
         transition
@@ -1869,6 +1896,11 @@ impl ClientCore {
                             target.failed = false;
                         }
                         let destination = match &next.targets.saved {
+                            _ if !next.domain().mode_policy().uses_model
+                                || next.domain().workflow_answer().is_some() =>
+                            {
+                                None
+                            }
                             None => None,
                             Some(saved)
                                 if operation == ComposerOperationKind::Send
