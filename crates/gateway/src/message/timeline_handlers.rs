@@ -13,6 +13,9 @@ use pioneer_crud::{
     WORK_VISIBILITY_VISIBLE, approval_block_id,
 };
 use pioneer_entity::{thread_timeline_block, turn_work_item_projection, turn_work_projection};
+use pioneer_observability::opening::{
+    Timing as OpeningTiming, parallel_branch, segment as opening_segment,
+};
 use pioneer_protocol::{
     CLIRuntimePendingRequest, CLIRuntimePendingRequestStatus, CLIRuntimeRequestKind,
     ThreadReadParams, ThreadTimelinePageParams, ThreadTimelinePageResponse, TimelineBlock,
@@ -98,6 +101,7 @@ struct UserMessageTimelineBatch {
 
 #[derive(Default)]
 struct AssistantMessageTimelineBatch {
+    response_executions: HashMap<String, String>,
     outputs: HashMap<(String, String), Vec<pioneer_protocol::ArtifactRef>>,
     statuses: HashMap<(String, String), TurnWorkItemStatus>,
     items: HashMap<(String, String), TurnItem>,
@@ -432,19 +436,70 @@ impl MessageProcessor {
             }
         });
 
-        let thread_load_stage =
-            trace.stage(pioneer_observability::GatewayOperationStage::ThreadTimelineThreadLoad);
-        let thread_model = match self
-            .crud_store
-            .get_thread_by_id(params.thread_id.as_str())
-            .await
-        {
-            Ok(Some(thread_model)) => {
-                thread_load_stage.succeed();
-                thread_model
-            }
+        let (workspace, can_observe_agent_requests) = tokio::join!(
+            parallel_branch(async {
+                let thread_load_stage = trace
+                    .stage(pioneer_observability::GatewayOperationStage::ThreadTimelineThreadLoad);
+                let result = self.crud_store.timeline_workspace(&params.thread_id).await;
+                if matches!(&result, Ok(Some(_))) {
+                    thread_load_stage.succeed();
+                }
+                result
+            }),
+            parallel_branch(async {
+                let approval_resolve_stage = trace.stage(
+                    pioneer_observability::GatewayOperationStage::ThreadTimelineApprovalResolve,
+                );
+                let approval_action = crate::authorization::ResourceAction::AgentRequestObserve;
+                let approval_gate = crate::authorization::AuthorizationService::new()
+                    .authorize_action(
+                        request_context.principal().kind,
+                        request_context.principal().role_key.as_ref(),
+                        approval_action,
+                    );
+                let approval_resolver = crate::authorization::AuthorizationResolver::new(
+                    self.crud_store.as_ref().clone(),
+                );
+                let mut approval_resolution = approval_resolver
+                    .authorize_thread(
+                        request_context.principal(),
+                        &approval_gate,
+                        approval_action,
+                        params.thread_id.as_str(),
+                        Some(authorization.workspace_id()),
+                    )
+                    .await;
+                if matches!(
+                    approval_resolution
+                        .as_ref()
+                        .ok()
+                        .and_then(|resolution| resolution.denial()),
+                    Some(crate::authorization::AuthorizationDecision::Deny {
+                        reason: crate::authorization::DenyReason::MissingAuthoritativeResource,
+                        ..
+                    })
+                ) {
+                    approval_resolution = approval_resolver
+                        .authorize_internal_thread_via_root(
+                            request_context.principal(),
+                            &approval_gate,
+                            approval_action,
+                            params.thread_id.as_str(),
+                            Some(authorization.workspace_id()),
+                        )
+                        .await;
+                }
+                let can_observe_agent_requests = matches!(
+                    approval_resolution,
+                    Ok(crate::authorization::ProofResolution::Authorized(_))
+                );
+                approval_resolve_stage.succeed();
+                can_observe_agent_requests
+            })
+        );
+        let workspace_id = match workspace {
+            Ok(Some(id)) => id,
             Ok(None) => {
-                drop(thread_load_stage);
                 self.send_error(
                     connection_id,
                     timeline_public_error(
@@ -459,7 +514,6 @@ impl MessageProcessor {
                 return;
             }
             Err(error) => {
-                drop(thread_load_stage);
                 self.send_error(
                     connection_id,
                     timeline_public_error(
@@ -474,7 +528,7 @@ impl MessageProcessor {
                 return;
             }
         };
-        if thread_model.workspace_id != authorization.workspace_id() {
+        if workspace_id != authorization.workspace_id() {
             self.send_error(
                 connection_id,
                 AuthorizationExternalError::NotFound.response(request_id),
@@ -485,50 +539,6 @@ impl MessageProcessor {
             return;
         }
 
-        let approval_resolve_stage = trace
-            .stage(pioneer_observability::GatewayOperationStage::ThreadTimelineApprovalResolve);
-        let approval_action = crate::authorization::ResourceAction::AgentRequestObserve;
-        let approval_gate = crate::authorization::AuthorizationService::new().authorize_action(
-            request_context.principal().kind,
-            request_context.principal().role_key.as_ref(),
-            approval_action,
-        );
-        let approval_resolver =
-            crate::authorization::AuthorizationResolver::new(self.crud_store.as_ref().clone());
-        let mut approval_resolution = approval_resolver
-            .authorize_thread(
-                request_context.principal(),
-                &approval_gate,
-                approval_action,
-                params.thread_id.as_str(),
-                Some(authorization.workspace_id()),
-            )
-            .await;
-        if matches!(
-            approval_resolution
-                .as_ref()
-                .ok()
-                .and_then(|resolution| resolution.denial()),
-            Some(crate::authorization::AuthorizationDecision::Deny {
-                reason: crate::authorization::DenyReason::MissingAuthoritativeResource,
-                ..
-            })
-        ) {
-            approval_resolution = approval_resolver
-                .authorize_internal_thread_via_root(
-                    request_context.principal(),
-                    &approval_gate,
-                    approval_action,
-                    params.thread_id.as_str(),
-                    Some(authorization.workspace_id()),
-                )
-                .await;
-        }
-        let can_observe_agent_requests = matches!(
-            approval_resolution,
-            Ok(crate::authorization::ProofResolution::Authorized(_))
-        );
-        approval_resolve_stage.succeed();
         let approval_scope = ThreadTimelineApprovalScope {
             can_observe_agent_requests,
         };
@@ -597,19 +607,43 @@ impl MessageProcessor {
         };
 
         let requested_thread_id = params.thread_id.clone();
-        let workspace_id = thread_model.workspace_id.clone();
-        let blocks_materialize_stage = trace
-            .stage(pioneer_observability::GatewayOperationStage::ThreadTimelineBlocksMaterialize);
-        let mut blocks = match self
-            .thread_timeline_blocks_from_rows(rows_page.rows, Some(&approval_scope))
-            .await
-        {
-            Ok(blocks) => {
-                blocks_materialize_stage.succeed();
-                blocks
-            }
+
+        let (materialized, pending) = tokio::join!(
+            parallel_branch(async {
+                let blocks_materialize_stage = trace.stage(
+                    pioneer_observability::GatewayOperationStage::ThreadTimelineBlocksMaterialize,
+                );
+                let result = self
+                    .thread_timeline_blocks_from_rows(rows_page.rows, Some(&approval_scope))
+                    .await;
+                if result.is_ok() {
+                    blocks_materialize_stage.succeed();
+                }
+                result
+            }),
+            parallel_branch(async {
+                let descendant_pending_stage = trace.stage(
+            pioneer_observability::GatewayOperationStage::ThreadTimelineDescendantPendingLoad,
+        );
+                let result = if include_descendant_pending {
+                    self.descendant_pending_request_blocks(
+                        &workspace_id,
+                        &requested_thread_id,
+                        Some(&approval_scope),
+                    )
+                    .await
+                } else {
+                    Ok(Vec::new())
+                };
+                if result.is_ok() {
+                    descendant_pending_stage.succeed();
+                }
+                result
+            })
+        );
+        let mut blocks = match materialized {
+            Ok(blocks) => blocks,
             Err(error) => {
-                drop(blocks_materialize_stage);
                 self.send_error(
                     connection_id,
                     timeline_public_error(
@@ -645,39 +679,23 @@ impl MessageProcessor {
             pioneer_observability::GatewayOperationItemKind::ThreadTimelineMaterializedBlocks,
             u64::try_from(blocks.len()).unwrap_or(u64::MAX),
         );
-        let descendant_pending_stage = trace.stage(
-            pioneer_observability::GatewayOperationStage::ThreadTimelineDescendantPendingLoad,
-        );
-        let descendant_pending_blocks = if include_descendant_pending {
-            match self
-                .descendant_pending_request_blocks(
-                    workspace_id.as_str(),
-                    requested_thread_id.as_str(),
-                    Some(&approval_scope),
+        let descendant_pending_blocks = match pending {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                self.send_error(
+                    connection_id,
+                    timeline_public_error(
+                        Some(request_id),
+                        INVALID_REQUEST_CODE,
+                        format!("failed to load descendant pending approvals: {error:#}"),
+                    ),
                 )
-                .await
-            {
-                Ok(blocks) => blocks,
-                Err(error) => {
-                    drop(descendant_pending_stage);
-                    self.send_error(
-                        connection_id,
-                        timeline_public_error(
-                            Some(request_id),
-                            INVALID_REQUEST_CODE,
-                            format!("failed to load descendant pending approvals: {error:#}"),
-                        ),
-                    )
-                    .await;
-                    page_observation.finish(pioneer_observability::opening::Result::Failed);
-                    trace.finish_failure();
-                    return;
-                }
+                .await;
+                page_observation.finish(pioneer_observability::opening::Result::Failed);
+                trace.finish_failure();
+                return;
             }
-        } else {
-            Vec::new()
         };
-        descendant_pending_stage.succeed();
         trace.record_items(
             pioneer_observability::GatewayOperationItemKind::ThreadTimelineDescendantPendingBlocks,
             u64::try_from(descendant_pending_blocks.len()).unwrap_or(u64::MAX),
@@ -695,12 +713,22 @@ impl MessageProcessor {
             blocks,
             page: page_info,
         };
+        self.foreground_starts
+            .before_opening_snapshot(&response_payload.thread_id)
+            .await;
         let response_encode_stage =
             trace.stage(pioneer_observability::GatewayOperationStage::ThreadTimelineResponseEncode);
-        self.foreground_starts
-            .before_thread_snapshot(&response_payload.thread_id)
-            .await;
-        let response = match JsonRpcResponse::from_result(request_id, &response_payload) {
+        #[derive(serde::Serialize)]
+        struct TimelineReply<'a> {
+            jsonrpc: &'static str,
+            id: RequestId,
+            result: &'a ThreadTimelinePageResponse,
+        }
+        let response = match serde_json::to_string(&TimelineReply {
+            jsonrpc: "2.0",
+            id: request_id,
+            result: &response_payload,
+        }) {
             Ok(response) => {
                 response_encode_stage.succeed();
                 response
@@ -724,7 +752,7 @@ impl MessageProcessor {
 
         let response_send_stage =
             trace.stage(pioneer_observability::GatewayOperationStage::ThreadTimelineResponseSend);
-        if let Err(error) = self.send_json(connection_id, &response).await {
+        if let Err(error) = self.send_encoded_json(connection_id, response).await {
             drop(response_send_stage);
             warn!(
                 connection_id,
@@ -1057,6 +1085,7 @@ impl MessageProcessor {
                 &params.thread_id,
                 &params.turn_id,
                 work_item_ids,
+                &params.detail_ids,
             )
             .await
         {
@@ -1139,14 +1168,20 @@ impl MessageProcessor {
         thread_id: &str,
         turn_id: &str,
         work_item_ids: Vec<String>,
+        detail_ids: &[String],
     ) -> Result<TurnWorkItemsGetResponse> {
+        anyhow::ensure!(
+            detail_ids.len() <= work_item_ids.len()
+                && detail_ids.iter().all(|id| work_item_ids.contains(id)),
+            "invalid Work detail selection"
+        );
         let (revision, items, removed_work_item_ids) = match self
             .load_scoped_turn_work_projection(workspace_id, thread_id, turn_id)
             .await?
         {
             TurnWorkProjectionRead::Present(projection) => {
                 let snapshot = self
-                    .load_consistent_turn_work_items_snapshot(projection, work_item_ids)
+                    .load_consistent_turn_work_items_snapshot(projection, work_item_ids, detail_ids)
                     .await?;
                 (
                     turn_work_projection_revision(&snapshot.projection),
@@ -1343,7 +1378,7 @@ impl MessageProcessor {
                 .load_turn_work_rows(projection.turn_id.as_str(), anchor.clone(), limit)
                 .await?;
             let items = self
-                .turn_work_items_from_rows(rows_page.rows.as_slice())
+                .turn_work_items_from_rows(rows_page.rows.as_slice(), &[])
                 .await?;
             let Some(current_projection) = self
                 .crud_store
@@ -1378,6 +1413,7 @@ impl MessageProcessor {
         &self,
         mut projection: turn_work_projection::Model,
         work_item_ids: Vec<String>,
+        detail_ids: &[String],
     ) -> Result<TurnWorkItemsSnapshot> {
         for _ in 0..TURN_WORK_SNAPSHOT_MAX_ATTEMPTS {
             let rows = self
@@ -1388,7 +1424,9 @@ impl MessageProcessor {
                     Some(WORK_VISIBILITY_VISIBLE),
                 )
                 .await?;
-            let items = self.turn_work_items_from_rows(rows.as_slice()).await?;
+            let items = self
+                .turn_work_items_from_rows(rows.as_slice(), detail_ids)
+                .await?;
             let Some(current_projection) = self
                 .crud_store
                 .get_turn_work_projection(projection.turn_id.as_str())
@@ -1627,7 +1665,6 @@ impl MessageProcessor {
         rows: Vec<thread_timeline_block::Model>,
         approval_scope: Option<&ThreadTimelineApprovalScope>,
     ) -> Result<Vec<TimelineBlock>> {
-        let user_messages = self.user_message_timeline_batch(rows.as_slice()).await?;
         let action_targets = rows
             .iter()
             .filter_map(|row| match row.block_kind.as_str() {
@@ -1642,14 +1679,71 @@ impl MessageProcessor {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let action_timeline = pioneer_crud::load_agent_action_timeline_projections_for_targets(
-            &self.crud_store.database_connection(),
-            action_targets.as_slice(),
-        )
-        .await?;
-        let assistant_messages = self
-            .assistant_message_timeline_batch(rows.as_slice())
-            .await?;
+        // Fixed fan-out per page, independent of the number of rows.
+        let db = self.crud_store.database_connection();
+        let (user_messages, action_timeline, assistant_messages, (projections, edges)) = tokio::try_join!(
+            parallel_branch(async {
+                let _s = opening_segment(OpeningTiming::Users);
+                self.user_message_timeline_batch(&rows).await
+            }),
+            parallel_branch(async {
+                let _s = opening_segment(OpeningTiming::Actions);
+                pioneer_crud::load_agent_action_timeline_projections_for_targets(
+                    &db,
+                    &action_targets,
+                )
+                .await
+            }),
+            parallel_branch(async {
+                let _s = opening_segment(OpeningTiming::Assistants);
+                self.assistant_message_timeline_batch(&rows).await
+            }),
+            parallel_branch(async {
+                let _s = opening_segment(OpeningTiming::WorkSummary);
+                let mut ids = HashSet::new();
+                for row in rows.iter().filter(|r| r.block_kind == BLOCK_KIND_TURN_WORK) {
+                    if row.workspace_id != rows[0].workspace_id
+                        || row.thread_id != rows[0].thread_id
+                    {
+                        bail!("cross-thread work projection")
+                    }
+                    ids.insert(row.turn_id.clone().context("missing Work turn")?);
+                }
+                let projections = if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    self.crud_store
+                        .timeline_work_projections(
+                            &rows[0].workspace_id,
+                            &rows[0].thread_id,
+                            &ids.into_iter().collect::<Vec<_>>(),
+                        )
+                        .await?
+                };
+                let edges = self.work_boundaries(&projections).await?;
+                Ok::<_, anyhow::Error>((projections, edges))
+            })
+        )?;
+        let bindings = projections
+            .iter()
+            .filter_map(|p| {
+                assistant_messages
+                    .response_executions
+                    .get(&p.turn_id)
+                    .map(|id| (p.turn_id.clone(), id.clone()))
+            })
+            .collect::<Vec<_>>();
+        let mut graphs = {
+            let _s = opening_segment(OpeningTiming::WorkGraph);
+            self.crud_store.timeline_response_graphs(&bindings).await?
+        };
+        let mut work = HashMap::new();
+        for projection in projections {
+            let turn = projection.turn_id.clone();
+            let author = assistant_messages.authors.get(&turn).cloned();
+            let summary = Self::assemble_work(projection, author, &edges, graphs.remove(&turn));
+            work.insert(turn, summary);
+        }
         let mut blocks = Vec::with_capacity(rows.len());
         for row in rows {
             let target_key = match row.block_kind.as_str() {
@@ -1673,6 +1767,7 @@ impl MessageProcessor {
                     approval_scope,
                     &user_messages,
                     &assistant_messages,
+                    &mut work,
                     action_projection,
                 )
                 .await?
@@ -1741,11 +1836,11 @@ impl MessageProcessor {
             .filter(|turn| !turn.message_deleted)
             .map(|turn| turn.id.clone())
             .collect::<Vec<_>>();
-        let inputs = self
-            .crud_store
-            .get_turn_inputs_for_turns(input_turn_ids.as_slice())
-            .await?;
-
+        let (inputs, item_attachments) = tokio::try_join!(
+            self.crud_store.get_turn_inputs_for_turns(&input_turn_ids),
+            self.crud_store
+                .list_turn_items_by_type_for_turns(&page_turn_ids, "user_message")
+        )?;
         let requested_artifacts = inputs
             .values()
             .flatten()
@@ -1762,10 +1857,6 @@ impl MessageProcessor {
             .list_exact_artifact_refs(workspace_id, requested_artifacts.as_slice())
             .await?;
 
-        let item_attachments = self
-            .crud_store
-            .list_turn_items_by_type_for_turns(page_turn_ids.as_slice(), "user_message")
-            .await?;
         let mut attachments = HashMap::new();
         for turn_id in &page_turn_ids {
             let Some(turn) = turns.get(turn_id.as_str()) else {
@@ -1856,7 +1947,7 @@ impl MessageProcessor {
             let mut batch = AssistantMessageTimelineBatch::default();
             if !report_turn_ids.is_empty() {
                 let ids = report_turn_ids.into_iter().collect::<Vec<_>>();
-                batch.authors = self.timeline_row_authors(&HashMap::new(), &ids).await?;
+                batch.authors = self.timeline_row_authors(&HashMap::new(), &ids).await?.0;
             }
             return Ok(batch);
         }
@@ -1910,21 +2001,27 @@ impl MessageProcessor {
             items.insert((turn_id.clone(), item_id.clone()), item.clone());
         }
 
-        let outputs = self
-            .timeline_assistant_outputs(&rows[0].workspace_id, thread_id, &html_targets)
-            .await?;
-        let html = self
-            .html_publications_for_agent_responses(&rows[0].workspace_id, thread_id, &html_targets)
-            .await?;
-
         let mut author_ids = turn_ids;
         author_ids.extend(
             report_turn_ids
                 .into_iter()
                 .filter(|id| !turns.contains_key(id)),
         );
-        let authors = self.timeline_row_authors(&turns, &author_ids).await?;
+        let (outputs, html, (authors, response_executions)) = tokio::try_join!(
+            parallel_branch(self.timeline_assistant_outputs(
+                &rows[0].workspace_id,
+                thread_id,
+                &html_targets
+            )),
+            parallel_branch(self.html_publications_for_agent_responses(
+                &rows[0].workspace_id,
+                thread_id,
+                &html_targets
+            )),
+            parallel_branch(self.timeline_row_authors(&turns, &author_ids))
+        )?;
         Ok(AssistantMessageTimelineBatch {
+            response_executions,
             outputs,
             statuses,
             items,
@@ -1937,21 +2034,25 @@ impl MessageProcessor {
         &self,
         turns: &HashMap<String, Turn>,
         turn_ids: &[String],
-    ) -> Result<HashMap<String, pioneer_protocol::TurnAuthorSnapshot>> {
+    ) -> Result<(
+        HashMap<String, pioneer_protocol::TurnAuthorSnapshot>,
+        HashMap<String, String>,
+    )> {
+        let _s = opening_segment(OpeningTiming::Authors);
         let database = self.crud_store.database_connection();
-        let responses =
-            pioneer_crud::load_agent_turn_responses_for_turns(&database, turn_ids).await?;
+        let (responses, executions, runtime_kinds_by_turn) = tokio::try_join!(
+            pioneer_crud::load_agent_turn_responses_for_turns(&database, turn_ids),
+            pioneer_crud::load_turn_executions_for_turns(&database, turn_ids),
+            pioneer_crud::load_cli_runtime_kinds_for_turns(&database, turn_ids)
+        )?;
         let responses_by_turn = responses
             .iter()
             .map(|response| (response.turn_id.as_str(), response))
             .collect::<HashMap<_, _>>();
-        let executions_by_turn = pioneer_crud::load_turn_executions_for_turns(&database, turn_ids)
-            .await?
+        let executions_by_turn = executions
             .into_iter()
             .map(|execution| (execution.turn_id.clone(), execution))
             .collect::<HashMap<_, _>>();
-        let runtime_kinds_by_turn =
-            pioneer_crud::load_cli_runtime_kinds_for_turns(&database, turn_ids).await?;
         let direct_authors_by_turn = turn_ids
             .iter()
             .filter_map(|turn_id| {
@@ -2067,7 +2168,13 @@ impl MessageProcessor {
             .cloned()
             .collect::<Vec<_>>();
         authors.extend(self.crud_store.linked_turn_authors(&missing).await?);
-        Ok(authors)
+        Ok((
+            authors,
+            responses
+                .into_iter()
+                .map(|r| (r.turn_id, r.execution_id))
+                .collect(),
+        ))
     }
 
     async fn descendant_pending_request_blocks(
@@ -2112,8 +2219,15 @@ impl MessageProcessor {
         approval_scope: Option<&ThreadTimelineApprovalScope>,
         user_messages: &UserMessageTimelineBatch,
         assistant_messages: &AssistantMessageTimelineBatch,
+        work: &mut HashMap<String, TurnWorkBlock>,
         action_projection: Option<&pioneer_crud::AgentActionTimelineProjection>,
     ) -> Result<Option<TimelineBlock>> {
+        let _row_timer = match row.block_kind.as_str() {
+            BLOCK_KIND_TURN_WORK => Some(opening_segment(OpeningTiming::WorkSummary)),
+            BLOCK_KIND_DETACHED_TASK_RUN => Some(opening_segment(OpeningTiming::TaskRow)),
+            BLOCK_KIND_APPROVAL => Some(opening_segment(OpeningTiming::Approvals)),
+            _ => None,
+        };
         let kind = match row.block_kind.as_str() {
             BLOCK_KIND_USER_MESSAGE => user_message_timeline_block_kind(
                 &row,
@@ -2121,12 +2235,10 @@ impl MessageProcessor {
                 action_projection.and_then(|projection| projection.route.clone()),
             )?,
             BLOCK_KIND_TURN_WORK => {
-                let author = row
-                    .turn_id
-                    .as_deref()
-                    .and_then(|turn_id| assistant_messages.authors.get(turn_id))
-                    .cloned();
-                self.turn_work_timeline_block_kind(&row, author).await?
+                let id = row.turn_id.as_deref().context("missing Work turn")?;
+                TimelineBlockKind::TurnWork {
+                    work: work.remove(id).context("missing Work projection")?,
+                }
             }
             BLOCK_KIND_DETACHED_TASK_RUN => {
                 let author = row
@@ -2306,28 +2418,6 @@ impl MessageProcessor {
         }))
     }
 
-    async fn turn_work_timeline_block_kind(
-        &self,
-        row: &thread_timeline_block::Model,
-        author: Option<pioneer_protocol::TurnAuthorSnapshot>,
-    ) -> Result<TimelineBlockKind> {
-        let turn_id = row
-            .turn_id
-            .as_deref()
-            .context("turn work timeline block is missing turn_id")?;
-        let Some(work_projection) = self.crud_store.get_turn_work_projection(turn_id).await? else {
-            return Err(anyhow!(
-                "turn work projection for turn `{turn_id}` was not found"
-            ));
-        };
-
-        Ok(TimelineBlockKind::TurnWork {
-            work: self
-                .turn_work_block_from_projection_with_author(work_projection, author)
-                .await?,
-        })
-    }
-
     fn assistant_message_timeline_block_kind(
         &self,
         row: &thread_timeline_block::Model,
@@ -2391,6 +2481,7 @@ impl MessageProcessor {
         blocks: &mut [TimelineBlock],
     ) -> Result<()> {
         use crate::authorization::{AuthorizationResolver, AuthorizationService, ResourceAction};
+        let _s = opening_segment(OpeningTiming::RetryNotices);
         let source_turns = blocks
             .iter()
             .filter_map(|block| match &block.kind {
@@ -2514,33 +2605,71 @@ impl MessageProcessor {
     async fn turn_work_items_from_rows(
         &self,
         rows: &[turn_work_item_projection::Model],
+        detail_ids: &[String],
     ) -> Result<Vec<TurnWorkItem>> {
-        let item_ids = rows
-            .iter()
-            .map(|row| row.item_id.clone())
-            .collect::<Vec<_>>();
-        let mut items_by_id = self
-            .crud_store
-            .get_turn_items_by_ids(
-                rows.first()
-                    .map(|row| row.turn_id.as_str())
-                    .unwrap_or_default(),
-                item_ids.as_slice(),
-            )
-            .await?;
-        let mut items = Vec::with_capacity(rows.len());
+        let Some(first) = rows.first() else {
+            return Ok(Vec::new());
+        };
+        let mut ids = Vec::new();
+        let mut headers = Vec::with_capacity(rows.len());
         for row in rows {
-            let Some(mut item) = items_by_id.remove(row.item_id.as_str()) else {
-                return Err(anyhow!(
-                    "turn item `{}` for work row `{}` was not found",
-                    row.item_id,
-                    row.work_item_id
-                ));
-            };
-            Self::normalize_item_markdown(&mut item);
-            items.push(Self::turn_work_item_from_row(row, item)?);
+            anyhow::ensure!(
+                row.workspace_id == first.workspace_id
+                    && row.thread_id == first.thread_id
+                    && row.turn_id == first.turn_id,
+                "cross-turn Work item"
+            );
+            let kind = serde_json::from_value::<pioneer_protocol::TurnItemType>(
+                serde_json::Value::String(row.item_type.clone()),
+            )?;
+            if kind.has_work_detail() && !detail_ids.contains(&row.work_item_id) {
+                headers.push(Some(TurnItem::work_header(
+                    kind,
+                    &row.item_id,
+                    parse_turn_work_item_status(&row.status),
+                    &row.metadata_json["workHeader"],
+                )?));
+            } else {
+                ids.push(row.item_id.clone());
+                headers.push(None);
+            }
         }
-        Ok(items)
+        let mut bodies = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.crud_store
+                .get_turn_items_by_ids(&first.turn_id, &ids)
+                .await?
+        };
+        rows.iter()
+            .zip(headers)
+            .map(|(row, header)| {
+                let deferred = header.is_some();
+                let item = if let Some(header) = header {
+                    header
+                } else {
+                    let mut item = bodies
+                        .remove(&row.item_id)
+                        .context("missing Work item body")?;
+                    Self::normalize_item_markdown(&mut item);
+                    item
+                };
+                let mut result = Self::turn_work_item_from_row(row, item)?;
+                if let Some(meta) = result
+                    .metadata
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    meta.remove("workHeader");
+                }
+                if deferred {
+                    result.set_detail_state("collapsed");
+                } else if result.item_type.has_work_detail() {
+                    result.set_detail_state("open");
+                }
+                Ok(result)
+            })
+            .collect()
     }
 
     fn turn_work_item_from_row(
@@ -2570,36 +2699,67 @@ impl MessageProcessor {
         &self,
         projection: turn_work_projection::Model,
     ) -> Result<TurnWorkBlock> {
-        let author = self
-            .timeline_agent_author_for_turn(
-                projection.thread_id.as_str(),
-                projection.turn_id.as_str(),
-            )
-            .await?;
-        self.turn_work_block_from_projection_with_author(projection, author)
-            .await
+        let (author, edges, agent_work_graph) = tokio::try_join!(
+            parallel_branch(
+                self.timeline_agent_author_for_turn(&projection.thread_id, &projection.turn_id)
+            ),
+            parallel_branch(self.work_boundaries(std::slice::from_ref(&projection))),
+            parallel_branch(async {
+                let _s = opening_segment(OpeningTiming::WorkGraph);
+                self.crud_store
+                    .get_agent_work_graph_projection_for_turn(&projection.turn_id)
+                    .await
+            })
+        )?;
+        Ok(Self::assemble_work(
+            projection,
+            author,
+            &edges,
+            agent_work_graph,
+        ))
     }
 
-    async fn turn_work_block_from_projection_with_author(
+    async fn work_boundaries(
         &self,
+        projections: &[turn_work_projection::Model],
+    ) -> Result<HashMap<(String, String), pioneer_protocol::TimelineCursor>> {
+        let mut edges = HashMap::new();
+        let Some(first) = projections.first() else {
+            return Ok(edges);
+        };
+        for (turn, id, key) in self
+            .crud_store
+            .timeline_work_boundaries(projections)
+            .await?
+        {
+            let cursor = encode_turn_work_cursor(
+                SEMANTIC_TIMELINE_PROJECTION_VERSION,
+                &first.thread_id,
+                &turn,
+                &id,
+                &key,
+            )
+            .map_err(|e| anyhow!(e))?;
+            edges.insert((turn, id), cursor);
+        }
+        Ok(edges)
+    }
+
+    fn assemble_work(
         projection: turn_work_projection::Model,
         author: Option<pioneer_protocol::TurnAuthorSnapshot>,
-    ) -> Result<TurnWorkBlock> {
-        let first_cursor = match projection.first_work_item_id.as_deref() {
-            Some(work_item_id) => self.turn_work_item_cursor(work_item_id).await?,
-            None => None,
+        edges: &HashMap<(String, String), pioneer_protocol::TimelineCursor>,
+        agent_work_graph: Option<pioneer_protocol::AgentWorkGraphProjection>,
+    ) -> TurnWorkBlock {
+        let cursor = |id: &String| {
+            edges
+                .get(&(projection.turn_id.clone(), id.clone()))
+                .cloned()
         };
-        let last_cursor = match projection.last_work_item_id.as_deref() {
-            Some(work_item_id) => self.turn_work_item_cursor(work_item_id).await?,
-            None => None,
-        };
-
+        let first_cursor = projection.first_work_item_id.as_ref().and_then(cursor);
+        let last_cursor = projection.last_work_item_id.as_ref().and_then(cursor);
         let visible_work_count = projection.visible_work_count.max(0) as u64;
-        let agent_work_graph = self
-            .crud_store
-            .get_agent_work_graph_projection_for_turn(projection.turn_id.as_str())
-            .await?;
-        Ok(TurnWorkBlock {
+        TurnWorkBlock {
             html_publications: Vec::new(),
             turn_id: projection.turn_id,
             presentation: parse_turn_work_presentation(projection.presentation.as_str()),
@@ -2622,7 +2782,7 @@ impl MessageProcessor {
             after_cursor: last_cursor,
             first_work_item_id: projection.first_work_item_id,
             last_work_item_id: projection.last_work_item_id,
-        })
+        }
     }
 
     pub(super) async fn timeline_agent_author_for_turn(
@@ -2638,29 +2798,8 @@ impl MessageProcessor {
         Ok(self
             .timeline_row_authors(&turns, std::slice::from_ref(&turn_id))
             .await?
+            .0
             .remove(turn_id.as_str()))
-    }
-
-    async fn turn_work_item_cursor(
-        &self,
-        work_item_id: &str,
-    ) -> Result<Option<pioneer_protocol::TimelineCursor>> {
-        let Some(item_projection) = self
-            .crud_store
-            .get_turn_work_item_projection(work_item_id)
-            .await?
-        else {
-            return Ok(None);
-        };
-        encode_turn_work_cursor(
-            SEMANTIC_TIMELINE_PROJECTION_VERSION,
-            item_projection.thread_id.as_str(),
-            item_projection.turn_id.as_str(),
-            item_projection.work_item_id.as_str(),
-            item_projection.order_key.as_str(),
-        )
-        .map(Some)
-        .map_err(|error| anyhow!(error))
     }
 }
 
@@ -3536,6 +3675,7 @@ impl MessageProcessor {
                         &thread_id,
                         &page.turn_id,
                         page.work_item_ids,
+                        &page.detail_ids,
                     )
                     .await?,
                 )))

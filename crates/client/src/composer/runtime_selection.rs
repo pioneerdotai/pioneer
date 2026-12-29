@@ -60,25 +60,34 @@ impl ClientCore {
         }
         let mut store = self.composer_store.lock().expect("composer store poisoned");
         let current = store.drafts.get(thread)?.clone();
-        let policy = current.domain().mode_policy();
-        if policy.uses_model && !policy.allows_runtimes {
-            return None;
-        }
         if store.suspended.contains(thread) || retry.is_some_and(|id| id != current.draft_id()) {
             return None;
         }
+        let policy = current.domain().mode_policy();
         let selected_cli = current
             .domain()
             .selected_provider
             .as_deref()
             .and_then(list::runtime_id_from_cli_runtime_provider_key)
             .is_some();
-        if !picker
-            && !selected_cli
-            && self
-                .thread_snapshot(super::store::composer_target_thread(thread))
-                .is_none_or(|s| s.cli_binding().is_none())
-        {
+        let picker_open = picker || store.model_pickers.get(thread).is_some_and(|p| !p.closed);
+        let needs_runtime = current.targets.saved.is_none()
+            && current.domain().workflow_answer().is_none()
+            && (!policy.uses_model || policy.allows_runtimes)
+            && (picker_open
+                || (policy.uses_model && selected_cli)
+                || self
+                    .thread_snapshot(super::store::composer_target_thread(thread))
+                    .is_some_and(|s| {
+                        s.cli_binding().is_some() && s.conversation().in_flight_turn_id().is_some()
+                    }));
+        if !needs_runtime {
+            store.runtimes.remove(thread);
+            if current.runtime_selection().is_some() {
+                let mut next = (*current).clone();
+                next.runtime_selection = None;
+                return Some(self.publish_composer_model_display(&mut store, next));
+            }
             return None;
         }
         if store
@@ -184,7 +193,7 @@ impl ClientCore {
                 )
             });
             if changed {
-                self.invalidate_composer_cli_model_display(&mut store, thread);
+                self.invalidate_composer_model_display(&mut store, thread);
                 refresh_displays.push(thread.clone());
             }
             let state = store.runtimes.get_mut(thread).unwrap();

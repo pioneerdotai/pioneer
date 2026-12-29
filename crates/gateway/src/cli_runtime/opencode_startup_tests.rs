@@ -291,7 +291,9 @@ fn group_present(pgid: u32) -> bool {
     false
 }
 
-const BUSY: &str = "exec 1>&-\nsleep 0.03\necho 'SQLiteError: database is locked' >&2\nexit 7";
+// Keep stderr after stdout EOF without scheduling another process inside the
+// short exit-drain window on a loaded runner.
+const BUSY: &str = "exec 1>&-\necho 'SQLiteError: database is locked' >&2\nexit 7";
 
 #[tokio::test]
 async fn idle_inbox_cleanup_preserves_the_protected_prompt_across_resume() {
@@ -406,7 +408,7 @@ async fn sqlite_startup_conflict_exhausts_three_attempts_with_exit_and_late_stde
     let fixture = StartupFixture::new(BUSY, "ready").await;
     let error = fixture.start().await.err().unwrap();
     let failure = error.downcast_ref::<OpenCodeStartupFailure>().unwrap();
-    assert!(failure.sqlite_busy);
+    assert!(failure.sqlite_busy, "{error:#}");
     assert_eq!(failure.status.unwrap().code(), Some(7));
     assert!(
         failure

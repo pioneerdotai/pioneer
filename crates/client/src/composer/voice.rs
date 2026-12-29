@@ -167,7 +167,9 @@ impl ClientCore {
             }
             self.publish_composer_model_display(&mut store, next);
         }
-        let response = request(&context.workspace_id);
+        let response = self
+            .require_composer_model(&plan)
+            .and_then(|()| request(&context.workspace_id));
         // The request port captures authority after any planned refresh, before its RPC.
         let result = response.and_then(|(authority, response)| {
             anyhow::ensure!(

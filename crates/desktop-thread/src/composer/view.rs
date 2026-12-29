@@ -125,23 +125,55 @@ impl ComposerView {
         let remote = self
             .composer_input
             .as_ref()
-            .filter(|d| d.targets.saved.is_some());
-        let destination_error = remote.and_then(|draft| {
-            let domain = draft.domain();
-            if draft.targets.saved.as_ref()?.destination.is_none() {
-                Some(t!("chat.composer.target.model").to_string())
-            } else if !domain.attachments.is_empty()
-                || !domain.selected_mentions.is_empty()
-                || domain.has_workflow_target()
-                || app_context.attachment().is_some()
-            {
-                Some(t!("chat.composer.target.plain").to_string())
-            } else if !draft.targets.ready(domain) {
-                Some(t!("chat.composer.target.unavailable").to_string())
-            } else {
-                None
+            .filter(|d| policy.uses_model && !workflow_reply && d.targets.saved.is_some());
+        let remote_selected = remote.is_some();
+        let model_wait = self.composer_input.as_ref().and_then(|draft| {
+            use pioneer_client::composer::catalog::ComposerCatalogRequestState as Runtime;
+            use pioneer_client::composer::model_display::ComposerModelDisplayRequestState as Model;
+            if workflow_reply || !policy.uses_model {
+                return None;
             }
+            if remote.is_some() {
+                return (draft.targets.loading || draft.targets.failed)
+                    .then_some(draft.targets.failed);
+            }
+            draft.domain().selected_model.as_ref()?;
+            draft.domain().selected_provider.as_ref()?;
+            let runtime = draft.runtime_selection().filter(|r| {
+                !draft.selected_provider_ready()
+                    && r.selected_provider == draft.domain().selected_provider
+            });
+            if matches!(
+                draft.selected_model_request(),
+                Some(Model::Failed { .. } | Model::Cancelled)
+            ) || runtime.is_some_and(|r| {
+                matches!(r.request.state, Runtime::Failed { .. } | Runtime::Cancelled)
+            }) {
+                return Some(true);
+            }
+            (draft.selected_model_request() != Some(&Model::Ready)
+                || runtime
+                    .is_some_and(|r| matches!(r.request.state, Runtime::Idle | Runtime::Loading)))
+            .then_some(false)
         });
+        let destination_error = remote
+            .filter(|d| !d.targets.loading && !d.targets.failed)
+            .and_then(|draft| {
+                let domain = draft.domain();
+                if draft.targets.saved.as_ref()?.destination.is_none() {
+                    Some(t!("chat.composer.target.model").to_string())
+                } else if !domain.attachments.is_empty()
+                    || !domain.selected_mentions.is_empty()
+                    || domain.has_workflow_target()
+                    || app_context.attachment().is_some()
+                {
+                    Some(t!("chat.composer.target.plain").to_string())
+                } else if !draft.targets.ready(domain) {
+                    Some(t!("chat.composer.target.unavailable").to_string())
+                } else {
+                    None
+                }
+            });
         let composer_error = self
             .composer_edit_target()
             .and_then(|target| {
@@ -230,6 +262,28 @@ impl ComposerView {
             self.voice.read(cx).desktop_voice_entry_availability()
         };
         let composer_busy = self.composer_upload_in_progress() || self.message_mutation_pending();
+        let coordinator = self.client.thread_coordinator_snapshot(&self.thread_id);
+        let input_enabled = !desktop_voice_context_locked
+            && !composer_busy
+            // A local draft can be edited before bootstrap creates a thread.
+            // Submission still requires the corresponding workspace or thread grant.
+            && (self.composer_scoped_write_allowed()
+                || (coordinator.is_none()
+                    && self.client.thread_start_snapshot().pending_thread_id.as_deref()
+                        == Some(self.thread_id.as_str())))
+            && self
+                .composer_input
+                .as_ref()
+                .is_some_and(|input| self.composer_editor_draft == Some(input.draft_id()))
+            && !coordinator.is_some_and(|coordinator| {
+                    coordinator.thread().is_some_and(|thread| {
+                        thread.status == pioneer_client::threads::scope::ThreadStatus::Closed
+                    })
+                });
+        if !desktop_voice_hold_ui_active && input_enabled {
+            self.client
+                .observe_opening_render(&self.thread_id, None, None);
+        }
         let composer_primary_action =
             resolve_desktop_composer_primary_action(DesktopComposerPrimaryActionInput {
                 voice_hold_ui_active: desktop_voice_hold_ui_active,
@@ -314,6 +368,41 @@ impl ComposerView {
                                             .text_color(cx.theme().muted_foreground)
                                             .child(t!("chat.composer.app_context_unconfirmed").to_string()))
                                     })
+                                    .when_some(model_wait, |this, failed| {
+                                        this.child(h_flex().mx_2().mt_1().gap_2().text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(if failed && remote_selected {
+                                                t!("chat.composer.target.unavailable").to_string()
+                                            } else if failed {
+                                                t!("chat.composer.model.load_error", error = t!("chat.composer.model.model_label").to_string()).to_string()
+                                            } else {
+                                                t!("chat.composer.model.loading_models").to_string()
+                                            })
+                                            .when(failed, |row| row.child(
+                                                Button::new("retry-selected-model").small().ghost()
+                                                    .label(t!("approval.retry").to_string())
+                                                    .on_click(cx.listener(|view, _, _, _| {
+                                                        use pioneer_client::composer::store::ComposerIntent;
+                                                        let Some(input) = &view.composer_input else { return };
+                                                        let draft_id = input.draft_id();
+                                                        if input.targets.saved.is_some() {
+                                                            view.client.composer_intent(ComposerIntent::Target {
+                                                                thread_id: view.composer_key.clone(), draft_id,
+                                                                action: pioneer_client::composer::target::TargetAction::Refresh,
+                                                            });
+                                                            return;
+                                                        }
+                                                        if !input.selected_provider_ready() {
+                                                            view.client.composer_intent(ComposerIntent::RetryRuntimeSelection {
+                                                                thread_id: view.composer_key.clone(), draft_id,
+                                                            });
+                                                        }
+                                                        view.client.composer_intent(ComposerIntent::RetryModelDisplay {
+                                                            thread_id: view.composer_key.clone(), draft_id,
+                                                        });
+                                                    }))
+                                            )))
+                                    })
                                     .when_some(composer_error, |this, error| {
                                         this.child(
                                             h_flex()
@@ -373,10 +462,7 @@ impl ComposerView {
                                     } else {
                                         Textarea::new(&composer_state)
                                             .appearance(false)
-                                            .disabled(
-                                                desktop_voice_context_locked
-                                                    || composer_busy,
-                                            )
+                                            .disabled(!input_enabled)
                                             .into_any_element()
                                     }),
                             )
@@ -541,24 +627,10 @@ impl ComposerView {
     }
 
     fn render_composer_mention_picker(&mut self) -> Option<AnyElement> {
-        let directory_loading = self.thread_member_directory_loading()
-            || self.thread_member_input.as_ref().is_some_and(|p| {
-                p.directory_request
-                    == pioneer_client::threads::members::ThreadMemberReadState::Loading
-            });
-        let candidates = self
-            .thread_member_input
-            .as_ref()
-            .map(|p| p.mention_candidates.clone())
-            .unwrap_or_default();
-
-        // There is no useful action when a workspace has no active members to
-        // mention. Keep the toolbar clean instead of opening an empty picker.
-        if candidates.is_empty() && !directory_loading {
+        if self.client.is_pioneer_thread(&self.thread_id) {
             return None;
         }
-
-        let trigger = if directory_loading || self.composer_upload_in_progress() {
+        let trigger = if self.composer_upload_in_progress() {
             div()
                 .id("composer-mention-picker")
                 .size_6()
@@ -570,14 +642,36 @@ impl ComposerView {
                 .child(Icon::new(PioneerIconName::AtSign).size_3p5())
                 .into_any_element()
         } else {
-            MemberPicker::new(
-                "composer-mention-picker",
-                "composer-mention-trigger-button",
-                &self.composer_mention_select,
-                Icon::new(PioneerIconName::AtSign).size_3p5().opacity(0.6),
-            )
-            .inset_trigger()
-            .into_any_element()
+            let client = self.client.clone();
+            let thread_id = self.thread_id.clone();
+            div()
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    use pioneer_client::threads::members::{
+                        ThreadMemberIntent, ThreadMemberRequestState,
+                    };
+                    let retry = client.thread_member_snapshot(&thread_id).is_some_and(|p| {
+                        matches!(p.request, ThreadMemberRequestState::Failed { .. })
+                    });
+                    client.thread_member_intent(if retry {
+                        ThreadMemberIntent::Retry {
+                            thread_id: thread_id.clone(),
+                        }
+                    } else {
+                        ThreadMemberIntent::Observe {
+                            thread_id: thread_id.clone(),
+                        }
+                    });
+                })
+                .child(
+                    MemberPicker::new(
+                        "composer-mention-picker",
+                        "composer-mention-trigger-button",
+                        &self.composer_mention_select,
+                        Icon::new(PioneerIconName::AtSign).size_3p5().opacity(0.6),
+                    )
+                    .inset_trigger(),
+                )
+                .into_any_element()
         };
 
         Some(trigger)

@@ -2,42 +2,12 @@ use crate::screen::GatewayConnectionState;
 use crate::screen::TimelineView;
 use gpui_kit::Context;
 use pioneer_client::timeline::semantic;
-use pioneer_client::timeline::semantic::DEFAULT_TOP_LEVEL_PAGE_LIMIT;
 use pioneer_client::timeline::semantic::SemanticTimelineRequestAction;
 use pioneer_client::timeline::semantic::SemanticTimelineRequestKey;
-use pioneer_client::timeline::types::ThreadTimelinePageParams;
-use pioneer_client::timeline::types::TimelinePageAnchor;
 
 use super::semantic_adapter::SEMANTIC_TURN_WORK_GROUP_PREFIX;
 
 impl TimelineView {
-    pub(crate) fn request_semantic_thread_newest_page(
-        &mut self,
-        thread_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.execute_semantic_timeline_action(
-            SemanticTimelineRequestAction::ThreadTimelinePage {
-                key: SemanticTimelineRequestKey::ThreadNewest {
-                    thread_id: thread_id.clone(),
-                },
-                params: ThreadTimelinePageParams {
-                    thread_id,
-                    anchor: TimelinePageAnchor::Newest,
-                    limit: Some(DEFAULT_TOP_LEVEL_PAGE_LIMIT),
-                },
-            },
-            cx,
-        );
-    }
-
-    pub(crate) fn reconcile_semantic_timeline_after_reconnect(&mut self, _cx: &mut Context<Self>) {
-        let Some(thread_id) = self.current_active_thread_id().map(str::to_owned) else {
-            return;
-        };
-        self.client.refresh_thread_timeline(&thread_id);
-    }
-
     pub(super) fn toggle_turn_work_group_expanded(
         &mut self,
         toggle_key: &str,

@@ -339,14 +339,13 @@ impl SessionManager {
         connection_ids
     }
 
-    /// Revalidate the mutable physical owner after async voice authorization.
-    /// The synchronous effect may take short in-memory locks, but must never
-    /// perform I/O, send, join, or await while the registry read guard is held.
-    pub(crate) async fn with_voice_ingress_connection<T>(
+    /// Fence the physical owner after async authorization. Only synchronous
+    /// in-memory work or nonblocking queue admission may run under this lock.
+    pub(crate) async fn with_live_connection<T>(
         &self,
         connection_id: ConnectionId,
         expected: &AuthenticatedSessionPrincipal,
-        effect: impl FnOnce() -> T,
+        effect: impl FnOnce(&SessionOutbound) -> T,
     ) -> Option<T> {
         let connections = self.connections.read().await;
         let connection = connections.get(&connection_id)?;
@@ -363,7 +362,7 @@ impl SessionManager {
         {
             return None;
         }
-        Some(effect())
+        Some(effect(&connection.sender))
     }
 
     pub(crate) async fn connection_context(
@@ -460,7 +459,7 @@ impl SessionManager {
             // every enqueue attempt, without holding the connection registry.
             anyhow::ensure!(authorize().await, "voice delivery resource retired");
             let admission = self
-                .with_voice_ingress_connection(id, original.principal(), || {
+                .with_live_connection(id, original.principal(), |sender| {
                     sender.try_send_audio(message, terminal)
                 })
                 .await;

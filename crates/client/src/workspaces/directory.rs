@@ -357,7 +357,7 @@ pub struct ThreadDirectoryStore {
     suspended_workspaces: BTreeSet<String>,
     // An access fence clears protected data, but must not erase the need to
     // reload it. Local projections can be recreated before that reload finishes.
-    authorization_reloads: BTreeSet<String>,
+    pub(super) authorization_reloads: BTreeSet<String>,
     lifecycle_generations: HashMap<String, u64>,
     request_baselines: HashMap<String, DirectoryRequestBaseline>,
     next_request: u64,

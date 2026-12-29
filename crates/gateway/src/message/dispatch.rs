@@ -468,6 +468,9 @@ impl MessageProcessor {
             &rpc_parent,
             rpc_ingress,
         );
+        if let (Some(timing), Some(obs)) = (&connection.ingress, &rpc_observation) {
+            timing.publish(obs);
+        }
         let rpc_context = rpc_observation
             .as_ref()
             .map(|o| o.correlation())
@@ -486,8 +489,10 @@ impl MessageProcessor {
         } else {
             make_work()
         };
+        let opening_rpc = selected_rpc
+            && pioneer_observability::opening::method_label(&telemetry_method) != "other";
         let dispatched = message_future(async move {
-            work.scope(pioneer_observability::turn_startup::scope_stage(
+            let processing = work.scope(pioneer_observability::turn_startup::scope_stage(
                 startup_key,
                 pioneer_observability::turn_startup::Stage::GatewayDispatch,
                 async move {
@@ -512,19 +517,19 @@ impl MessageProcessor {
                             if self.dispatch_linked_view(&context, &request).await {
                                 return;
                             }
-                            let admission_span = pioneer_observability::turn_startup::current_stage(
-                                pioneer_observability::turn_startup::Stage::Admission,
-                            );
-                            let admission =
-                                match self.authorize_normal_request(&context, &request).await {
-                                    Ok(admission) => admission,
-                                    Err(response) => {
-                                        self.send_error(context.connection_id(), response).await;
-                                        return;
-                                    }
-                                };
+                            let authorized = {
+                                let _stage = pioneer_observability::scenario::RequestStageGuard::authorization();
+                                self.authorize_normal_request(&context, &request).await
+                            };
+                            let admission = match authorized {
+                                Ok(admission) => admission,
+                                Err(response) => {
+                                    self.send_error(context.connection_id(), response).await;
+                                    return;
+                                }
+                            };
 
-                            drop(admission_span);
+                            super::catalog_reads::admitted(self, &context, &request);
                             // Large start workflows expose dedicated erased futures so constructing them does
                             // not share one native stack frame with every branch in the dispatch match.
                             let handler = if matches!(
@@ -546,6 +551,9 @@ impl MessageProcessor {
                             } else {
                                 self.process_request_inner(context, request, admission)
                             };
+                            let _handler = pioneer_observability::opening::segment(
+                                pioneer_observability::opening::Timing::Handler,
+                            );
                             handler.await;
                         };
                         if let Some(attempt) = attempt {
@@ -560,8 +568,12 @@ impl MessageProcessor {
                         handler.await;
                     }
                 },
-            ))
-            .await;
+            ));
+            if let Some(obs) = rpc_observation.as_ref().filter(|_| opening_rpc) {
+                pioneer_observability::opening::gateway_scope(obs, processing).await;
+            } else {
+                processing.await;
+            }
             if let Some(observation) = &mut rpc_observation {
                 observation.finish(pioneer_observability::scenario::Outcome::Returned);
             }

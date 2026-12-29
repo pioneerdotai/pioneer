@@ -745,6 +745,18 @@ mod tests {
                 initial.cli_runtimes.instances = vec![instance, other_instance];
                 let load = core.request_gateway_settings().unwrap();
                 assert!(core.finish_gateway_settings(load, &mut Ok(initial.clone())));
+                crate::catalog_test_support::switch_connection(&core, 7);
+                core.transport_runtime().inject_test_event(
+                    crate::transport::ws::GatewayWsEvent::Connected {
+                        connection_id: 7,
+                        endpoint_id: "endpoint".into(),
+                        endpoint_name: "Synthetic".into(),
+                        gateway_base_url: pioneer_protocol::GatewayBaseUrl::parse_presentation(
+                            "https://synthetic.invalid",
+                        )
+                        .unwrap(),
+                    },
+                );
                 let transport = Arc::new(CatalogTransport::default());
                 *core
                     .transport_runtime()

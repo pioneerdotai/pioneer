@@ -622,6 +622,7 @@ impl ClientCore {
             }
             return self.navigation_outcome(ClientTransitionOutcome::Stale);
         }
+        let previous = registry.navigation.active_thread_id().map(str::to_owned);
         registry.navigation.apply(NavigationIntent::ClearLineage);
         registry.navigation.apply(NavigationIntent::Navigate {
             destination: SemanticDestination::Threads,
@@ -630,7 +631,12 @@ impl ClientCore {
             workspace_id: Some(workspace),
             thread_id: thread,
         });
-        self.publish_navigation_observed(&mut registry, opening.as_ref())
+        let transition = self.publish_navigation_observed(&mut registry, opening.as_ref());
+        drop(registry);
+        if let Some(id) = previous {
+            self.retire_hidden_thread_reads(&id);
+        }
+        transition
     }
     pub fn navigate(
         &self,
@@ -711,6 +717,7 @@ impl ClientCore {
             .thread_registry
             .lock()
             .expect("thread registry poisoned");
+        let previous = registry.navigation.active_thread_id().map(str::to_owned);
         let outcome = if self.is_stopped() {
             ClientTransitionOutcome::Rejected
         } else if expected_revision.is_some_and(|revision| revision != registry.navigation_revision)
@@ -723,7 +730,12 @@ impl ClientCore {
             registry.navigation.apply(intent)
         };
         if outcome == ClientTransitionOutcome::Changed {
-            self.publish_navigation_observed(&mut registry, opening.as_ref())
+            let transition = self.publish_navigation_observed(&mut registry, opening.as_ref());
+            drop(registry);
+            if let Some(id) = previous {
+                self.retire_hidden_thread_reads(&id);
+            }
+            transition
         } else {
             if let Some(handle) = &opening {
                 handle.finish(match outcome {

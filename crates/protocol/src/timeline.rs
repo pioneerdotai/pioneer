@@ -327,6 +327,9 @@ pub struct TurnWorkItemsGetParams {
     pub thread_id: String,
     pub turn_id: String,
     pub work_item_ids: Vec<String>,
+    /// Subset explicitly opened by the reader. Other rows are headers only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_ids: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
@@ -404,4 +407,275 @@ pub struct TurnWorkStateChangedNotification {
     pub projection_updated_at_unix_micros: i64,
     pub work: TurnWorkBlock,
     pub reason: TimelineChangeReason,
+}
+
+impl TurnItemType {
+    /// Messages render inline. Task anchors navigate directly to a thread.
+    pub fn has_work_detail(self) -> bool {
+        !matches!(self, Self::AgentMessage | Self::UserMessage | Self::Task)
+    }
+}
+
+impl TurnItem {
+    fn work_command<'a>(parts: impl Iterator<Item = &'a str>, arguments: &JsonValue) -> JsonValue {
+        // Some providers supply the command only as a tool argument.
+        let mut parts = parts.filter(|v| !v.trim().is_empty()).peekable();
+        let fallback = arguments
+            .get("cmd")
+            .and_then(JsonValue::as_str)
+            .filter(|cmd| !cmd.trim().is_empty());
+        let mut budget = 240;
+        let mut bounded = |part: &str| {
+            let value: String = part.chars().take(budget).collect();
+            budget -= value.chars().count();
+            (!value.is_empty()).then_some(value)
+        };
+        let command = if parts.peek().is_some() {
+            parts.take(32).filter_map(bounded).collect::<Vec<_>>()
+        } else if let Some(cmd) = fallback {
+            bounded(cmd).into_iter().collect()
+        } else {
+            arguments
+                .get("command")
+                .and_then(JsonValue::as_array)
+                .into_iter()
+                .flatten()
+                .take(32)
+                .filter_map(JsonValue::as_str)
+                .filter_map(bounded)
+                .collect()
+        };
+        serde_json::json!(command)
+    }
+
+    /// Only bounded fields used by the collapsed row belong in the projection.
+    pub fn work_header_fields(payload: &JsonValue) -> JsonValue {
+        use serde_json::json;
+        let mut header = json!({});
+        for key in [
+            "toolName", "query", "url", "title", "path", "message", "code", "level", "status",
+        ] {
+            if let Some(value) = payload.get(key).and_then(JsonValue::as_str) {
+                header[key] = json!(value.chars().take(240).collect::<String>());
+            }
+        }
+        for key in ["resultCount", "success", "exitCode", "statusCode"] {
+            if let Some(value) = payload.get(key).filter(|v| v.is_number() || v.is_boolean()) {
+                header[key] = value.clone();
+            }
+        }
+        if payload["type"] == "commandExecution" {
+            header["command"] = Self::work_command(
+                payload["command"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(JsonValue::as_str),
+                &payload["arguments"],
+            );
+        }
+        if let Some(file) = payload
+            .pointer("/changedFiles/0")
+            .and_then(JsonValue::as_str)
+        {
+            header["changedFiles"] = json!([file.chars().take(240).collect::<String>()]);
+        }
+        for key in ["status", "nativeMethod"] {
+            if let Some(value) = payload["details"].get(key).and_then(JsonValue::as_str) {
+                header["details"][key] = json!(value.chars().take(120).collect::<String>());
+            }
+        }
+        header
+    }
+
+    pub fn work_header(
+        kind: TurnItemType,
+        id: &str,
+        status: TurnWorkItemStatus,
+        header: &JsonValue,
+    ) -> serde_json::Result<Self> {
+        use serde_json::json;
+        let mut value = if header.is_object() {
+            header.clone()
+        } else {
+            json!({})
+        };
+        value["id"] = json!(id);
+        let tag = match kind {
+            TurnItemType::Reasoning => {
+                return Ok(Self::Reasoning {
+                    id: id.to_owned(),
+                    summary: vec![],
+                    content: vec![],
+                });
+            }
+            TurnItemType::SystemEvent => {
+                if value["message"].is_null() {
+                    value["message"] = json!("System event");
+                }
+                if value["level"].is_null() {
+                    value["level"] = json!("info");
+                }
+                value["type"] = json!("systemEvent");
+                return serde_json::from_value(value);
+            }
+            TurnItemType::CommandExecution => "commandExecution",
+            TurnItemType::FileChange => "fileChange",
+            TurnItemType::WebSearch => "webSearch",
+            TurnItemType::WebFetch => "webFetch",
+            TurnItemType::Download => "download",
+            TurnItemType::DynamicToolCall => "dynamicToolCall",
+            _ => return Err(serde::de::Error::custom("inline row cannot be collapsed")),
+        };
+        value["type"] = json!(tag);
+        let name = value["toolName"].as_str().unwrap_or(tag).to_owned();
+        value["outputPolicy"] = json!(crate::ToolOutputPolicySnapshot::for_tool_name(&name));
+        value["toolName"] = json!(name);
+        value["arguments"] = json!({});
+        value["storage"] = json!({"kind":"none"});
+        value["display"] = json!({"kind":"hidden"});
+        if value["status"].is_null() {
+            value["status"] = json!(match status {
+                TurnWorkItemStatus::Running => "in_progress",
+                TurnWorkItemStatus::Completed => "completed",
+                _ => "failed",
+            });
+        }
+        serde_json::from_value(value)
+    }
+}
+
+impl TurnItem {
+    pub fn collapsed_work_item(&self, status: TurnWorkItemStatus) -> serde_json::Result<Self> {
+        // Build the header directly. Never serialize outputs, observations, tool arguments or reasoning.
+        use serde_json::json;
+        let mut v = json!({});
+        let short = |s: &str| s.chars().take(240).collect::<String>();
+        match self {
+            Self::SystemEvent {
+                level,
+                message,
+                code,
+                details,
+                ..
+            } => {
+                v = json!({"level":level,"message":short(message),"code":code});
+                if let Some(details) = details {
+                    for key in ["status", "nativeMethod"] {
+                        if let Some(value) = details[key].as_str() {
+                            v["details"][key] = json!(short(value));
+                        }
+                    }
+                }
+            }
+            Self::CommandExecution {
+                command, arguments, ..
+            } => {
+                v["command"] = Self::work_command(command.iter().map(String::as_str), arguments);
+            }
+            Self::FileChange {
+                changed_files,
+                exit_code,
+                ..
+            } => {
+                v["changedFiles"] = json!(
+                    changed_files
+                        .iter()
+                        .take(1)
+                        .map(|s| short(s))
+                        .collect::<Vec<_>>()
+                );
+                v["exitCode"] = json!(exit_code);
+            }
+            Self::WebSearch {
+                query,
+                result_count,
+                ..
+            } => {
+                v["query"] = json!(query.as_deref().map(short));
+                v["resultCount"] = json!(result_count);
+            }
+            Self::WebFetch {
+                url,
+                title,
+                status_code,
+                ..
+            } => {
+                v["url"] = json!(url.as_deref().map(short));
+                v["title"] = json!(title.as_deref().map(short));
+                v["statusCode"] = json!(status_code);
+            }
+            Self::Download { url, path, .. } => {
+                v["url"] = json!(url.as_deref().map(short));
+                v["path"] = json!(path.as_deref().map(short));
+            }
+            Self::DynamicToolCall { .. } | Self::Reasoning { .. } => {}
+            _ => return Ok(self.clone()),
+        }
+        match self {
+            Self::CommandExecution {
+                tool_name,
+                status,
+                success,
+                ..
+            }
+            | Self::FileChange {
+                tool_name,
+                status,
+                success,
+                ..
+            }
+            | Self::WebSearch {
+                tool_name,
+                status,
+                success,
+                ..
+            }
+            | Self::WebFetch {
+                tool_name,
+                status,
+                success,
+                ..
+            }
+            | Self::Download {
+                tool_name,
+                status,
+                success,
+                ..
+            }
+            | Self::DynamicToolCall {
+                tool_name,
+                status,
+                success,
+                ..
+            } => {
+                v["toolName"] = json!(short(tool_name));
+                v["status"] = json!(status);
+                v["success"] = json!(success);
+            }
+            _ => {}
+        }
+        Self::work_header(self.item_type(), self.item_id(), status, &v)
+    }
+}
+
+impl TurnWorkItem {
+    pub fn collapse_detail(&mut self) {
+        if self.detail_state() == Some("open") {
+            if let Ok(header) = self.item.collapsed_work_item(self.status) {
+                self.item = header;
+            }
+        }
+        if matches!(self.detail_state(), Some("loading" | "open")) {
+            self.set_detail_state("collapsed");
+        }
+    }
+
+    pub fn detail_state(&self) -> Option<&str> {
+        self.metadata.as_ref()?.get("workDetail")?.as_str()
+    }
+    pub fn set_detail_state(&mut self, state: &str) {
+        self.metadata.get_or_insert_with(|| serde_json::json!({}))["workDetail"] =
+            serde_json::json!(state);
+    }
 }

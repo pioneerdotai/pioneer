@@ -10,14 +10,20 @@ pub struct ItemEventOrder {
     pub sequence: i64,
 }
 
-pub fn classification_metadata_json(classification: &TurnItemProjectionClassification) -> String {
-    json!({
+pub fn classification_metadata_json(
+    classification: &TurnItemProjectionClassification,
+    payload: Option<&serde_json::Value>,
+) -> String {
+    let mut metadata = json!({
         "placement": classification.placement_str(),
         "classification": classification.classification_str(),
         "audit": classification.audit,
         "auditReason": classification.audit_reason,
-    })
-    .to_string()
+    });
+    if let Some(payload) = payload {
+        metadata["workHeader"] = pioneer_protocol::TurnItem::work_header_fields(payload);
+    }
+    metadata.to_string()
 }
 
 pub fn datetime_millis(value: DateTimeWithTimeZone) -> i64 {

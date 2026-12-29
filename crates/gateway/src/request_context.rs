@@ -11,6 +11,7 @@ const MAX_CANONICAL_RPC_METHOD_LEN: usize = 128;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectionContext {
+    pub(crate) ingress: Option<Box<pioneer_observability::opening::IngressTiming>>,
     connection_id: ConnectionId,
     principal: Arc<AuthenticatedSessionPrincipal>,
 }
@@ -84,6 +85,7 @@ impl ConnectionContext {
     ) -> Self {
         Self {
             connection_id,
+            ingress: None,
             principal,
         }
     }

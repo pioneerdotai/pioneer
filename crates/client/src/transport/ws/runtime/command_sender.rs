@@ -97,13 +97,13 @@ impl client_composer_turn_prepare::ComposerTurnPrepareTransport for GatewayWsCom
     }
 }
 
-impl SkillSnapshotTransport for GatewayWsCommandSender {
+impl<T: crate::rpc::JsonRpcRequestTransport> SkillSnapshotTransport for T {
     fn skills_list(&self, params: SkillListParams) -> Result<SkillListResponse> {
-        GatewayWsCommandSender::skills_list(self, params)
+        client_ws_commands::skills_list(self, params)
     }
 
     fn skills_health(&self, params: SkillsHealthParams) -> Result<SkillsHealthResponse> {
-        GatewayWsCommandSender::skills_health(self, params)
+        client_ws_commands::skills_health(self, params)
     }
 }
 

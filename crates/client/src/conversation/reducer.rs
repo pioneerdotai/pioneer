@@ -162,6 +162,12 @@ pub struct ItemView {
     pub opaque_meta: Option<JsonValue>,
 }
 
+impl ItemView {
+    pub fn work_detail(&self) -> Option<&str> {
+        self.opaque_meta.as_ref()?.get("workDetail")?.as_str()
+    }
+}
+
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct TimelineEntry {

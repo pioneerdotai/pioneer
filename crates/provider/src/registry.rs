@@ -1091,6 +1091,8 @@ impl Provider for AuthorityBoundProvider {
             ModelPurpose::Decision => self.list_decision_models().await,
             ModelPurpose::Transcription => self.inner.list_transcription_models().await,
         })?;
+        // Credentials can change while discovery is awaiting the provider.
+        self.ensure_not_revoked()?;
         let catalog = crate::catalog::model_catalog().ok();
         Ok(self.select_discovery(purpose, models, catalog.as_deref()))
     }

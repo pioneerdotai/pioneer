@@ -968,6 +968,7 @@ struct GatewayOperationStageRecord {
     elapsed: Duration,
     outcome: OperationStageOutcome,
     operations: Option<u64>,
+    queries: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -1016,27 +1017,15 @@ impl GatewayOperationTimeline {
             name: stage.as_str(),
             started_at: SystemTime::now(),
             started_instant: Instant::now(),
+            queries_before: crate::opening::current_query_count(),
             finished: false,
         }
     }
 
-    fn record_stage(
-        &self,
-        name: &'static str,
-        started_at: SystemTime,
-        elapsed: Duration,
-        outcome: OperationStageOutcome,
-        operations: Option<u64>,
-    ) {
+    fn record_stage(&self, stage: GatewayOperationStageRecord) {
         let mut state = self.lock();
         if !state.finalized {
-            state.stages.push(GatewayOperationStageRecord {
-                name,
-                started_at,
-                elapsed,
-                outcome,
-                operations,
-            });
+            state.stages.push(stage);
         }
     }
 
@@ -1119,13 +1108,14 @@ impl GatewayOperationTrace {
         elapsed: Duration,
         operations: u64,
     ) {
-        self.timeline.record_stage(
-            stage.as_str(),
+        self.timeline.record_stage(GatewayOperationStageRecord {
+            name: stage.as_str(),
             started_at,
             elapsed,
-            OperationStageOutcome::Ok,
-            Some(operations.max(1)),
-        );
+            outcome: OperationStageOutcome::Ok,
+            operations: Some(operations.max(1)),
+            queries: None,
+        });
     }
 
     pub fn set_variant(&self, variant: GatewayOperationVariant) {
@@ -1163,6 +1153,7 @@ pub struct GatewayOperationStageGuard {
     name: &'static str,
     started_at: SystemTime,
     started_instant: Instant,
+    queries_before: Option<u64>,
     finished: bool,
 }
 
@@ -1180,13 +1171,16 @@ impl GatewayOperationStageGuard {
             return;
         }
         self.finished = true;
-        self.timeline.record_stage(
-            self.name,
-            self.started_at,
-            self.started_instant.elapsed(),
+        self.timeline.record_stage(GatewayOperationStageRecord {
+            name: self.name,
+            started_at: self.started_at,
+            elapsed: self.started_instant.elapsed(),
             outcome,
-            None,
-        );
+            operations: None,
+            queries: self
+                .queries_before
+                .and_then(|before| crate::opening::current_query_count()?.checked_sub(before)),
+        });
     }
 }
 
@@ -1319,6 +1313,12 @@ fn emit_gateway_operation(snapshot: &GatewayOperationSnapshot) {
                 ));
             }
         }
+        if let Some(queries) = stage.queries {
+            stage_attributes.push(KeyValue::new(
+                "operation.stage.queries",
+                i64::try_from(queries).unwrap_or(i64::MAX),
+            ));
+        }
         if let Some(operations) = stage.operations {
             stage_attributes.push(KeyValue::new(
                 "operation.stage.occurrences",
@@ -1358,6 +1358,34 @@ mod tests {
         GatewayProviderWarmupScope, GatewayProviderWarmupStage, GatewayProviderWarmupTrace,
         OperationStageOutcome,
     };
+
+    #[test]
+    fn opening_stages_count_only_queries_inside_their_window() {
+        use crate::opening::{query, with_test_rpc};
+        use std::time::Duration;
+
+        let trace = GatewayOperationTrace::start(GatewayOperation::ThreadTimelinePage);
+        let stage = GatewayOperationStage::ThreadTimelineBlocksMaterialize;
+        trace.stage(stage).succeed();
+        with_test_rpc(|| {
+            query(Duration::ZERO);
+            let materialize = trace.stage(stage);
+            query(Duration::ZERO);
+            with_test_rpc(|| query(Duration::ZERO));
+            query(Duration::ZERO);
+            materialize.succeed();
+            trace.stage(stage).succeed();
+        });
+        let counts: Vec<_> = trace
+            .timeline
+            .lock()
+            .stages
+            .iter()
+            .map(|s| s.queries)
+            .collect();
+        assert_eq!(counts, [None, Some(2), Some(0)]);
+        trace.finish_success();
+    }
 
     #[test]
     fn gateway_operations_use_stable_bounded_names() {

@@ -2401,7 +2401,17 @@ impl MessageProcessor {
         connection_id: ConnectionId,
         value: &T,
     ) -> anyhow::Result<()> {
-        let payload = serde_json::to_string(value)?;
+        self.send_encoded_json(connection_id, serde_json::to_string(value)?)
+            .await
+    }
+    pub(super) async fn send_encoded_json(
+        &self,
+        connection_id: ConnectionId,
+        payload: String,
+    ) -> anyhow::Result<()> {
+        if let Some(access) = super::catalog_reads::Access::for_reply(connection_id) {
+            return Box::pin(access.deliver(self, payload)).await;
+        }
         self.session_manager.send_text(connection_id, payload).await
     }
 }

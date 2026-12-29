@@ -148,14 +148,7 @@ impl RowPresentation {
                                         .when_some(running_elapsed_label, |this, elapsed| {
                                             this.child(elapsed)
                                         })
-                                        .child(
-                                            Icon::new(if open {
-                                                IconName::ChevronUp
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size_4(),
-                                        ),
+                                        .child(self.work_disclosure(open)),
                                 ),
                         )
                         .on_click({
@@ -208,14 +201,7 @@ impl RowPresentation {
                                                 .text_ellipsis()
                                                 .child(final_status),
                                         )
-                                        .child(
-                                            Icon::new(if open {
-                                                IconName::ChevronUp
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size_4(),
-                                        ),
+                                        .child(self.work_disclosure(open)),
                                 ),
                         )
                         .on_click({

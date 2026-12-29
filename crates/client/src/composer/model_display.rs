@@ -5,10 +5,7 @@ use crate::{
     providers::presentation::{self, ProviderModelDisplayKey},
 };
 use pioneer_protocol::ProviderListModelsResponse;
-use std::{
-    collections::HashMap,
-    sync::{Arc, mpsc},
-};
+use std::sync::{Arc, mpsc};
 
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -22,6 +19,9 @@ pub enum ComposerModelDisplayRequestState {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ComposerModelDisplayPublication {
+    // A completed lookup is reusable only under the same identity and connection.
+    #[serde(skip)]
+    pub(super) auth_ticket: (u64, Option<u64>),
     pub identity: ComposerOperationIdentity,
     pub key: ProviderModelDisplayKey,
     pub reasoning_effort: Option<String>,
@@ -41,7 +41,6 @@ struct ModelRequest {
     selected_acp_model: Option<String>,
     retry: bool,
     publication: ComposerModelDisplayPublication,
-    auth_ticket: (u64, Option<u64>),
 }
 enum ModelWork {
     Resolve(ModelRequest),
@@ -52,13 +51,11 @@ enum ModelWork {
 pub(crate) struct ComposerModelDisplayController {
     sender: Option<mpsc::SyncSender<ModelWork>>,
     selection_pending: bool,
-    in_flight: HashMap<String, (ComposerOperationIdentity, (u64, Option<u64>))>,
     task: Option<std::thread::JoinHandle<()>>,
 }
 impl ComposerModelDisplayController {
     pub(crate) fn stop(&mut self) {
         self.sender.take();
-        self.in_flight.clear();
     }
 }
 impl Drop for ComposerModelDisplayController {
@@ -104,6 +101,7 @@ impl ClientCore {
         });
         let display = if let (Some(key), Some(row)) = (&key, selected) {
             Some(ComposerModelDisplayPublication {
+                auth_ticket: picker.models_auth,
                 identity: picker.identity.clone(),
                 key: key.clone(),
                 reasoning_effort: domain.selected_reasoning_effort.clone(),
@@ -127,11 +125,6 @@ impl ClientCore {
             }
             None
         };
-        self.composer_models
-            .lock()
-            .expect("composer models poisoned")
-            .in_flight
-            .remove(draft.thread_id());
         draft.model_display = display;
     }
 
@@ -163,8 +156,29 @@ impl ClientCore {
         };
         if self.is_stopped()
             || store.suspended.contains(thread_id)
+            || store.model_pickers.get(thread_id).is_some_and(|p| {
+                use super::catalog::ComposerCatalogRequestState::Loading;
+                !p.closed
+                    && (p.providers_request.state == Loading || p.models_request.state == Loading)
+            })
             || retry.is_some_and(|id| id != current.draft_id())
         {
+            return None;
+        }
+        // Only the selected local route needs discovery. The picker owns
+        // browsing, and a saved remote route has its own executor list.
+        if !current.domain().mode_policy().uses_model
+            || current.domain().workflow_answer().is_some()
+        {
+            self.invalidate_composer_model_display(&mut store, thread_id);
+            return None;
+        }
+        if current.targets.saved.is_some() {
+            if !current.targets.editing && current.targets.discovery_ticket != Some(ticket) {
+                let draft = current.draft_id();
+                drop(store);
+                return Some(self.update_composer_target(thread_id, draft, None));
+            }
             return None;
         }
         let key = presentation::provider_model_display_key(
@@ -186,16 +200,7 @@ impl ClientCore {
                 && display.key == key
                 && display.reasoning_effort == effort
                 && display.request != ComposerModelDisplayRequestState::Cancelled
-                && (display.request != ComposerModelDisplayRequestState::Loading
-                    || self
-                        .composer_models
-                        .lock()
-                        .expect("composer models poisoned")
-                        .in_flight
-                        .get(thread_id)
-                        .is_some_and(|(identity, auth)| {
-                            *identity == display.identity && *auth == ticket
-                        }))
+                && display.auth_ticket == ticket
                 && (retry.is_none() || display.request == ComposerModelDisplayRequestState::Loading)
         }) {
             return None;
@@ -205,6 +210,7 @@ impl ClientCore {
             .checked_add(1)
             .expect("composer model generation exhausted");
         let publication = ComposerModelDisplayPublication {
+            auth_ticket: ticket,
             identity: ComposerOperationIdentity {
                 thread_id: thread_id.into(),
                 draft_id: current.draft_id(),
@@ -240,16 +246,7 @@ impl ClientCore {
             selected_acp_model,
             retry: retry.is_some(),
             publication: publication.clone(),
-            auth_ticket: ticket,
         };
-        self.composer_models
-            .lock()
-            .expect("composer models poisoned")
-            .in_flight
-            .insert(
-                thread_id.to_owned(),
-                (request.publication.identity.clone(), ticket),
-            );
         let mut next = (*current).clone();
         next.model_display = Some(publication);
         let transition = self.publish_composer_model_display(&mut store, next);
@@ -268,6 +265,36 @@ impl ClientCore {
             );
         }
         Some(transition)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn confirm_selected_model_for_test(&self, thread: &str, workspace: &str) {
+        let auth_ticket = self.current_auth_ticket();
+        let mut store = self.composer_store.lock().unwrap();
+        let mut next = (*store.drafts[thread]).clone();
+        let domain = next.domain();
+        store.next_operation += 1;
+        next.model_display = Some(ComposerModelDisplayPublication {
+            auth_ticket,
+            identity: ComposerOperationIdentity {
+                thread_id: thread.into(),
+                draft_id: next.draft_id(),
+                generation: store.next_operation,
+            },
+            key: presentation::provider_model_display_key(
+                Some(workspace),
+                domain.selected_provider.as_deref(),
+                domain.selected_model.as_deref(),
+            )
+            .unwrap(),
+            reasoning_effort: domain.selected_reasoning_effort.clone(),
+            request: ComposerModelDisplayRequestState::Ready,
+            label: None,
+            speech_voices: vec![],
+            image_inputs: None,
+            reasoning_effort_label: None,
+        });
+        self.publish_composer_model_display(&mut store, next);
     }
 
     pub(super) fn publish_composer_model_display(
@@ -299,19 +326,37 @@ impl ClientCore {
     }
 
     fn composer_model_request_is_current(&self, request: &ModelRequest) -> bool {
-        if self.is_stopped() || self.current_auth_ticket() != request.auth_ticket {
+        if self.is_stopped() || self.current_auth_ticket() != request.publication.auth_ticket {
             return false;
         }
         let store = self.composer_store.lock().expect("composer store poisoned");
+        self.current_model_draft(&store, request).is_some()
+    }
+
+    // Use the same ownership checks before starting a read and before applying it.
+    fn current_model_draft(
+        &self,
+        store: &super::store::ComposerStore,
+        request: &ModelRequest,
+    ) -> Option<Arc<ComposerPublication>> {
         let id = &request.publication.identity;
-        !store.suspended.contains(&id.thread_id)
-            && self.cli_catalog_matches_runtime_publication(
+        if store.suspended.contains(&id.thread_id)
+            || !self.cli_catalog_matches_runtime_publication(
                 &request.publication.key.workspace_id,
                 Some(&request.publication.key.provider),
-                &Self::composer_runtime_rows(&store, &id.thread_id),
+                &Self::composer_runtime_rows(store, &id.thread_id),
             )
-            && store.drafts.get(&id.thread_id).is_some_and(|p| {
+        {
+            return None;
+        }
+        store
+            .drafts
+            .get(&id.thread_id)
+            .filter(|p| {
                 p.draft_id() == id.draft_id
+                    && p.targets.saved.is_none()
+                    && p.domain().workflow_answer().is_none()
+                    && p.domain().mode_policy().uses_model
                     && p.domain().selected_mode.model_purpose() == request.purpose
                     && p.domain().selected_provider.as_deref()
                         == Some(request.publication.key.provider.as_str())
@@ -320,9 +365,11 @@ impl ClientCore {
                     && p.domain().selected_reasoning_effort == request.publication.reasoning_effort
                     && p.model_display.as_ref().is_some_and(|display| {
                         display.identity == *id
+                            && display.auth_ticket == request.publication.auth_ticket
                             && display.request == ComposerModelDisplayRequestState::Loading
                     })
             })
+            .cloned()
     }
 
     fn complete_composer_model_display(
@@ -330,89 +377,42 @@ impl ClientCore {
         request: ModelRequest,
         response: Result<ProviderListModelsResponse, String>,
     ) {
-        if self.is_stopped() || self.current_auth_ticket() != request.auth_ticket {
+        if self.is_stopped() || self.current_auth_ticket() != request.publication.auth_ticket {
             return;
         }
         let mut store = self.composer_store.lock().expect("composer store poisoned");
-        let id = &request.publication.identity;
-        if store.suspended.contains(&id.thread_id)
-            || !self.cli_catalog_matches_runtime_publication(
-                &request.publication.key.workspace_id,
-                Some(&request.publication.key.provider),
-                &Self::composer_runtime_rows(&store, &id.thread_id),
-            )
-        {
-            return;
-        }
-        let Some(current) = store
-            .drafts
-            .get(&id.thread_id)
-            .filter(|p| {
-                p.draft_id() == id.draft_id
-                    && p.domain().selected_mode.model_purpose() == request.purpose
-                    && p.domain().selected_provider.as_deref()
-                        == Some(request.publication.key.provider.as_str())
-                    && p.domain().selected_model.as_deref()
-                        == Some(request.publication.key.model.as_str())
-                    && p.domain().selected_reasoning_effort == request.publication.reasoning_effort
-                    && p.model_display.as_ref().is_some_and(|display| {
-                        display.identity == *id
-                            && display.request == ComposerModelDisplayRequestState::Loading
-                    })
-            })
-            .cloned()
-        else {
+        let Some(current) = self.current_model_draft(&store, &request) else {
             return;
         };
-        self.composer_models
-            .lock()
-            .expect("composer models poisoned")
-            .in_flight
-            .remove(&id.thread_id);
         let mut display = request.publication;
-        match response {
-            Ok(response) if response.provider == display.key.provider => {
-                display.label = presentation::resolve_provider_model_display_from_response(
-                    &display.key,
-                    &response,
+        let selected = response.and_then(|response| {
+            response
+                .models
+                .into_iter()
+                .find(|model| {
+                    response.provider == display.key.provider
+                        && model.provider == display.key.provider
+                        && model.id == display.key.model
+                        && super::model_picker::model_matches_purpose(model, request.purpose)
+                })
+                .ok_or_else(|| "Selected model unavailable".to_owned())
+        });
+        match selected {
+            Ok(model) => {
+                display.label = Some(presentation::model_selector_model_display_name(&model));
+                display.reasoning_effort_label = presentation::reasoning_effort_rows_for_model(
+                    &model,
+                    display.reasoning_effort.as_deref(),
                 )
-                .label;
-                if request.purpose.is_media() {
-                    let selected = response
-                        .models
-                        .iter()
-                        .find(|model| {
-                            model.provider == display.key.provider && model.id == display.key.model
-                        })
-                        .map(|model| model.capabilities.clone());
-                    if request.purpose == pioneer_protocol::ModelPurpose::Speech {
-                        display.speech_voices =
-                            selected.map(|caps| caps.speech_voices).unwrap_or_default();
-                    } else {
-                        display.image_inputs = selected;
-                    }
+                .into_iter()
+                .find(|row| row.selected)
+                .map(|row| row.label);
+                if request.purpose == pioneer_protocol::ModelPurpose::Speech {
+                    display.speech_voices = model.capabilities.speech_voices;
+                } else if request.purpose.is_media() {
+                    display.image_inputs = Some(model.capabilities);
                 }
-                display.reasoning_effort_label = response
-                    .models
-                    .iter()
-                    .find(|model| {
-                        model.provider == display.key.provider && model.id == display.key.model
-                    })
-                    .and_then(|model| {
-                        presentation::reasoning_effort_rows_for_model(
-                            model,
-                            display.reasoning_effort.as_deref(),
-                        )
-                        .into_iter()
-                        .find(|row| row.selected)
-                        .map(|row| row.label)
-                    });
                 display.request = ComposerModelDisplayRequestState::Ready;
-            }
-            Ok(_) => {
-                display.request = ComposerModelDisplayRequestState::Failed {
-                    message: "Model response provider mismatch".into(),
-                }
             }
             Err(message) => display.request = ComposerModelDisplayRequestState::Failed { message },
         }
@@ -421,16 +421,11 @@ impl ClientCore {
         self.publish_composer_model_display(&mut store, next);
     }
 
-    pub(super) fn invalidate_composer_cli_model_display(
+    pub(super) fn invalidate_composer_model_display(
         &self,
         store: &mut super::store::ComposerStore,
         thread: &str,
     ) {
-        self.composer_models
-            .lock()
-            .expect("composer models poisoned")
-            .in_flight
-            .remove(thread);
         if let Some(current) = store
             .drafts
             .get(thread)
@@ -445,11 +440,6 @@ impl ClientCore {
 
     pub(super) fn cancel_composer_model_display(&self, thread: &str) {
         let mut store = self.composer_store.lock().expect("composer store poisoned");
-        self.composer_models
-            .lock()
-            .expect("composer models poisoned")
-            .in_flight
-            .remove(thread);
         let Some(current) = store
             .drafts
             .get(thread)
@@ -604,7 +594,11 @@ pub(super) mod test_support {
         }
 
         pub(in crate::composer) fn take(&self) -> PendingModelDisplay {
-            PendingModelDisplay(self.next_request().expect("model display request"))
+            self.try_take().expect("model display request")
+        }
+
+        pub(in crate::composer) fn try_take(&self) -> Option<PendingModelDisplay> {
+            self.next_request().map(PendingModelDisplay)
         }
 
         pub(in crate::composer) fn is_empty(&self) -> bool {
@@ -653,6 +647,8 @@ mod tests {
             core.composer_intent(ComposerIntent::Open {
                 thread_id: thread_id.into(),
                 defaults: ComposerDomainState {
+                    selected_mode: pioneer_protocol::ThreadMode::Agent,
+                    mode_manually_selected: true,
                     selected_provider: Some("provider".into()),
                     selected_model: Some("model".into()),
                     selected_reasoning_effort: Some("high".into()),
@@ -810,7 +806,33 @@ mod tests {
                 .request,
             ComposerModelDisplayRequestState::Ready
         );
-        assert!(core.composer_models.lock().unwrap().in_flight.is_empty());
+        assert_eq!(observe(&core, false), ClientTransitionOutcome::Noop);
+    }
+
+    #[test]
+    fn a_new_connection_rechecks_a_previously_confirmed_model() {
+        let (core, receiver) = fixture();
+        observe(&core, false);
+        core.complete_composer_model_display(receive(&receiver), Ok(response()));
+        assert!(
+            core.composer_snapshot("a")
+                .unwrap()
+                .model_ready_for_submission()
+        );
+        let ticket = (core.current_auth_ticket().0, Some(42));
+        core.enqueue_composer_model_display("a", Some("workspace"), ticket, None)
+            .unwrap();
+        assert_eq!(receive(&receiver).publication.auth_ticket, ticket);
+        assert!(
+            !core
+                .composer_snapshot("a")
+                .unwrap()
+                .model_ready_for_submission()
+        );
+        assert!(
+            core.enqueue_composer_model_display("a", Some("workspace"), ticket, None)
+                .is_none()
+        );
     }
 
     #[test]
@@ -853,6 +875,33 @@ mod tests {
             .payload();
         assert_eq!(delivered, input);
         assert_eq!(delivered.draft().text, "next user edit");
+    }
+
+    #[test]
+    fn selected_model_must_exist_but_editing_survives_failure_and_retry() {
+        let (core, receiver) = fixture();
+        observe(&core, false);
+        let draft = core.composer_snapshot("a").unwrap();
+        assert!(!draft.model_ready_for_submission());
+        core.composer_intent(ComposerIntent::EditText {
+            thread_id: "a".into(),
+            draft_id: draft.draft_id(),
+            text: "keep this".into(),
+        });
+        let mut missing = response();
+        missing.models.clear();
+        core.complete_composer_model_display(receive(&receiver), Ok(missing));
+        let failed = core.composer_snapshot("a").unwrap();
+        assert!(matches!(
+            failed.selected_model_request(),
+            Some(ComposerModelDisplayRequestState::Failed { .. })
+        ));
+        assert!(!failed.model_ready_for_submission());
+        observe(&core, true);
+        core.complete_composer_model_display(receive(&receiver), Ok(response()));
+        let ready = core.composer_snapshot("a").unwrap();
+        assert!(ready.model_ready_for_submission());
+        assert_eq!(ready.draft().text, "keep this");
     }
 
     #[test]
@@ -912,7 +961,7 @@ mod tests {
                         draft_id: draft.draft_id(),
                     });
                 }
-                _ => request.auth_ticket.0 += 1,
+                _ => request.publication.auth_ticket.0 += 1,
             }
             let current = core.composer_snapshot("a").unwrap();
             assert!(!core.composer_model_request_is_current(&request));

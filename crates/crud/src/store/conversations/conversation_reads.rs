@@ -652,3 +652,44 @@ impl CrudStore {
         .await
     }
 }
+
+impl CrudStore {
+    pub async fn timeline_workspace(&self, id: &str) -> Result<Option<String>> {
+        thread_metadata::find_thread_workspace(&self.connection, id).await
+    }
+    pub async fn timeline_work_projections(
+        &self,
+        workspace: &str,
+        thread: &str,
+        ids: &[String],
+    ) -> Result<Vec<pioneer_entity::turn_work_projection::Model>> {
+        pioneer_crud_conversations::thread_timeline_projection::timeline_work_projections(
+            &self.connection,
+            workspace,
+            thread,
+            ids,
+        )
+        .await
+    }
+    pub async fn timeline_work_boundaries(
+        &self,
+        projections: &[pioneer_entity::turn_work_projection::Model],
+    ) -> Result<Vec<(String, String, String)>> {
+        pioneer_crud_conversations::thread_timeline_projection::timeline_work_boundaries(
+            &self.connection,
+            projections,
+        )
+        .await
+    }
+    pub async fn timeline_response_graphs(
+        &self,
+        bindings: &[(String, String)],
+    ) -> Result<std::collections::BTreeMap<String, pioneer_protocol::AgentWorkGraphProjection>>
+    {
+        pioneer_crud_execution::agent_graph_projection::load_response_graphs(
+            &self.connection,
+            bindings,
+        )
+        .await
+    }
+}

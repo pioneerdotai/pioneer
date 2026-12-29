@@ -523,17 +523,15 @@ impl MessageProcessor {
         if let Some(observation) = &mut reservation_observation {
             observation.finish(OpeningResult::Confirmed);
         }
-        let mut snapshot_observation =
-            trace.map(|_| OpeningMeasure::start(OpeningPhase::SnapshotFence, &parent, &[]));
-        if let Some(observation) = &mut snapshot_observation {
-            observation.wait_for(pioneer_observability::live::WaitKind::Child);
-        }
         self.foreground_starts
-            .before_thread_snapshot(&replay_thread_id)
+            .before_opening_snapshot(&replay_thread_id)
             .await;
-        if let Some(observation) = &mut snapshot_observation {
-            observation.finish(OpeningResult::Confirmed);
-        }
+        // Runtime drafts have no persisted thread operation trace.
+        let draft_encode = trace.is_none().then(|| {
+            pioneer_observability::opening::segment(
+                pioneer_observability::opening::Timing::DraftEncode,
+            )
+        });
         let response_encode_stage = trace.map(|trace| {
             trace.stage(pioneer_observability::GatewayOperationStage::ThreadOpenResponseEncode)
         });
@@ -545,6 +543,7 @@ impl MessageProcessor {
                 response
             }
             Err(error) => {
+                drop(draft_encode);
                 drop(response_encode_stage);
                 self.send_error(
                     connection_id,
@@ -566,6 +565,7 @@ impl MessageProcessor {
             Ok(encoded) => encoded,
             Err(_) => return false,
         };
+        drop(draft_encode);
         let mut admission_observation =
             trace.map(|_| OpeningMeasure::start(OpeningPhase::ReplyAdmission, &parent, &[]));
         if let Some(observation) = &mut admission_observation {

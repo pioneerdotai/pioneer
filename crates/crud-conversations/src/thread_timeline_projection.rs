@@ -1145,3 +1145,58 @@ pub async fn count_turn_work_items<C: ConnectionTrait>(
 #[cfg(test)]
 #[path = "thread_timeline_unread_tests.rs"]
 mod unread_tests;
+
+pub async fn timeline_work_projections<C: ConnectionTrait>(
+    db: &C,
+    workspace: &str,
+    thread: &str,
+    ids: &[String],
+) -> Result<Vec<turn_work_projection::Model>> {
+    use turn_work_projection::Column as W;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if ids.len() > 200 {
+        anyhow::bail!("timeline work batch exceeds page limit")
+    }
+    Ok(turn_work_projection::Entity::find()
+        .filter(W::WorkspaceId.eq(workspace))
+        .filter(W::ThreadId.eq(thread))
+        .filter(W::TurnId.is_in(ids.iter().cloned()))
+        .all(db)
+        .await?)
+}
+
+pub async fn timeline_work_boundaries<C: ConnectionTrait>(
+    db: &C,
+    projections: &[turn_work_projection::Model],
+) -> Result<Vec<(String, String, String)>> {
+    use turn_work_item_projection::Column as I;
+    let Some(first) = projections.first() else {
+        return Ok(Vec::new());
+    };
+    if projections.len() > 200
+        || projections
+            .iter()
+            .any(|p| p.workspace_id != first.workspace_id || p.thread_id != first.thread_id)
+    {
+        anyhow::bail!("invalid timeline work batch")
+    }
+    let keys = projections
+        .iter()
+        .flat_map(|p| [p.first_work_item_id.clone(), p.last_work_item_id.clone()])
+        .flatten()
+        .collect::<std::collections::HashSet<_>>();
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(turn_work_item_projection::Entity::find()
+        .select_only()
+        .columns([I::TurnId, I::WorkItemId, I::OrderKey])
+        .filter(I::WorkspaceId.eq(first.workspace_id.as_str()))
+        .filter(I::ThreadId.eq(first.thread_id.as_str()))
+        .filter(I::WorkItemId.is_in(keys))
+        .into_tuple::<(String, String, String)>()
+        .all(db)
+        .await?)
+}

@@ -42,6 +42,7 @@ pub(super) fn install_query_observer(
         if !enabled {
             return;
         }
+        pioneer_observability::opening::query(info.elapsed);
         let operation = classify_operation(info.statement.sql.as_str());
         let workload = current_database_workload();
         let workload_name =

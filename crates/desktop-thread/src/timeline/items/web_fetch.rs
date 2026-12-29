@@ -173,14 +173,7 @@ impl RowPresentation {
                                         .when_some(running_elapsed_label, |this, elapsed| {
                                             this.child(elapsed)
                                         })
-                                        .child(
-                                            Icon::new(if open {
-                                                IconName::ChevronUp
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size_4(),
-                                        ),
+                                        .child(self.work_disclosure(open)),
                                 ),
                         )
                         .on_click({
@@ -212,14 +205,11 @@ impl RowPresentation {
                                 .gap_3()
                                 .child(host_with_favicon_collapsed)
                                 .child(
-                                    h_flex().items_center().gap_2().text_sm().child(
-                                        Icon::new(if open {
-                                            IconName::ChevronUp
-                                        } else {
-                                            IconName::ChevronDown
-                                        })
-                                        .size_4(),
-                                    ),
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_sm()
+                                        .child(self.work_disclosure(open)),
                                 ),
                         )
                         .on_click({

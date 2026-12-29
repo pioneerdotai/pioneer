@@ -617,7 +617,7 @@ impl MessageProcessor {
             }
             let effect = self
                 .session_manager
-                .with_voice_ingress_connection(connection_id, context.principal(), || {
+                .with_live_connection(connection_id, context.principal(), |_| {
                     session
                         .ingress
                         .effect(|| {

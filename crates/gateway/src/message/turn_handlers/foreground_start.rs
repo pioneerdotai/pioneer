@@ -142,6 +142,18 @@ impl ForegroundStartOwners {
         }
     }
 
+    pub(crate) async fn before_opening_snapshot(&self, thread_id: &str) {
+        use pioneer_observability::opening::{Measure, Phase, Result};
+        let mut fence = Measure::start(
+            Phase::SnapshotFence,
+            &pioneer_observability::scenario::Correlation::capture(),
+            &[],
+        );
+        fence.wait_for(pioneer_observability::live::WaitKind::Child);
+        self.before_thread_snapshot(thread_id).await;
+        fence.finish(Result::Confirmed);
+    }
+
     pub(crate) async fn before_thread_snapshot(&self, thread_id: &str) {
         let entries: Vec<_> = self
             .state

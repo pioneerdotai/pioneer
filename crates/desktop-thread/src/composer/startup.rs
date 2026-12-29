@@ -41,7 +41,7 @@ impl ComposerView {
             return;
         } else if !self.composer_scoped_write_allowed() {
             ComposerReadiness::ReadOnly
-        } else if input.domain().selected_mode == ThreadMode::Agent
+        } else if input.domain().mode_policy().shows_permissions
             && !input.selected_permission_mode_allowed()
         {
             ComposerReadiness::SetupRequired
@@ -52,9 +52,10 @@ impl ComposerView {
                         || input
                             .operation()
                             .is_some_and(|operation| operation.pending())
-                        || self
-                            .active_thread_conversation()
-                            .is_some_and(|conversation| !conversation.can_submit_message())
+                        || (input.domain().mode_policy().uses_model
+                            && self
+                                .active_thread_conversation()
+                                .is_some_and(|conversation| !conversation.can_submit_message()))
                     {
                         ComposerReadiness::Busy
                     } else if input
@@ -145,7 +146,18 @@ impl ComposerView {
             // Wait for the existing owner to publish that reconciliation.
             return None;
         }
-        if self.composer_domain().selected_mode != ThreadMode::Message {
+        let mode = current.domain().mode_policy().mode;
+        if mode == ThreadMode::Chat && self.ask_runtime_unavailable() {
+            return Some(DesktopStartupOutcome::SetupRequired);
+        }
+        if mode != ThreadMode::Message && current.targets.saved.is_some() {
+            if current.targets.loading {
+                return None;
+            }
+            if !current.model_ready_for_submission() {
+                return Some(DesktopStartupOutcome::SetupRequired);
+            }
+        } else if mode != ThreadMode::Message {
             if !current.selected_provider_ready()
                 && !self
                     .principal_presentation_capabilities()
@@ -207,7 +219,7 @@ impl ComposerView {
             gateway_connected: desktop_composer_transport_ready(self.connection_state)
                 && self.composer_scoped_write_allowed(),
             has_active_thread: self.current_active_thread_id().is_some(),
-            selected_mode: self.composer_domain().selected_mode,
+            selected_mode: mode,
             has_complete_model_selection: self.has_complete_composer_model_selection(),
         })
         .then_some(DesktopStartupOutcome::Ready)
@@ -219,7 +231,7 @@ fn model_selection_outcome(
     workspace: &str,
     selected_runtime_status: Option<&pioneer_client::providers::types::RuntimeStatus>,
 ) -> Option<DesktopStartupOutcome> {
-    if current.domain().selected_mode == ThreadMode::Message {
+    if !current.domain().mode_policy().uses_model {
         return Some(DesktopStartupOutcome::Ready);
     }
     if !pioneer_client::composer::model_selection::has_complete_composer_model_selection(
@@ -244,7 +256,12 @@ fn model_selection_outcome(
         return None;
     }
     if current.has_complete_model_selection() {
-        return Some(DesktopStartupOutcome::Ready);
+        use pioneer_client::composer::model_display::ComposerModelDisplayRequestState as State;
+        return match current.selected_model_request() {
+            Some(State::Ready) => Some(DesktopStartupOutcome::Ready),
+            Some(State::Failed { .. } | State::Cancelled) => Some(DesktopStartupOutcome::Degraded),
+            _ => None,
+        };
     }
     match current
         .runtime_selection()
@@ -305,6 +322,13 @@ mod tests {
         value["draft"]["domain"]["selected_provider"] = json!("cli_runtime:codex");
         value["draft"]["domain"]["selected_model"] = json!("model");
         value["selected_provider_ready"] = json!(ready);
+        if ready {
+            value["model_display"] = json!({
+                "identity":{"thread_id":"thread","draft_id":current.draft_id(),"generation":1},
+                "key":{"workspace_id":"workspace","provider":"cli_runtime:codex","model":"model"},
+                "reasoning_effort":null,"request":{"kind":"ready"},"label":null,"reasoning_effort_label":null
+            });
+        }
         if let Some(state) = runtime {
             value["runtime_selection"] = json!({
                 "identity": {"thread_id":"thread", "draft_id":current.draft_id(), "generation":1},
@@ -363,6 +387,27 @@ mod tests {
     }
 
     #[test]
+    fn a_background_probe_does_not_block_a_confirmed_selection() {
+        for state in [
+            ComposerCatalogRequestState::Loading,
+            ComposerCatalogRequestState::Failed {
+                message: "probe failed".into(),
+            },
+        ] {
+            let current = publication(ThreadMode::Agent, Some(state), true);
+            assert!(current.model_ready_for_submission());
+            assert_eq!(
+                model_selection_outcome(
+                    &current,
+                    "workspace",
+                    Some(&pioneer_client::providers::types::RuntimeStatus::Initializing)
+                ),
+                Some(DesktopStartupOutcome::Ready)
+            );
+        }
+    }
+
+    #[test]
     fn message_needs_neither_selection_nor_runtime_and_empty_text_is_ready() {
         let mut value =
             serde_json::to_value(publication(ThreadMode::Message, None, false)).unwrap();
@@ -377,7 +422,24 @@ mod tests {
     }
 
     #[test]
-    fn metadata_and_user_content_do_not_fence_preparation_but_selection_changes_do() {
+    fn answering_a_workflow_ignores_the_saved_agent_model() {
+        let agent = publication(ThreadMode::Agent, None, false);
+        let mut value = serde_json::to_value(&agent).unwrap();
+        value["draft"]["domain"]["reply_target"] = json!({
+            "turn_id": "turn", "workflow_request_id": "request", "workflow_message_version": 1
+        });
+        let answer: ComposerPublication = serde_json::from_value(value).unwrap();
+        assert_eq!(answer.domain().selected_mode, ThreadMode::Agent);
+        assert!(!agent.has_same_submission_prerequisites(&answer));
+        assert!(answer.model_ready_for_submission());
+        assert_eq!(
+            model_selection_outcome(&answer, "workspace", None),
+            Some(DesktopStartupOutcome::Ready)
+        );
+    }
+
+    #[test]
+    fn input_and_labels_are_independent_of_selected_model_readiness() {
         let ready = publication(
             ThreadMode::Agent,
             Some(ComposerCatalogRequestState::Ready),
@@ -391,6 +453,12 @@ mod tests {
             "reasoning_effort":null, "request":{"kind":"loading"}, "label":null, "reasoning_effort_label":null
         });
         value["draft"]["text"] = json!("user has already started working");
+        let pending: ComposerPublication = serde_json::from_value(value.clone()).unwrap();
+        assert!(!ready.has_same_submission_prerequisites(&pending));
+        assert!(!pending.model_ready_for_submission());
+        assert_eq!(model_selection_outcome(&pending, "workspace", None), None);
+        value["model_display"]["request"] = json!({"kind":"ready"});
+        value["model_display"]["label"] = json!("updated name");
         let content: ComposerPublication = serde_json::from_value(value.clone()).unwrap();
         assert!(ready.has_same_submission_prerequisites(&content));
         value["draft"]["domain"]["selected_model"] = json!("other-model");

@@ -936,6 +936,7 @@ impl DesktopShellView {
                         child_thread_id,
                         title,
                     } => {
+                        let _opening_action = pioneer_client::threads::opening::desktop_action();
                         if let Some(workspace) = core.navigation_snapshot().workspace_id() {
                             core.navigate(
                                 NavigationIntent::PushTaskThread {
@@ -953,6 +954,7 @@ impl DesktopShellView {
                         }
                     }
                     pioneer_desktop_thread::ThreadNavigationEvent::CloseTaskThread => {
+                        let _opening_action = pioneer_client::threads::opening::desktop_action();
                         core.navigate(NavigationIntent::PopTaskThread, None);
                     }
                     pioneer_desktop_thread::ThreadNavigationEvent::OpenMcpServer { server_id } => {

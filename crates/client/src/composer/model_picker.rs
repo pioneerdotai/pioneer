@@ -53,7 +53,27 @@ pub struct ComposerModelPickerPublication {
     pub closed: bool,
     pub providers_request: ComposerCatalogRequest,
     pub models_request: ComposerCatalogRequest,
+    #[serde(skip)]
+    pub models_auth: (u64, Option<u64>),
 }
+pub(super) fn model_matches_purpose(
+    model: &ProviderModelInfo,
+    purpose: pioneer_protocol::ModelPurpose,
+) -> bool {
+    purpose.media_output().is_none_or(|modality| {
+        model.active != Some(false)
+            && model
+                .capabilities
+                .output_modalities
+                .as_ref()
+                .is_some_and(|output| {
+                    output
+                        .iter()
+                        .any(|value| value.eq_ignore_ascii_case(modality))
+                })
+    })
+}
+
 impl ComposerModelPickerPublication {
     fn use_published_models(&mut self, saved: &super::target::SavedTarget) {
         self.selector.set_published_providers(
@@ -500,6 +520,7 @@ impl ClientCore {
                 closed: false,
                 providers_request: Default::default(),
                 models_request: Default::default(),
+                models_auth: Default::default(),
             };
             if let Some(saved) = &draft.targets.saved {
                 let chosen = saved.destination.as_ref();
@@ -521,6 +542,14 @@ impl ClientCore {
                 next.selected_service_mode = None;
                 next.use_published_models(saved);
                 return self.publish_composer_model_picker(&mut store, next);
+            }
+            // Let the interactive picker own discovery while it is open.
+            // Releasing the background waiter keeps other consumers intact.
+            if matches!(
+                draft.selected_model_request(),
+                Some(super::model_display::ComposerModelDisplayRequestState::Loading)
+            ) {
+                self.invalidate_composer_model_display(&mut store, &thread_id);
             }
             let transition = self.publish_composer_model_picker(&mut store, next);
             drop(store);
@@ -711,6 +740,7 @@ impl ClientCore {
             request = None;
         }
         let remote = saved.is_some();
+        let closed = next.closed;
         if apply {
             self.apply_composer_model_picker_selection(&mut store, &next, &workspace);
         }
@@ -719,7 +749,7 @@ impl ClientCore {
         if let Some(request) = request {
             self.request_composer_model_picker(identity.clone(), request, false);
         }
-        if apply && !remote {
+        if (apply || closed) && !remote {
             // Reconcile the applied provider from the retained runtime snapshot,
             // outside the composer lock and without requesting a runtime refresh.
             self.observe_composer_runtime(&identity.thread_id, None, false);
@@ -912,20 +942,14 @@ impl ClientCore {
             }
             ModelPickerResult::Models(result) => match result {
                 Ok(mut response) => {
-                    if let Some(modality) = next.purpose.media_output() {
-                        response.models.retain(|model| {
-                            model.active != Some(false)
-                                && model.capabilities.output_modalities.as_ref().is_some_and(
-                                    |output| {
-                                        output
-                                            .iter()
-                                            .any(|value| value.eq_ignore_ascii_case(modality))
-                                    },
-                                )
-                        });
+                    if next.purpose.is_media() {
+                        response
+                            .models
+                            .retain(|model| model_matches_purpose(model, next.purpose));
                     }
                     next.selector.apply_provider_models_success(response);
                     next.models_request.state = ComposerCatalogRequestState::Ready;
+                    next.models_auth = work.auth;
                     next.validate_effort();
                 }
                 Err(message) => {
@@ -961,7 +985,9 @@ impl ClientCore {
             self.request_composer_model_picker(work.identity, kind, false);
         }
     }
-    pub(crate) fn cancel_composer_model_picker(&self, thread: &str) {
+    // Teardown can run under the authorization lock. Only dismissal of the
+    // picker on a live composer may resume observations that read authorization.
+    pub(crate) fn cancel_composer_model_picker(&self, thread: &str) -> bool {
         let mut store = self.composer_store.lock().expect("composer store poisoned");
         if let Some(current) = store.model_pickers.get(thread).cloned() {
             let mut next = (*current).clone();
@@ -976,8 +1002,18 @@ impl ClientCore {
             next.models_request.state = ComposerCatalogRequestState::Cancelled;
             self.publish_composer_model_picker(&mut store, next);
             store.model_pickers.remove(thread);
+            return !current.closed && !store.suspended.contains(thread);
+        }
+        false
+    }
+
+    fn dismiss_composer_model_picker(&self, thread: &str) {
+        if self.cancel_composer_model_picker(thread) {
+            self.observe_composer_runtime(thread, None, false);
+            self.observe_composer_model_display(thread, None);
         }
     }
+
     pub(crate) fn composer_model_picker_subscription_changed(
         &self,
         scope: &ClientScope,
@@ -1002,7 +1038,7 @@ impl ClientCore {
             if *count == 0 {
                 store.model_picker_subscriptions.remove(thread_id);
                 drop(store);
-                self.cancel_composer_model_picker(thread_id);
+                self.dismiss_composer_model_picker(thread_id);
             }
         }
     }
@@ -1024,7 +1060,7 @@ impl ClientCore {
         }
         store.model_picker_suspended.insert(thread_id.clone());
         drop(store);
-        self.cancel_composer_model_picker(thread_id);
+        self.dismiss_composer_model_picker(thread_id);
     }
     pub(super) fn enqueue_target(&self, work: super::target::TargetWork) -> bool {
         self.composer_model_picker_requests
@@ -1754,7 +1790,11 @@ mod tests {
                     ],
                 );
                 core.observe_composer_model_display("a", None);
+                // Discovering a CLI runtime can already have queued a lookup.
+                // Opening the picker invalidates it and can start a fresh one.
                 let old_name = display.take();
+                let refreshed_name = display.try_take();
+                assert!(display.is_empty());
                 let before = core.composer_snapshot("a").unwrap();
                 let runtime_snapshot = core.provider_runtime_snapshot("ws").unwrap();
                 choose(&core, &rx, &identity, target);
@@ -1766,6 +1806,9 @@ mod tests {
                 }
                 let applied = published_selection(&core, target, true);
                 old_name.complete(&core, model_response(source));
+                if let Some(request) = refreshed_name {
+                    request.complete(&core, model_response(source));
+                }
                 assert!(Arc::ptr_eq(&applied, &core.composer_snapshot("a").unwrap()));
                 if list::is_api_provider_key(target) {
                     assert!(display.is_empty(), "API label was available in the picker");
@@ -1786,10 +1829,17 @@ mod tests {
                 ));
                 // Also closes the non-deferred session; apply has already happened.
                 core.composer_model_picker_intent(ComposerModelPickerIntent::Close { identity });
-                assert!(Arc::ptr_eq(
-                    &resolved,
-                    &core.composer_snapshot("a").unwrap()
-                ));
+                let closed = published_selection(&core, target, true);
+                assert!(resolved.has_same_submission_prerequisites(&closed));
+                assert_eq!(closed.model_display(), resolved.model_display());
+                if list::is_api_provider_key(target) {
+                    // Only the open picker needed the CLI runtime snapshot.
+                    assert!(closed.runtime_selection().is_none());
+                } else {
+                    assert!(Arc::ptr_eq(&resolved, &closed));
+                }
+                assert!(display.is_empty());
+                assert!(core.provider_runtime_request_for_test("ws").is_none());
             }
         }
     }
@@ -2632,6 +2682,7 @@ impl ClientMutationAuthority {
         providers: ProviderListResponse,
         models: ProviderListModelsResponse,
     ) {
+        let auth = core.current_auth_ticket();
         let mut store = core.composer_store.lock().expect("composer store poisoned");
         let current = store
             .model_pickers
@@ -2644,6 +2695,7 @@ impl ClientMutationAuthority {
         next.selector.apply_provider_models_success(models);
         next.providers_request.state = ComposerCatalogRequestState::Ready;
         next.models_request.state = ComposerCatalogRequestState::Ready;
+        next.models_auth = auth;
         core.publish_composer_model_picker(&mut store, next);
     }
 }

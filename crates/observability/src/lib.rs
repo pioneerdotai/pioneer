@@ -93,6 +93,7 @@ pub use startup::{
     DesktopStartupStageGuard, DesktopStartupTrace, GatewayStartupStage, GatewayStartupStageGuard,
     GatewayStartupTrace, MobileStartupOutcome, MobileStartupReport, MobileStartupStage,
     MobileStartupStageTiming, record_mobile_startup, record_mobile_thread_open,
+    record_mobile_thread_open_detailed,
 };
 pub use telemetry::{
     OtlpTelemetryConfig, TelemetryTarget, force_flush_observability, init_otlp_observability,

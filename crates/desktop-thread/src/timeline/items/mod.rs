@@ -84,6 +84,19 @@ fn task_status_label(status: TaskStatus) -> String {
 }
 
 impl RowPresentation {
+    fn work_disclosure(&self, open: bool) -> AnyElement {
+        if let Some(spinner) = &self.detail_spinner {
+            return spinner.clone().into_any_element();
+        }
+        Icon::new(if open {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        })
+        .size_4()
+        .into_any_element()
+    }
+
     pub(super) fn turn_security_icon(summary: &ClientTurnSecuritySummary) -> PioneerIconName {
         match summary.enforcement {
             ClientSecurityEnforcementStatus::Unavailable => PioneerIconName::ShieldX,
@@ -249,7 +262,9 @@ impl RowPresentation {
                 code: Some(code),
                 details: Some(details),
                 ..
-            } if matches!(code.as_str(), "workflow_run" | "workflow_created") => {
+            } if item_view.work_detail().is_none()
+                && matches!(code.as_str(), "workflow_run" | "workflow_created") =>
+            {
                 let card = self.render_workflow_card(entry, details, cx);
                 self.render_item_row(top_spacing, is_last_row, content_width, card)
             }

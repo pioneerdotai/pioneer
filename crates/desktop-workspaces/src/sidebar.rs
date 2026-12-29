@@ -696,6 +696,7 @@ impl ThreadSidebarView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _opening_action = pioneer_client::threads::opening::desktop_action();
         let Some(workspace_id) = self.active_workspace_id().map(str::to_owned) else {
             self.client.observe_unavailable_thread_selection();
             return;
@@ -727,6 +728,7 @@ impl ThreadSidebarView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _opening_action = pioneer_client::threads::opening::desktop_action();
         let Some(workspace_id) = self.active_workspace_id().map(str::to_owned) else {
             return;
         };

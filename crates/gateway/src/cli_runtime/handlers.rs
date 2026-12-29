@@ -12478,7 +12478,9 @@ impl MessageProcessor {
         self.session_manager
             .set_connection_workspace(connection_id, Some(workspace_id.clone()))
             .await;
-        Some(workspace_id)
+        super::catalog_reads::selected(self)
+            .await
+            .then_some(workspace_id)
     }
 
     pub(crate) fn load_cli_runtime_instances(

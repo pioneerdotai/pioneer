@@ -787,7 +787,10 @@ async fn project_turn_item_row<C: ConnectionTrait>(
                     status: classification.status.to_owned(),
                     started_at: timing.started_at,
                     completed_at: timing.completed_at,
-                    metadata_json: classification_metadata_json(&classification),
+                    metadata_json: classification_metadata_json(
+                        &classification,
+                        item_model.payload.as_ref(),
+                    ),
                     created_at: timing.created_at,
                     updated_at: event.created_at,
                 },
@@ -940,7 +943,10 @@ async fn project_snapshot_turn_item_row<C: ConnectionTrait>(
                     status: classification.status.to_owned(),
                     started_at: timing.started_at,
                     completed_at: timing.completed_at,
-                    metadata_json: classification_metadata_json(&classification),
+                    metadata_json: classification_metadata_json(
+                        &classification,
+                        item_model.payload.as_ref(),
+                    ),
                     created_at: timing.created_at,
                     updated_at: refreshed_at,
                 },

@@ -41,8 +41,9 @@ pub struct SkillsDetailsPublication {
     pub health: Option<Arc<SkillHealthItem>>,
     pub request: SkillsLoadState,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 struct ReadRequest {
+    budget: crate::rpc::RequestBudget,
     workspace: String,
     generation: u64,
     epoch: (u64, u64, Option<u64>),
@@ -56,9 +57,29 @@ struct Catalog {
     management_consumers: std::collections::BTreeSet<u64>,
     waiters: BTreeMap<u64, mpsc::SyncSender<Arc<SkillsCatalogPublication>>>,
     poll: PollRequest,
-    request: Option<ReadRequest>,
+    request: Option<Arc<ReadRequest>>,
     epoch: (u64, u64, Option<u64>),
 }
+impl Catalog {
+    fn cancel_read(&mut self) -> bool {
+        let Some(request) = self.request.take() else {
+            return false;
+        };
+        request.budget.cancel();
+        true
+    }
+
+    fn sync_connection(&mut self, epoch: (u64, u64, Option<u64>), allowed: bool, now: Duration) {
+        let connected = epoch.2.is_some() && allowed;
+        if self.epoch != epoch || !connected {
+            self.cancel_read();
+            self.poll.set_connected(false, now);
+            self.epoch = epoch;
+        }
+        self.poll.set_connected(connected, now);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SkillsStore {
     queue: Option<pioneer_observability::queues::QueueObserver>,
@@ -73,6 +94,9 @@ pub(crate) struct SkillsStore {
 impl SkillsStore {
     pub(crate) fn stop(&mut self) {
         self.wake.take();
+        for catalog in self.catalogs.values_mut() {
+            catalog.cancel_read();
+        }
         self.catalogs.clear();
     }
     fn wake(&self) {
@@ -312,9 +336,7 @@ impl ClientCore {
                 request: None,
                 epoch,
             });
-        catalog
-            .poll
-            .set_connected(epoch.2.is_some() && self.skills_allowed(workspace), now);
+        catalog.sync_connection(epoch, self.skills_allowed(workspace), now);
         catalog.poll.acquire(identity, now);
         catalog.consumers.insert(identity, skill.cloned());
         if management {
@@ -351,7 +373,7 @@ impl ClientCore {
             catalog.management_consumers.remove(&identity);
             catalog.waiters.remove(&identity);
             catalog.poll.release(identity);
-            if catalog.consumers.is_empty() && catalog.request.take().is_some() {
+            if catalog.consumers.is_empty() && catalog.cancel_read() {
                 let mut next = (*catalog.publication).clone();
                 if next.request == SkillsLoadState::Loading {
                     next.request = SkillsLoadState::Cancelled;
@@ -415,7 +437,7 @@ impl ClientCore {
         let connected = self.provider_runtime_epoch().2.is_some() && self.skills_allowed(workspace);
         let mut owner = self.skills_store.lock().expect("catalog store poisoned");
         if let Some(catalog) = owner.catalogs.get_mut(workspace) {
-            catalog.request = None;
+            catalog.cancel_read();
             catalog.poll.set_connected(false, now);
             catalog.poll.set_connected(connected, now);
         }
@@ -497,7 +519,7 @@ impl ClientCore {
             catalog
                 .poll
                 .set_connected(false, self.timeline_started.elapsed());
-            catalog.request = None;
+            catalog.cancel_read();
             catalog.waiters.clear();
             catalog.health.clear();
             let mut next = (*catalog.publication).clone();
@@ -526,18 +548,11 @@ impl ClientCore {
         let mut owner = self.skills_store.lock().expect("Skills store poisoned");
         owner.suspended = false;
         for (workspace, catalog) in &mut owner.catalogs {
-            if catalog.epoch != epoch {
-                catalog.poll.set_connected(false, now);
-                catalog.request = None;
-                catalog.epoch = epoch;
-            }
-            catalog
-                .poll
-                .set_connected(epoch.2.is_some() && self.skills_allowed(workspace), now);
+            catalog.sync_connection(epoch, self.skills_allowed(workspace), now);
         }
         owner.wake();
     }
-    fn next_skills_read(&self) -> Option<ReadRequest> {
+    fn next_skills_read(&self) -> Option<Arc<ReadRequest>> {
         // Identity transaction precedes every domain guard. A previous resume
         // or response cannot cross a later fence/commit/protected eviction.
         let _identity = self
@@ -551,14 +566,7 @@ impl ClientCore {
             return None;
         }
         for (workspace, catalog) in &mut owner.catalogs {
-            if catalog.epoch != epoch {
-                catalog.poll.set_connected(false, now);
-                catalog.request = None;
-                catalog.epoch = epoch;
-            }
-            catalog
-                .poll
-                .set_connected(epoch.2.is_some() && self.skills_allowed(workspace), now);
+            catalog.sync_connection(epoch, self.skills_allowed(workspace), now);
             let Some(generation) = catalog.poll.claim(now) else {
                 continue;
             };
@@ -569,12 +577,17 @@ impl ClientCore {
                         crate::authorization::principal_presentation_capabilities(&p)
                             .can_manage_capabilities
                     });
-            let request = ReadRequest {
+            // The optional management health read follows the list on the same budget.
+            let request = Arc::new(ReadRequest {
+                budget: crate::rpc::RequestBudget::new(
+                    std::time::Instant::now()
+                        + crate::rpc::RPC_REQUEST_TIMEOUT * if management { 2 } else { 1 },
+                ),
                 workspace: workspace.clone(),
                 generation,
                 epoch,
                 management,
-            };
+            });
             catalog.request = Some(request.clone());
             if catalog.publication.catalog.is_empty()
                 && catalog.publication.request != SkillsLoadState::Ready
@@ -590,7 +603,7 @@ impl ClientCore {
     }
     fn complete_skills_catalog(
         &self,
-        request: ReadRequest,
+        request: Arc<ReadRequest>,
         response: anyhow::Result<SkillsCatalogSnapshot>,
     ) {
         // Identity transaction precedes every domain guard. A previous resume
@@ -608,7 +621,10 @@ impl ClientCore {
         let Some(catalog) = owner.catalogs.get_mut(&request.workspace) else {
             return;
         };
-        if catalog.request.as_ref() != Some(&request)
+        if !catalog
+            .request
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &request))
             || !catalog.poll.is_current(request.generation)
         {
             return;
@@ -779,8 +795,11 @@ impl ClientCore {
                     let sender = core.transport_runtime().ws_command_sender();
                     drop(core);
                     if let Some(request) = request {
+                        let transport = request.budget.bind(sender.requests_for_connection(
+                            request.epoch.2.expect("connected skills poll"),
+                        ));
                         let response = super::catalog::load_skills_snapshot(
-                            &sender,
+                            &transport,
                             &request.workspace,
                             request.management,
                         );
@@ -949,6 +968,21 @@ mod tests {
         );
     }
     #[test]
+    fn replacing_connection_or_stopping_retires_the_skills_read() {
+        let core = client();
+        let _lease = core.acquire_skills_demand("workspace", None);
+        let old = core.next_skills_read().unwrap();
+        crate::catalog_test_support::switch_connection(&core, 8);
+        core.resume_skills_demand();
+        assert!(old.budget.is_cancelled());
+        let fresh = core.next_skills_read().unwrap();
+        core.complete_skills_catalog(old, Ok(response()));
+        assert!(!fresh.budget.is_cancelled());
+        core.skills_store.lock().unwrap().stop();
+        assert!(fresh.budget.is_cancelled());
+    }
+
+    #[test]
     fn equality_scoped_details_and_unchanged_rows_survive_reorder() {
         let core = client();
         let _list = core.acquire_skills_demand("workspace", None);
@@ -1009,7 +1043,9 @@ mod tests {
                 .request
                 .is_some()
         );
+        assert!(!request.budget.is_cancelled());
         drop(second);
+        assert!(request.budget.is_cancelled());
         let snapshot = core.skills_catalog_snapshot("workspace").unwrap();
         core.complete_skills_catalog(request, Ok(response()));
         assert!(Arc::ptr_eq(
@@ -1026,7 +1062,7 @@ mod tests {
         let _lease = core.acquire_skills_demand("workspace", None);
         let request = core.next_skills_read().unwrap();
         let mut wrong = request.clone();
-        wrong.workspace = "other".into();
+        Arc::make_mut(&mut wrong).workspace = "other".into();
         let before = core.skills_catalog_snapshot("workspace").unwrap();
         core.complete_skills_catalog(wrong, Ok(response()));
         assert!(Arc::ptr_eq(
@@ -1103,6 +1139,7 @@ mod tests {
         let request = core.next_skills_read().unwrap();
         let before = core.skills_catalog_snapshot("workspace").unwrap();
         core.fence_skills_reads_after_action("workspace");
+        assert!(request.budget.is_cancelled());
         core.complete_skills_catalog(request, Ok(response()));
         assert!(Arc::ptr_eq(
             &before,

@@ -488,24 +488,18 @@ impl MessageProcessor {
                         return;
                     }
                 }
-                let attempt =
-                    self.session_manager
-                        .with_voice_ingress_connection(
-                            connection_id,
-                            request_context.principal(),
-                            || {
-                                if self.authorization_invalidation_hub.observed_revision()
-                                    != generation
-                                {
-                                    return None;
-                                }
-                                Some(self.voice_sessions.mark_finalizing_authenticated(
-                                    params.session_id.as_str(),
-                                    &owner,
-                                ))
-                            },
+                let attempt = self
+                    .session_manager
+                    .with_live_connection(connection_id, request_context.principal(), |_| {
+                        if self.authorization_invalidation_hub.observed_revision() != generation {
+                            return None;
+                        }
+                        Some(
+                            self.voice_sessions
+                                .mark_finalizing_authenticated(params.session_id.as_str(), &owner),
                         )
-                        .await;
+                    })
+                    .await;
                 match attempt {
                     Some(Some(result)) => {
                         transition = Some(result);

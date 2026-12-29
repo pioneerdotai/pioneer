@@ -128,11 +128,24 @@ pub(crate) struct RuntimeRequest {
 pub(crate) struct ProviderRuntimeDemand {
     queue: Option<pioneer_observability::queues::QueueObserver>,
     token: Option<Arc<()>>,
+    owner: Weak<std::sync::Mutex<ProviderRuntimeController>>,
+    workspace: String,
     wake: Option<mpsc::SyncSender<()>>,
 }
 impl Drop for ProviderRuntimeDemand {
     fn drop(&mut self) {
         self.token.take();
+        // The reconciliation worker may itself be waiting on this RPC. Wake
+        // the waiter directly, leaving publication to the existing worker.
+        if let Some(owner) = self.owner.upgrade() {
+            let mut owner = owner.lock().expect("provider runtimes poisoned");
+            if let Some(scope) = owner.scopes.get_mut(&self.workspace)
+                && !scope.demanded()
+                && !scope.prefetch
+            {
+                scope.cancel_active();
+            }
+        }
         if let Some(wake) = &self.wake {
             send_runtime_wake(self.queue.as_ref(), wake);
         }
@@ -175,9 +188,20 @@ struct RuntimeScope {
     retained_demand: Vec<Weak<()>>,
     listeners: Vec<mpsc::SyncSender<()>>,
     request: Option<RuntimeRequest>,
+    active: Option<crate::rpc::RequestBudget>,
     due: Option<Instant>,
 }
 impl RuntimeScope {
+    fn cancel_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.cancel();
+        }
+    }
+    fn retire(&mut self) {
+        self.cancel_active();
+        self.request = None;
+        self.due = None;
+    }
     fn demanded(&self) -> bool {
         self.demand > 0
             || self
@@ -197,6 +221,9 @@ pub(crate) struct ProviderRuntimeController {
 impl ProviderRuntimeController {
     pub(crate) fn stop(&mut self) {
         self.wake.take();
+        for scope in self.scopes.values_mut() {
+            scope.retire();
+        }
         self.scopes.clear();
     }
     fn wake(&self) {
@@ -213,6 +240,7 @@ impl ProviderRuntimeController {
             .scopes
             .get_mut(workspace)
             .expect("registered runtime scope");
+        scope.cancel_active();
         scope.request = Some(RuntimeRequest {
             workspace_id: workspace.into(),
             generation: self.generation,
@@ -605,6 +633,8 @@ impl ClientCore {
         ProviderRuntimeDemand {
             queue,
             token: Some(token),
+            owner: Arc::downgrade(&self.provider_runtimes),
+            workspace: workspace.trim().into(),
             wake,
         }
     }
@@ -655,6 +685,7 @@ impl ClientCore {
                 retained_demand: Vec::new(),
                 listeners: Vec::new(),
                 request: None,
+                active: None,
                 due: None,
             });
         if release {
@@ -662,8 +693,7 @@ impl ClientCore {
             if scope.demanded() || scope.prefetch || scope.request.is_none() {
                 return self.navigation_outcome(ClientTransitionOutcome::Noop);
             }
-            scope.request = None;
-            scope.due = None;
+            scope.retire();
             let mut next = (*scope.publication).clone();
             next.request = ProviderRuntimeRequestState::Cancelled;
             return self.publish_provider_runtime(scope, next);
@@ -671,8 +701,7 @@ impl ClientCore {
         // A newly retained consumer must not adopt work whose last owner was
         // dropped, even if the worker has not processed its cancellation wake yet.
         if !scope.demanded() && !scope.prefetch {
-            scope.request = None;
-            scope.due = None;
+            scope.retire();
         }
         if !observe && !scope.demanded() {
             scope.prefetch = true;
@@ -702,12 +731,10 @@ impl ClientCore {
             // remain useful while its replacement obtains a new full snapshot.
             scope.source_revision = 0;
             scope.minimum_revision = 0;
-            scope.request = None;
-            scope.due = None;
+            scope.retire();
         }
         if !allowed {
-            scope.request = None;
-            scope.due = None;
+            scope.retire();
             scope.prefetch = false;
             scope.loaded = false;
             scope.accepted_auth = None;
@@ -748,6 +775,26 @@ impl ClientCore {
         next.request = ProviderRuntimeRequestState::Loading;
         self.publish_provider_runtime(scope, next)
     }
+    fn begin_runtime_rpc(&self, request: &RuntimeRequest) -> Option<crate::rpc::RequestBudget> {
+        if self.provider_runtime_epoch() != request.auth {
+            return None;
+        }
+        let mut owner = self
+            .provider_runtimes
+            .lock()
+            .expect("provider runtimes poisoned");
+        let scope = owner.scopes.get_mut(&request.workspace_id)?;
+        if scope.request.as_ref() != Some(request)
+            || !(scope.demanded() || scope.prefetch)
+            || scope.active.is_some()
+        {
+            return None;
+        }
+        let budget =
+            crate::rpc::RequestBudget::new(Instant::now() + crate::rpc::RPC_REQUEST_TIMEOUT);
+        scope.active = Some(budget.clone());
+        Some(budget)
+    }
     fn complete_provider_runtime(
         &self,
         request: &RuntimeRequest,
@@ -783,6 +830,7 @@ impl ClientCore {
             return self.navigation_outcome(ClientTransitionOutcome::Noop);
         }
         let mut next = (*scope.publication).clone();
+        scope.active = None;
         match result {
             Ok(response)
                 if response.revision >= scope.minimum_revision
@@ -814,8 +862,7 @@ impl ClientCore {
                 scope.loaded = true;
                 scope.accepted_auth = Some((auth.0, auth.1));
                 scope.prefetch = false;
-                scope.request = None;
-                scope.due = None;
+                scope.retire();
                 next.request = ProviderRuntimeRequestState::Ready;
             }
             _ if (scope.demanded() || scope.prefetch)
@@ -827,8 +874,7 @@ impl ClientCore {
                 scope.request = Some(retry);
             }
             _ => {
-                scope.request = None;
-                scope.due = None;
+                scope.retire();
                 scope.prefetch = false;
                 next.request = ProviderRuntimeRequestState::Failed;
             }
@@ -841,8 +887,7 @@ impl ClientCore {
             .lock()
             .expect("provider runtimes poisoned");
         for scope in owner.scopes.values_mut() {
-            scope.request = None;
-            scope.due = None;
+            scope.retire();
             scope.prefetch = false;
             scope.loaded = false;
             scope.accepted_auth = None;
@@ -881,8 +926,7 @@ impl ClientCore {
         let auth = scope.auth;
         let attempt = scope.request.as_ref().map_or(0, |request| request.attempt);
         if !needs_read {
-            scope.request = None;
-            scope.due = None;
+            scope.retire();
         }
         if schedule {
             owner.schedule(workspace, auth);
@@ -1008,8 +1052,7 @@ impl ClientCore {
                             let now = Instant::now();
                             for scope in owner.scopes.values_mut() {
                                 if !scope.demanded() && !scope.prefetch && scope.request.is_some() {
-                                    scope.request = None;
-                                    scope.due = None;
+                                    scope.retire();
                                     let mut next = (*scope.publication).clone();
                                     next.request = ProviderRuntimeRequestState::Cancelled;
                                     core.publish_provider_runtime(scope, next);
@@ -1033,21 +1076,10 @@ impl ClientCore {
                             }
                         };
                         if let Some(request) = request {
-                            let matches = core.provider_runtime_epoch() == request.auth
-                                && core
-                                    .provider_runtimes
-                                    .lock()
-                                    .expect("provider runtimes poisoned")
-                                    .scopes
-                                    .get(&request.workspace_id)
-                                    .is_some_and(|scope| {
-                                        scope.request.as_ref() == Some(&request)
-                                            && (scope.demanded() || scope.prefetch)
-                                    });
-                            if !matches {
+                            let Some(budget) = core.begin_runtime_rpc(&request) else {
                                 cycle_guard.finish(pioneer_observability::work::Outcome::Completed);
-                        continue;
-                            }
+                                continue;
+                            };
                             let sender = core.transport_runtime().ws_command_sender();
                             drop(core);
                             let Some(connection) = request.auth.2 else {
@@ -1059,9 +1091,12 @@ impl ClientCore {
                                     );
                                 }
                                 cycle_guard.finish(pioneer_observability::work::Outcome::Completed);
-                        continue;
+                                continue;
                             };
-                            let transport = sender.requests_for_connection(connection);
+                            let transport = crate::rpc::BudgetedTransport {
+                                transport: sender.requests_for_connection(connection),
+                                budget,
+                            };
                             let result = if let Some(runtime_id) = &request.refresh_runtime {
                                 crate::transport::ws::command_sender::cli_runtime_refresh(
                                     &transport,
@@ -1134,6 +1169,8 @@ mod tests {
         let token = Arc::new(());
         let retained = Arc::downgrade(&token);
         drop(ProviderRuntimeDemand {
+            owner: Weak::new(),
+            workspace: String::new(),
             queue: Some(queue.clone()),
             token: Some(token),
             wake: Some(tx.clone()),
@@ -1161,6 +1198,8 @@ mod tests {
         queue.outcome(pioneer_observability::queues::QueueOutcome::Processed, 1);
         drop(rx);
         drop(ProviderRuntimeDemand {
+            owner: Weak::new(),
+            workspace: String::new(),
             queue: Some(queue.clone()),
             token: Some(Arc::new(())),
             wake: Some(tx.clone()),
@@ -1186,6 +1225,8 @@ mod tests {
         pioneer_observability::set_telemetry_enabled(false);
         pioneer_observability::set_telemetry_enabled(true);
         drop(ProviderRuntimeDemand {
+            owner: Weak::new(),
+            workspace: String::new(),
             queue: Some(pinned),
             token: Some(Arc::new(())),
             wake: Some(tx),
@@ -1560,7 +1601,9 @@ mod tests {
             workspace_id: "workspace".into(),
         });
         let late = request(&core, "workspace");
+        let budget = core.begin_runtime_rpc(&late).unwrap();
         drop(second);
+        assert!(budget.is_cancelled());
         let before = core.provider_runtime_snapshot("workspace").unwrap();
         core.complete_provider_runtime(&late, Ok(response(2, &["late"])), Instant::now());
         assert!(Arc::ptr_eq(

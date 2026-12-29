@@ -17,7 +17,7 @@ impl ComposerView {
         let t = &draft.targets;
         if !draft.domain().selected_mode.uses_text_model()
             || !self.composer_picker_available()
-            || (t.saved.is_none() && t.gateways.is_empty())
+            || (t.saved.is_none() && t.active_name.is_empty())
         {
             return None;
         }

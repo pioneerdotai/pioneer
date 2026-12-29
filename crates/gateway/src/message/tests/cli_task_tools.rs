@@ -5465,7 +5465,14 @@ async fn early_public_stop_and_cli_initial_attempt_share_the_exact_writer_fence(
             timeout(Duration::from_secs(10), reached.notified())
                 .await
                 .unwrap();
-            processor.arm_completed_history_preparation_barrier("__cli_after_initial_binding__");
+            // For cli_first, hold the actual dispatch gate after MCP activation.
+            // Releasing the binding barrier alone races the spawned activation
+            // task against Stop. Ownership replacement must still happen earlier.
+            processor.arm_completed_history_preparation_barrier(if phase == "cli_first" {
+                "__cli_predispatch__"
+            } else {
+                "__cli_after_initial_binding__"
+            });
             processor.release_completed_history_preparation_barrier();
             timeout(
                 Duration::from_secs(10),
@@ -5553,7 +5560,29 @@ async fn early_public_stop_and_cli_initial_attempt_share_the_exact_writer_fence(
                     .status,
                 pioneer_crud::CliRuntimeTurnAttemptStatus::Interrupted
             );
-            assert!(!harness.cli_session.interrupts.lock().await.is_empty());
+            // Stop won before dispatch, so there is no native turn to interrupt.
+            // The activation task must close MCP and release its session lease.
+            timeout(Duration::from_secs(5), async {
+                while processor
+                    .cli_runtime_session_turn_leases
+                    .lock()
+                    .await
+                    .contains_key(turn)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancelled activation retained the CLI session lease");
+            assert!(
+                harness
+                    .cli_session
+                    .mcp_terminals
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|id| id == turn)
+            );
         }
         assert!(
             store

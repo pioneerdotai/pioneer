@@ -51,19 +51,67 @@ pub async fn load_agent_work_graph_projection_for_turn<C: ConnectionTrait>(
     let Some(response) = load_agent_turn_response(db, turn_id).await? else {
         return Ok(None);
     };
-    let execution = agent_execution::Entity::find_by_id(response.execution_id)
-        .one(db)
-        .await
-        .context("failed to load work-graph Turn execution")?
-        .context("work-graph Turn references a missing AgentExecution")?;
-    if execution.id != execution.work_graph_root_execution_id {
-        return Ok(None);
+    let mut graphs =
+        load_response_graphs(db, &[(turn_id.to_owned(), response.execution_id)]).await?;
+    Ok(graphs.remove(turn_id))
+}
+
+/// Reuse the exact response bindings already read for timeline authors.
+/// Resolve all roots together. Keep the per-graph hard node limit.
+pub async fn load_response_graphs<C: ConnectionTrait>(
+    db: &C,
+    bindings: &[(String, String)],
+) -> Result<BTreeMap<String, AgentWorkGraphProjection>> {
+    use agent_execution::Column as E;
+    let mut graphs = BTreeMap::new();
+    if bindings.is_empty() {
+        return Ok(graphs);
     }
-    let scope = agent_work_resource_scope::Entity::find_by_id(execution.id.clone())
-        .one(db)
-        .await
-        .context("failed to load root Agent work-graph scope")?
-        .context("root Agent Turn has no work-graph resource scope")?;
+    if bindings.len() > AGENT_PROJECTION_BATCH_LIMIT {
+        bail!("too many work graphs")
+    }
+    let roots = agent_execution::Entity::find()
+        .select_only()
+        .columns([E::Id, E::WorkGraphRootExecutionId])
+        .filter(E::Id.is_in(bindings.iter().map(|(_, id)| id.clone())))
+        .into_tuple::<(String, String)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    let root_ids = roots
+        .iter()
+        .filter_map(|(id, root)| (id == root).then_some(id.clone()))
+        .collect::<Vec<_>>();
+    let scopes = if root_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        agent_work_resource_scope::Entity::find()
+            .filter(agent_work_resource_scope::Column::RootExecutionId.is_in(root_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|s| (s.root_execution_id.clone(), s))
+            .collect::<BTreeMap<_, _>>()
+    };
+    for (turn, id) in bindings {
+        let root = roots
+            .get(id)
+            .context("work-graph Turn references a missing AgentExecution")?;
+        if root == id {
+            let scope = scopes
+                .get(root)
+                .context("root Agent Turn has no work-graph resource scope")?;
+            graphs.insert(turn.clone(), load_root_graph(db, scope).await?);
+        }
+    }
+    Ok(graphs)
+}
+
+async fn load_root_graph<C: ConnectionTrait>(
+    db: &C,
+    scope: &agent_work_resource_scope::Model,
+) -> Result<AgentWorkGraphProjection> {
     if !agent_work_resource_limits_are_bounded(
         scope.max_concurrency,
         scope.max_queue_depth,
@@ -187,8 +235,8 @@ pub async fn load_agent_work_graph_projection_for_turn<C: ConnectionTrait>(
         bail!("Agent work-graph projection loaded resource state outside its exact graph");
     }
 
-    Ok(Some(AgentWorkGraphProjection {
-        root_execution_id: AgentExecutionId::new(scope.root_execution_id)
+    Ok(AgentWorkGraphProjection {
+        root_execution_id: AgentExecutionId::new(scope.root_execution_id.clone())
             .map_err(|error| anyhow!("invalid persisted root AgentExecution ID: {error:?}"))?,
         updated_at_unix_micros,
         queued_count,
@@ -196,7 +244,7 @@ pub async fn load_agent_work_graph_projection_for_turn<C: ConnectionTrait>(
         terminal_count,
         saturated: queued_count > 0,
         nodes,
-    }))
+    })
 }
 
 /// Resolve the first canonical response Turn whose `TurnWorkBlock` owns this

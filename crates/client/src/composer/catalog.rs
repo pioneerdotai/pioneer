@@ -433,48 +433,45 @@ impl ClientCore {
         {
             return self.catalog_transition();
         }
-        let mut next = store
-            .catalogs
-            .get(thread)
-            .filter(|p| p.draft_id == draft)
-            .map(|p| (**p).clone())
-            .unwrap_or_else(|| ComposerCatalogPublication::new(thread, draft));
-        if let ComposerCatalogKind::McpTools { server_id } = &kind {
-            if !next
-                .mcp_servers
-                .iter()
-                .any(|row| &row.server_id == server_id)
-            {
-                return self.reject_intent();
-            }
+        // Draft restoration can observe the same catalog on every publication.
+        // Check demand before copying its rows.
+        let current = store.catalogs.get(thread).filter(|p| p.draft_id == draft);
+        if let ComposerCatalogKind::McpTools { server_id } = &kind
+            && !current.is_some_and(|p| p.mcp_servers.iter().any(|row| &row.server_id == server_id))
+        {
+            return self.reject_intent();
         }
-        let state = &next.request_mut(&kind).state;
-        if *state == ComposerCatalogRequestState::Loading {
-            if retry
-                && matches!(
-                    kind,
-                    ComposerCatalogKind::Plugins | ComposerCatalogKind::Apps
+        if let Some(request) = current.and_then(|p| p.request(&kind)) {
+            if request.state == ComposerCatalogRequestState::Loading {
+                if retry
+                    && matches!(
+                        kind,
+                        ComposerCatalogKind::Plugins | ComposerCatalogKind::Apps
+                    )
+                {
+                    self.composer_catalog_requests
+                        .lock()
+                        .expect("composer catalogs poisoned")
+                        .plugin_refreshes
+                        .insert(
+                            (thread.into(), kind == ComposerCatalogKind::Apps),
+                            request.generation,
+                        );
+                }
+                return self.catalog_transition();
+            }
+            if !retry
+                && !matches!(
+                    request.state,
+                    ComposerCatalogRequestState::Idle | ComposerCatalogRequestState::Cancelled
                 )
             {
-                self.composer_catalog_requests
-                    .lock()
-                    .expect("composer catalogs poisoned")
-                    .plugin_refreshes
-                    .insert(
-                        (thread.into(), kind == ComposerCatalogKind::Apps),
-                        next.request(&kind).expect("request").generation,
-                    );
+                return self.catalog_transition();
             }
-            return self.catalog_transition();
         }
-        if !retry
-            && !matches!(
-                state,
-                ComposerCatalogRequestState::Idle | ComposerCatalogRequestState::Cancelled
-            )
-        {
-            return self.catalog_transition();
-        }
+        let mut next = current
+            .map(|p| (**p).clone())
+            .unwrap_or_else(|| ComposerCatalogPublication::new(thread, draft));
         store.next_operation = store
             .next_operation
             .checked_add(1)
@@ -1906,10 +1903,12 @@ mod tests {
             gateway_links::{Machine, Space, Status},
             linked_tasks::{ComposerExecutor, ComposerGateway},
         };
+        let auth = core.current_auth_ticket();
         let mut store = core.composer_store.lock().unwrap();
         let draft = Arc::make_mut(store.drafts.get_mut("a").unwrap());
         let id = draft.draft_id();
         let t = &mut draft.targets;
+        t.discovery_ticket = Some(auth);
         t.editing = true;
         t.gateway = publication.map(|_| "B".to_string());
         t.workspace = publication.map(String::from);

@@ -1,6 +1,7 @@
 //! Passive evidence attached to the existing single navigation/open-intent owner.
 //! Tickets identify observations only; business fences remain authoritative.
 use super::*;
+pub use pioneer_observability::opening::desktop_action;
 use pioneer_observability::{
     live::WaitKind,
     opening::{Consent, Fact, Measure, Phase, Result as ObservedResult},
@@ -77,6 +78,12 @@ pub struct OpeningEvidence {
     pub content_structure_observed: Option<(u64, u64)>,
 }
 struct Episode {
+    started: std::time::Instant,
+    cached_history: bool,
+    rendered: bool,
+    frame: bool,
+    input_ready: bool,
+    send_ready: bool,
     token: Arc<()>,
     retired: bool,
     admitted: bool,
@@ -104,10 +111,18 @@ struct Episode {
 pub(crate) struct Handle(Arc<Mutex<Episode>>);
 impl Handle {
     fn start(source: Fact) -> Self {
+        let started = std::time::Instant::now();
         let measure = Measure::start(Phase::Intent, &Correlation::capture(), &[]);
+        let started = measure.action_start(started);
         measure.fact(source);
         measure.fact(Fact::PresentationUnknown);
         Self(Arc::new(Mutex::new(Episode {
+            started,
+            cached_history: false,
+            rendered: false,
+            frame: false,
+            input_ready: false,
+            send_ready: false,
             token: Arc::new(()),
             retired: false,
             admitted: false,
@@ -345,6 +360,7 @@ impl ThreadRegistry {
                     Fact::HistoryNonempty
                 });
             }
+            episode.cached_history = true;
             episode.initial_history = Some(history);
             if let Some(mut wait) = episode.history.take() {
                 wait.finish(ObservedResult::Confirmed);
@@ -1006,7 +1022,7 @@ impl ClientCore {
             None
         } else {
             policy.and_then(|policy| {
-                let mode = input.domain().selected_mode;
+                let mode = input.domain().mode_policy().mode;
                 let draft = workspace
                     .as_deref()
                     .is_some_and(|workspace| registry.navigation.draft(workspace) == Some(id));
@@ -1018,7 +1034,9 @@ impl ClientCore {
                     let permissions = crate::authorization::thread_presentation_capabilities(
                         snapshot.thread.as_ref().map(|thread| &thread.capabilities),
                     );
-                    if mode == pioneer_protocol::ThreadMode::Message {
+                    if input.domain().workflow_answer().is_some() {
+                        permissions.can_respond_to_agent_requests
+                    } else if mode == pioneer_protocol::ThreadMode::Message {
                         permissions.can_write
                     } else {
                         permissions.can_start_turn
@@ -1035,6 +1053,7 @@ impl ClientCore {
                     return None;
                 }
                 if mode != pioneer_protocol::ThreadMode::Message
+                    && input.targets.saved.is_none()
                     && !crate::composer::model_selection::has_complete_composer_model_selection(
                         input.domain().selected_provider.as_deref(),
                         input.domain().selected_model.as_deref(),
@@ -1047,7 +1066,22 @@ impl ClientCore {
                 {
                     return Some(ComposerReadiness::SetupRequired);
                 }
-                if mode != pioneer_protocol::ThreadMode::Message {
+                if mode != pioneer_protocol::ThreadMode::Message && input.targets.saved.is_some() {
+                    if input.targets.loading {
+                        return None;
+                    }
+                    if !input.model_ready_for_submission() {
+                        return Some(ComposerReadiness::SetupRequired);
+                    }
+                } else if mode != pioneer_protocol::ThreadMode::Message {
+                    use crate::composer::model_display::ComposerModelDisplayRequestState as State;
+                    match input.selected_model_request() {
+                        Some(State::Ready) => {}
+                        Some(State::Failed { .. } | State::Cancelled) => {
+                            return Some(ComposerReadiness::Degraded);
+                        }
+                        _ => return None,
+                    }
                     let selected_cli =
                         input.domain().selected_provider.as_deref().and_then(
                             crate::providers::list::runtime_id_from_cli_runtime_provider_key,
@@ -1061,26 +1095,15 @@ impl ClientCore {
                                 && selection.selected_provider == input.domain().selected_provider
                                 && Some(selection.workspace_id.as_str()) == workspace.as_deref()
                         })?;
-                        match &selection.request.state {
-                            crate::composer::catalog::ComposerCatalogRequestState::Idle
-                            | crate::composer::catalog::ComposerCatalogRequestState::Loading => {
-                                return None;
-                            }
-                            crate::composer::catalog::ComposerCatalogRequestState::Failed {
-                                ..
-                            }
-                            | crate::composer::catalog::ComposerCatalogRequestState::Cancelled => {
-                                return Some(ComposerReadiness::Degraded);
-                            }
-                            crate::composer::catalog::ComposerCatalogRequestState::Ready => {}
-                        }
+                        use crate::composer::catalog::ComposerCatalogRequestState as Request;
+                        use crate::providers::runtime::ProviderRuntimeRequestState as Discovery;
                         let discovery = runtime.as_ref().filter(|runtime| {
                             Some(runtime.workspace_id()) == workspace.as_deref()
                         })?;
-                        if *discovery.request()
-                            != crate::providers::runtime::ProviderRuntimeRequestState::Ready
+                        if selection.request.state == Request::Cancelled
+                            || *discovery.request() == Discovery::Cancelled
                         {
-                            return None;
+                            return Some(ComposerReadiness::Degraded);
                         }
                         let row = discovery
                             .runtimes()
@@ -1095,13 +1118,23 @@ impl ClientCore {
                         if input.selected_provider_ready() != ready {
                             return None;
                         }
-                        if row.is_some_and(|row| {
-                            row.runtime().status
-                                == crate::providers::types::RuntimeStatus::Initializing
-                        }) {
-                            return None;
-                        }
+                        // A repeat probe does not block Send while the authenticated
+                        // selection and the current runtime still agree on a usable row.
                         if !ready {
+                            if matches!(selection.request.state, Request::Failed { .. })
+                                || *discovery.request() == Discovery::Failed
+                            {
+                                return Some(ComposerReadiness::Degraded);
+                            }
+                            if selection.request.state != Request::Ready
+                                || *discovery.request() != Discovery::Ready
+                                || row.is_some_and(|row| {
+                                    row.runtime().status
+                                        == crate::providers::types::RuntimeStatus::Initializing
+                                })
+                            {
+                                return None;
+                            }
                             return Some(ComposerReadiness::SetupRequired);
                         }
                     }
@@ -1109,10 +1142,10 @@ impl ClientCore {
                 if input
                     .operation()
                     .is_some_and(|operation| operation.pending())
-                    || registry
-                        .stores
-                        .get(id)
-                        .is_some_and(|store| !store.coordinator.conversation.can_submit_message())
+                    || (mode != pioneer_protocol::ThreadMode::Message
+                        && registry.stores.get(id).is_some_and(|store| {
+                            !store.coordinator.conversation.can_submit_message()
+                        }))
                 {
                     return Some(ComposerReadiness::Busy);
                 }
@@ -1217,6 +1250,22 @@ impl ClientCore {
             {
                 episode.content_structure = None;
                 episode.native = Some(native_state);
+                if matches!(
+                    native_state,
+                    ComposerReadiness::Ready | ComposerReadiness::VoiceDisabled
+                ) && matches!(
+                    state,
+                    ComposerReadiness::Ready | ComposerReadiness::VoiceDisabled
+                ) && !episode.send_ready
+                {
+                    episode.send_ready = true;
+                    pioneer_observability::opening::presented(
+                        &episode.correlation,
+                        pioneer_observability::opening::Timing::ComposerReady,
+                        episode.started.elapsed(),
+                        episode.cached_history,
+                    );
+                }
                 episode.native_revision = Some(applied.revision());
                 if let Some(mut wait) = episode.native_wait.take() {
                     wait.milestone(Fact::NativeApplied);
@@ -1232,5 +1281,97 @@ impl ClientCore {
 impl std::fmt::Debug for Handle {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("OpeningHandle")
+    }
+}
+
+impl ClientCore {
+    /// Passive UI evidence. Never waits for provider discovery or requests data.
+    /// The ticket prevents a frame from a previous visit satisfying a new opening.
+    pub fn observe_opening_render(
+        &self,
+        id: &str,
+        content: Option<(u64, u64, bool)>,
+        frame: Option<&OpeningTicket>,
+    ) -> Option<OpeningTicket> {
+        use pioneer_observability::opening::{Timing, presented};
+        if !pioneer_observability::telemetry_enabled() {
+            return None;
+        }
+        let transport = crate::core::HistoryAuthority::capture(self);
+        let identity = self
+            .identity_authorization
+            .lock()
+            .expect("identity owner poisoned");
+        let registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        let owner = registry.opening.as_ref().filter(|owner| {
+            owner.target.as_deref() == Some(id)
+                && owner.navigation == Some(registry.navigation_revision)
+                && registry.navigation.active_thread_id() == Some(id)
+                && owner.auth == transport.observation_scope().0
+                && identity.history_ticket_matches(owner.auth.0)
+                && owner.authority == identity.authorization_epoch()
+        })?;
+        let (_guard, current) = transport.lock_transport();
+        if !current || self.is_stopped() {
+            return None;
+        }
+        let mut episode = owner.handle.0.lock().expect("opening observation poisoned");
+        if episode.retired || !episode.consent.current() {
+            return None;
+        }
+        let (stage, cached) = if let Some((generation, revision, empty)) = content {
+            if episode.frame
+                || owner.generation != Some(generation)
+                || (empty && episode.initial_history != Some(InitialHistory::Empty))
+                || !self.opening_content_current(id, generation, revision)
+            {
+                return None;
+            }
+            let cached = episode.cached_history || episode.initial_history.is_none();
+            if let Some(ticket) = frame {
+                if !Arc::ptr_eq(&ticket.token, &episode.token) || !episode.rendered {
+                    return None;
+                }
+                episode.frame = true;
+                (
+                    if empty {
+                        Timing::FirstEmpty
+                    } else {
+                        Timing::FirstRows
+                    },
+                    cached,
+                )
+            } else {
+                if !episode.rendered {
+                    episode.rendered = true;
+                    presented(
+                        &episode.correlation,
+                        Timing::Structure,
+                        episode.started.elapsed(),
+                        cached,
+                    );
+                }
+                return Some(OpeningTicket {
+                    token: episode.token.clone(),
+                    correlation: episode.correlation.clone(),
+                });
+            }
+        } else {
+            if episode.input_ready || frame.is_some() {
+                return None;
+            }
+            episode.input_ready = true;
+            (Timing::InputReady, episode.cached_history)
+        };
+        presented(
+            &episode.correlation,
+            stage,
+            episode.started.elapsed(),
+            cached,
+        );
+        None
     }
 }

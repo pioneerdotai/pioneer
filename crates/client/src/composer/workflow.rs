@@ -544,6 +544,7 @@ impl ClientCore {
                 let plan = self
                     .composer_operation_plan(&identity)
                     .ok_or_else(|| anyhow::anyhow!("Composer send cancelled"))?;
+                self.require_composer_model(&plan)?;
                 let timeout = composer_send_timeout(&plan, file_system);
                 let deadline = std::time::Instant::now()
                     .checked_add(timeout)
@@ -1166,6 +1167,55 @@ impl ClientCore {
         }
     }
 
+    // BeginOperation captures a draft. Check the selected route again at the
+    // submission boundary, before uploads, voice capture or network requests.
+    pub(super) fn require_composer_model(
+        &self,
+        plan: &ComposerOperationPlan,
+    ) -> anyhow::Result<()> {
+        let domain = &plan.draft.domain;
+        if !domain.mode_policy().uses_model || domain.workflow_answer().is_some() {
+            return Ok(());
+        }
+        let coordinator = self.thread_coordinator_snapshot(super::store::composer_target_thread(
+            &plan.identity.thread_id,
+        ));
+        let ticket = self.current_auth_ticket();
+        anyhow::ensure!(
+            self.composer_snapshot(&plan.identity.thread_id)
+                .is_some_and(|current| {
+                    current.draft_id() == plan.identity.draft_id
+                        && current
+                            .operation()
+                            .is_some_and(|op| op.identity == plan.identity && op.pending())
+                        && current.domain().selected_mode == domain.selected_mode
+                        && current.domain().selected_provider == domain.selected_provider
+                        && current.domain().selected_model == domain.selected_model
+                        && current.domain().selected_reasoning_effort
+                            == domain.selected_reasoning_effort
+                        && current
+                            .targets
+                            .saved
+                            .as_ref()
+                            .and_then(|s| s.destination.as_ref())
+                            == plan.destination.as_ref()
+                        && (if current.targets.saved.is_some() {
+                            current.targets.discovery_ticket == Some(ticket)
+                        } else {
+                            current.model_display().is_some_and(|display| {
+                                display.auth_ticket == ticket
+                                    && coordinator
+                                        .as_ref()
+                                        .is_some_and(|c| c.workspace_id == display.key.workspace_id)
+                            })
+                        })
+                        && current.model_ready_for_submission()
+                }),
+            "Selected model is not ready"
+        );
+        Ok(())
+    }
+
     pub fn composer_operation_plan(
         &self,
         identity: &ComposerOperationIdentity,
@@ -1216,6 +1266,7 @@ impl ClientCore {
             "Composer voice operation already prepared"
         );
         let result = (|| {
+            self.require_composer_model(&plan)?;
             let context = plan
                 .voice_start
                 .ok_or_else(|| anyhow::anyhow!("Voice requires an opened thread"))?;

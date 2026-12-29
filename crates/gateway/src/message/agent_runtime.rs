@@ -177,14 +177,6 @@ enum TitleAttemptOutcome {
     EmptyTitle,
 }
 
-#[derive(Clone)]
-pub(super) struct ParentTimelineTarget {
-    workspace_id: String,
-    parent_thread_id: String,
-    parent_turn_id: String,
-    child_turn_id: String,
-}
-
 fn tool_display_text(display: &pioneer_protocol::ToolDisplayPayload) -> Option<String> {
     match display {
         pioneer_protocol::ToolDisplayPayload::Shell {
@@ -810,110 +802,6 @@ impl MessageProcessor {
         }
 
         Ok(())
-    }
-
-    async fn parent_timeline_target_for_child_turn(
-        &self,
-        child_thread_id: &str,
-        child_turn_id: &str,
-        workspace_id: Option<&str>,
-    ) -> Option<ParentTimelineTarget> {
-        if let Some(cached) = self
-            .parent_timeline_targets
-            .lock()
-            .await
-            .get(child_thread_id)
-            .cloned()
-        {
-            if cached.child_turn_id == child_turn_id {
-                return Some(cached);
-            }
-        }
-
-        match message_future(
-            self.crud_store
-                .get_task_run_turn_by_turn(child_thread_id, child_turn_id),
-        )
-        .await
-        {
-            Ok(Some(task_run_turn)) => {
-                if let Ok(Some(lineage)) = message_future(
-                    self.crud_store
-                        .get_task_thread_lineage(task_run_turn.thread_id.as_str()),
-                )
-                .await
-                {
-                    if let Some(parent_turn_id) = lineage.created_by_turn_id {
-                        let parent_thread_id = lineage
-                            .created_by_thread_id
-                            .unwrap_or(lineage.parent_thread_id);
-                        let workspace_id = if let Some(workspace_id) = workspace_id {
-                            workspace_id.to_owned()
-                        } else {
-                            match message_future(
-                                self.crud_store.get_thread_model(parent_thread_id.as_str()),
-                            )
-                            .await
-                            {
-                                Ok(Some(thread)) => thread.workspace_id,
-                                Ok(None) => {
-                                    match message_future(
-                                        self.crud_store
-                                            .get_thread_model(task_run_turn.thread_id.as_str()),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Some(thread)) => thread.workspace_id,
-                                        Ok(None) => return None,
-                                        Err(error) => {
-                                            warn!(
-                                                child_thread_id,
-                                                child_turn_id,
-                                                error = %format!("{error:#}"),
-                                                "failed to load child thread workspace for parent timeline notification"
-                                            );
-                                            return None;
-                                        }
-                                    }
-                                }
-                                Err(error) => {
-                                    warn!(
-                                        parent_thread_id,
-                                        child_thread_id,
-                                        child_turn_id,
-                                        error = %format!("{error:#}"),
-                                        "failed to load parent thread workspace for parent timeline notification"
-                                    );
-                                    return None;
-                                }
-                            }
-                        };
-                        let target = ParentTimelineTarget {
-                            workspace_id,
-                            parent_thread_id,
-                            parent_turn_id,
-                            child_turn_id: task_run_turn.turn_id,
-                        };
-                        self.parent_timeline_targets
-                            .lock()
-                            .await
-                            .insert(child_thread_id.to_owned(), target.clone());
-                        return Some(target);
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                warn!(
-                    child_thread_id,
-                    child_turn_id,
-                    error = %format!("{error:#}"),
-                    "failed to load task run turn for parent timeline notification"
-                );
-            }
-        }
-
-        None
     }
 
     pub(super) async fn ensure_agent_listener_task(&self, thread_id: &str) -> Result<()> {
@@ -3364,10 +3252,22 @@ impl MessageProcessor {
                     .foreground_starts
                     .pending(&notification.thread_id, &notification.turn_id)
                 {
+                    let Ok(item) = notification
+                        .item
+                        .collapsed_work_item(pioneer_protocol::TurnWorkItemStatus::Running)
+                    else {
+                        return;
+                    };
+                    let presented = pioneer_protocol::ItemUpdatedNotification {
+                        workspace_id: notification.workspace_id.clone(),
+                        thread_id: notification.thread_id.clone(),
+                        turn_id: notification.turn_id.clone(),
+                        item,
+                    };
                     self.send_notification_to_thread_subscribers(
                         notification.thread_id.as_str(),
                         events::ITEM_UPDATED,
-                        &notification,
+                        &presented,
                     )
                     .await;
                 }
@@ -5218,7 +5118,14 @@ impl MessageProcessor {
                         *status,
                     );
                 }
-                let mut presented = notification.clone();
+                let mut presented = pioneer_protocol::ItemStartedNotification {
+                    workspace_id: notification.workspace_id.clone(),
+                    thread_id: notification.thread_id.clone(),
+                    turn_id: notification.turn_id.clone(),
+                    item: notification
+                        .item
+                        .collapsed_work_item(pioneer_protocol::TurnWorkItemStatus::Running)?,
+                };
                 pioneer_protocol::compact_html_timeline_item(&mut presented.item);
                 self.send_notification_to_thread_subscribers(
                     notification.thread_id.as_str(),
@@ -5253,7 +5160,14 @@ impl MessageProcessor {
                 }
                 self.register_artifacts_for_completed_item(notification)
                     .await;
-                let mut presented = notification.clone();
+                let mut presented = pioneer_protocol::ItemCompletedNotification {
+                    workspace_id: notification.workspace_id.clone(),
+                    thread_id: notification.thread_id.clone(),
+                    turn_id: notification.turn_id.clone(),
+                    item: notification
+                        .item
+                        .collapsed_work_item(pioneer_protocol::TurnWorkItemStatus::Completed)?,
+                };
                 pioneer_protocol::compact_html_timeline_item(&mut presented.item);
                 self.send_notification_to_thread_subscribers(
                     notification.thread_id.as_str(),
@@ -5292,7 +5206,14 @@ impl MessageProcessor {
                 }
             }
             Event::ItemUpdated(notification) => {
-                let mut presented = notification.clone();
+                let mut presented = pioneer_protocol::ItemUpdatedNotification {
+                    workspace_id: notification.workspace_id.clone(),
+                    thread_id: notification.thread_id.clone(),
+                    turn_id: notification.turn_id.clone(),
+                    item: notification
+                        .item
+                        .collapsed_work_item(pioneer_protocol::TurnWorkItemStatus::Completed)?,
+                };
                 pioneer_protocol::compact_html_timeline_item(&mut presented.item);
                 self.send_notification_to_thread_subscribers(
                     notification.thread_id.as_str(),
@@ -6799,24 +6720,28 @@ impl MessageProcessor {
                         &notification.delta,
                     );
                 }
-                self.enrich_item_delta_markdown(&mut notification, item_type)
-                    .await;
-                let delta_method = Self::item_delta_event_method(notification.stream);
-                if !self
-                    .foreground_starts
-                    .pending(&notification.thread_id, &notification.turn_id)
+                // Only inline text streams to timeline subscribers. Work changes
+                // invalidate individual headers and any currently open detail.
+                if matches!(
+                    notification.stream,
+                    None | Some(ItemDeltaStream::AgentMessage | ItemDeltaStream::Generic)
+                ) && (matches!(
+                    item_type,
+                    Some(TurnItemType::AgentMessage | TurnItemType::UserMessage)
+                ) || (item_type.is_none()
+                    && notification.stream == Some(ItemDeltaStream::AgentMessage)))
+                    && !self
+                        .foreground_starts
+                        .pending(&notification.thread_id, &notification.turn_id)
                 {
+                    self.enrich_item_delta_markdown(&mut notification, item_type)
+                        .await;
                     self.send_progress_notification_to_thread_subscribers(
-                        notification.thread_id.as_str(),
-                        delta_method,
+                        &notification.thread_id,
+                        Self::item_delta_event_method(notification.stream),
                         &notification,
                     )
                     .await;
-                }
-
-                if matches!(item_type, Some(TurnItemType::Reasoning)) {
-                    self.forward_child_reasoning_delta_to_parent_turn(&notification)
-                        .await;
                 }
 
                 if item_type.is_some()
@@ -6893,35 +6818,16 @@ impl MessageProcessor {
                 }
             }
             AgentProgressEvent::ToolOutputDelta {
-                workspace_id,
                 thread_id,
                 turn_id,
                 item_id,
                 stream,
                 delta,
-                payload,
+                ..
             } => {
                 if stream == ItemDeltaStream::ToolProgress {
                     self.workflow_stream
                         .delta(&thread_id, &turn_id, &item_id, true, &delta);
-                }
-                if !self.foreground_starts.pending(&thread_id, &turn_id) {
-                    self.send_progress_notification_to_thread_subscribers(
-                        &thread_id,
-                        Self::item_delta_event_method(Some(stream)),
-                        &pioneer_protocol::ItemDeltaNotification {
-                            workspace_id,
-                            thread_id: thread_id.clone(),
-                            turn_id,
-                            item_id,
-                            stream: Some(stream),
-                            delta,
-                            payload,
-                            markdown: None,
-                            markdown_version: None,
-                        },
-                    )
-                    .await;
                 }
             }
             AgentProgressEvent::TaskProgress { .. } => {}
@@ -8027,11 +7933,21 @@ impl MessageProcessor {
                     .await
                 {
                     Ok(live) => {
-                        if !live {
+                        if !live
+                            && let Ok(item) = completed
+                                .item
+                                .collapsed_work_item(pioneer_protocol::TurnWorkItemStatus::Failed)
+                        {
+                            let presented = pioneer_protocol::ItemCompletedNotification {
+                                workspace_id: workspace_id.clone(),
+                                thread_id: thread_id.clone(),
+                                turn_id: outcome.turn_id.clone(),
+                                item,
+                            };
                             self.send_notification_to_thread_subscribers(
                                 thread_id.as_str(),
                                 events::ITEM_COMPLETED,
-                                &completed,
+                                &presented,
                             )
                             .await;
                         }
@@ -10109,41 +10025,6 @@ impl MessageProcessor {
                 GatewayMarkdownMessageOutcome::Completed,
             );
         }
-    }
-
-    async fn forward_child_reasoning_delta_to_parent_turn(
-        &self,
-        notification: &pioneer_protocol::ItemDeltaNotification,
-    ) {
-        let Some(target) = self
-            .parent_timeline_target_for_child_turn(
-                notification.thread_id.as_str(),
-                notification.turn_id.as_str(),
-                Some(notification.workspace_id.as_str()),
-            )
-            .await
-        else {
-            return;
-        };
-
-        let mut parent_delta = notification.clone();
-        parent_delta.workspace_id = target.workspace_id;
-        parent_delta.thread_id = target.parent_thread_id;
-        parent_delta.turn_id = target.parent_turn_id;
-
-        if self
-            .foreground_starts
-            .pending(&parent_delta.thread_id, &parent_delta.turn_id)
-        {
-            return;
-        }
-        let delta_method = Self::item_delta_event_method(parent_delta.stream);
-        self.send_progress_notification_to_thread_subscribers(
-            parent_delta.thread_id.as_str(),
-            delta_method,
-            &parent_delta,
-        )
-        .await;
     }
 
     async fn rollback_terminal_turn_finish_if_event_not_appended(

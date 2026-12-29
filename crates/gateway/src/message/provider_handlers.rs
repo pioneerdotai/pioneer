@@ -1490,7 +1490,9 @@ impl MessageProcessor {
         self.session_manager
             .set_connection_workspace(connection_id, Some(workspace_id.clone()))
             .await;
-        Some(workspace_id)
+        super::catalog_reads::selected(self)
+            .await
+            .then_some(workspace_id)
     }
 
     fn safe_provider_error(&self, error: &anyhow::Error) -> String {

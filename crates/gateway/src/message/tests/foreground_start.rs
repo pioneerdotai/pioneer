@@ -1440,14 +1440,15 @@ async fn published_start_releases_causality_but_retains_capacity_through_unread_
 }
 
 #[pioneer_postgres_test::postgres_test]
-async fn stdout_progress_uses_the_actual_target_and_waits_for_start_publication() {
+async fn stdout_progress_stays_private_before_and_after_start_publication() {
     let mut f = Fixture::new().await;
     f.processor
         .arm_completed_history_preparation_barrier(PUBLICATION);
     drop(f.accepted(f.start(f.params(TURN)).await).await);
     f.reached().await;
+    let workspace_id = f.workspace.clone();
     let emit = |marker: &str| pioneer_protocol::AgentProgressEvent::ToolOutputDelta {
-        workspace_id: f.workspace.clone(),
+        workspace_id: workspace_id.clone(),
         thread_id: THREAD.into(),
         turn_id: TURN.into(),
         item_id: "stdout-progress-item".into(),
@@ -1465,36 +1466,16 @@ async fn stdout_progress_uses_the_actual_target_and_waits_for_start_publication(
     f.no_dependent_events();
     f.processor.release_completed_history_preparation_barrier();
     let _ = recv_notification_by_method(&mut f.rx, events::TURN_STARTED).await;
-    // Same actual owner and target after release: this proves the first call
-    // was blocked by startup, rather than rejected by a broken fixture.
     f.processor
-        .handle_progress_agent_event(pioneer_protocol::AgentProgressEvent::ToolOutputDelta {
-            workspace_id: f.workspace.clone(),
-            thread_id: THREAD.into(),
-            turn_id: TURN.into(),
-            item_id: "stdout-progress-item".into(),
-            stream: pioneer_protocol::ItemDeltaStream::Stdout,
-            delta: "released-direct-stdout".into(),
-            payload: None,
-        })
+        .handle_progress_agent_event(emit("released-direct-stdout"))
         .await;
-    let event =
-        recv_notification_by_method(&mut f.rx, events::ITEM_COMMAND_EXECUTION_OUTPUT_DELTA).await;
-    let n: pioneer_protocol::ItemDeltaNotification =
-        serde_json::from_value(event.params.unwrap()).unwrap();
-    assert_eq!(
-        (
-            n.thread_id.as_str(),
-            n.turn_id.as_str(),
-            n.item_id.as_str(),
-            n.delta.as_str()
-        ),
-        (
-            THREAD,
-            TURN,
-            "stdout-progress-item",
-            "released-direct-stdout"
+    assert!(
+        timeout(
+            Duration::from_millis(20),
+            f.rx.recv_notification(events::ITEM_COMMAND_EXECUTION_OUTPUT_DELTA)
         )
+        .await
+        .is_err()
     );
     f.release.notify_one();
     f.terminal(TURN).await;

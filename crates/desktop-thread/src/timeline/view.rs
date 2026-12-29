@@ -366,6 +366,28 @@ impl TimelineView {
         let locale = state.layout_locale.clone();
         let visible = state.visible;
         let entity = cx.weak_entity();
+        // Attach to the scroller's existing paint pass. Capture the ticket at
+        // build time so that a deferred paint cannot count towards a later visit.
+        let opening = (visible && !measuring)
+            .then(|| {
+                let current = state.model.snapshot.as_ref()?;
+                let prepared = state.prepared.as_ref()?.model.snapshot.as_ref()?;
+                let empty = state.model.rows.is_empty();
+                if current.thread_id() != self.thread_id.as_str()
+                    || prepared.thread_id() != current.thread_id()
+                    || prepared.generation() != current.generation()
+                    || prepared.revision() != current.revision()
+                    || empty != prepared.rows().is_empty()
+                {
+                    return None;
+                }
+                let content = Some((current.generation(), current.revision(), empty));
+                let ticket = self
+                    .client
+                    .observe_opening_render(&self.thread_id, content, None)?;
+                Some((self.client.clone(), self.thread_id.clone(), content, ticket))
+            })
+            .flatten();
         canvas(
             move |_, window, cx| {
                 // Only the single-use draw payload is consumed here. Layout, scroll,
@@ -377,6 +399,13 @@ impl TimelineView {
                 }
             },
             move |pane, _, window, cx| {
+                if let Some((client, id, content, ticket)) = &opening
+                    && window.is_visible()
+                    && pane.size.width > px(0.)
+                    && pane.size.height > px(0.)
+                {
+                    client.observe_opening_render(id, *content, Some(ticket));
+                }
                 // The list has finished laying out its rows. Read its logical
                 // position for visibility and prefetch, never to drive scrolling.
                 if visible

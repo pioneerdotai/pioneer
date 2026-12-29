@@ -1509,6 +1509,14 @@ pub fn cli_runtime_list_models<TTransport>(
 where
     TTransport: JsonRpcRequestTransport + ?Sized,
 {
+    cli_runtime_list_models_while(transport, params, None)
+}
+
+pub(crate) fn cli_runtime_list_models_while<TTransport: JsonRpcRequestTransport + ?Sized>(
+    transport: &TTransport,
+    params: CLIRuntimeListModelsParams,
+    current: Option<&dyn Fn() -> bool>,
+) -> Result<CLIRuntimeListModelsResponse> {
     require_non_empty_field(
         params.workspace_id.as_str(),
         "workspace_id",
@@ -1520,12 +1528,15 @@ where
         methods::CLI_RUNTIME_LIST_MODELS,
     )?;
 
-    send_json_rpc_request_typed(
+    let method = methods::CLI_RUNTIME_LIST_MODELS;
+    let result = crate::rpc::request::send_json_rpc_request_value_while(
         transport,
-        methods::CLI_RUNTIME_LIST_MODELS,
-        &params,
+        method,
+        serde_json::to_value(params)?,
         RPC_REQUEST_TIMEOUT,
-    )
+        current,
+    )?;
+    crate::rpc::deserialize_json_rpc_result(method, result)
 }
 
 pub fn cli_runtime_status<TTransport>(
@@ -3201,6 +3212,30 @@ mod tests {
                 assert_ne!(error.to_string(), "apps.unsupported_host_platform");
             }
         }
+    }
+
+    #[test]
+    fn retiring_picker_drops_pending_model_details_without_a_reply() {
+        #[derive(Default)]
+        struct Pending(std::sync::Mutex<Option<JsonRpcResponseSender>>);
+        impl JsonRpcRequestTransport for Pending {
+            fn send_json_rpc_request(
+                &self,
+                _id: String,
+                _payload: String,
+                tx: JsonRpcResponseSender,
+            ) -> std::result::Result<(), String> {
+                *self.0.lock().unwrap() = Some(tx);
+                Ok(())
+            }
+        }
+        let transport = Pending::default();
+        let current = || transport.0.lock().unwrap().is_none();
+        let mut params =
+            crate::providers::list::cli_runtime_list_models_params("workspace", "runtime");
+        params.model_id = Some("selected".into());
+        assert!(cli_runtime_list_models_while(&transport, params, Some(&current)).is_err());
+        assert!(!transport.0.lock().unwrap().as_ref().unwrap().is_active());
     }
 
     struct FakeTransport;

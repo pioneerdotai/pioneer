@@ -542,7 +542,9 @@ impl ClientCore {
         };
         if demand == ClientDemand::Suspended {
             self.invalidate_thread_members(Some(thread_id));
-        } else {
+        } else if self.thread_member_snapshot(thread_id).is_some() {
+            // Resume an already requested directory. The header alone only
+            // subscribes to mutations and never starts a first read.
             self.thread_member_intent(ThreadMemberIntent::Observe {
                 thread_id: thread_id.clone(),
             });
@@ -592,15 +594,24 @@ impl ClientCore {
         let Some(thread) = affected else {
             return false;
         };
-        let threads = self
-            .thread_members
-            .lock()
-            .expect("thread member owner poisoned")
-            .subscriptions
-            .keys()
-            .filter(|id| thread.is_none_or(|thread| id.as_str() == thread))
-            .cloned()
-            .collect::<Vec<_>>();
+        let threads = {
+            let owner = self
+                .thread_members
+                .lock()
+                .expect("thread member owner poisoned");
+            owner
+                .subscriptions
+                .keys()
+                .filter(|id| thread.is_none_or(|thread| id.as_str() == thread))
+                .filter(|id| {
+                    owner
+                        .publications
+                        .get(*id)
+                        .is_some_and(|p| p.request != ThreadMemberRequestState::Cancelled)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         for thread_id in threads {
             self.invalidate_thread_members(Some(&thread_id));
             self.thread_member_intent(ThreadMemberIntent::Observe { thread_id });

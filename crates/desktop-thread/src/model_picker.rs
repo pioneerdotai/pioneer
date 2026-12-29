@@ -417,6 +417,7 @@ mod lifecycle_tests {
                 closed: false,
                 providers_request: Default::default(),
                 models_request: Default::default(),
+                models_auth: Default::default(),
                 provider_rows: vec![],
                 reasoning_rows: vec![],
                 selected_provider_ready: true,

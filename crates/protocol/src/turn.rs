@@ -9077,6 +9077,28 @@ mod tests {
         assert!(!projection.result.llm_truncated);
     }
 
+    #[test]
+    fn stored_and_streamed_work_headers_agree_without_tool_bodies() {
+        let status = crate::TurnWorkItemStatus::Running;
+        for item in sample_tool_items() {
+            let mut payload = serde_json::to_value(&item).unwrap();
+            payload["arguments"] = json!({"input": "private argument"});
+            let item: TurnItem = serde_json::from_value(payload.clone()).unwrap();
+            let fields = TurnItem::work_header_fields(&payload);
+            let header =
+                TurnItem::work_header(item.item_type(), item.item_id(), status, &fields).unwrap();
+            assert_eq!(header, item.collapsed_work_item(status).unwrap());
+            assert_eq!(header.item_id(), item.item_id());
+            assert_eq!(header.item_type(), item.item_type());
+            let wire = serde_json::to_value(&header).unwrap();
+            assert_eq!(wire["arguments"], json!({}));
+            assert_eq!(wire["display"]["kind"], "hidden");
+            assert_eq!(wire["storage"]["kind"], "none");
+            assert!(wire.get("recovery").is_none());
+            assert!(wire.get("observation").is_none());
+        }
+    }
+
     fn sample_tool_items() -> Vec<TurnItem> {
         let recovery_policy = Some(sample_snapshot());
         let recovery = Some(ToolRecoveryView {

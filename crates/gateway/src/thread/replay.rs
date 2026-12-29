@@ -78,7 +78,7 @@ impl SubscriptionIncarnation {
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
             {
-                outbound.abort();
+                outbound.abort_failed_replay();
             }
         }
         drop(state);

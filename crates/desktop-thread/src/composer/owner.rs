@@ -12,8 +12,26 @@ use gpui_kit::{
 use pioneer_client::{
     composer::{state_machine::ComposerMentionCandidate, store::*},
     core::{ClientCore, ClientScope},
+    timeline::semantic::{SemanticTimelineState, TimelineRequestStatus},
 };
 use std::sync::Arc;
+
+// The picker can always request Skills explicitly. Only restoring a saved
+// selection waits for the initial history read to settle.
+fn can_restore_draft_skills(
+    timeline: &SemanticTimelineState,
+    thread_id: &str,
+    is_draft: bool,
+) -> bool {
+    is_draft
+        || timeline.thread(thread_id).is_some_and(|thread| {
+            thread.top_level.has_loaded_page
+                || matches!(
+                    thread.top_level.request_status,
+                    TimelineRequestStatus::Failed { .. }
+                )
+        })
+}
 
 /// Thread reads used by Composer, plus existing draft/catalog revision fences
 /// for inputs read directly from ClientCore before their binding echo arrives.
@@ -21,6 +39,7 @@ use std::sync::Arc;
 struct ComposerThreadInputs {
     workspace_id: String,
     is_draft: bool,
+    is_closed: bool,
     has_in_flight_turn: bool,
     is_cancelling: bool,
     conversation_can_submit: bool,
@@ -336,14 +355,17 @@ impl ComposerView {
         let input = self.composer_input.as_ref()?;
         // Pending creation, missing authorization and stale draft owners do
         // not provide a safe baseline for suppressing a notification.
-        coordinator.thread()?;
+        let is_closed =
+            coordinator.thread()?.status == pioneer_client::threads::scope::ThreadStatus::Closed;
         self.identity_input.as_ref()?.current_auth.as_ref()?;
         input.authorization_fingerprint()?;
         if coordinator.workspace_id.is_empty() || input.thread_id() != self.composer_key {
             return None;
         }
         // Only modes that observe the tools catalog need its revision fence.
-        let catalog_revision = if input.domain().mode_policy().allows_tools {
+        let catalog_revision = if input.domain().mode_policy().allows_tools
+            && !input.domain().skill_selections.is_empty()
+        {
             let catalog = self.client.composer_catalog_snapshot(&self.composer_key)?;
             if catalog.thread_id != self.composer_key || catalog.draft_id != input.draft_id() {
                 return None;
@@ -363,6 +385,7 @@ impl ComposerView {
         Some(ComposerThreadInputs {
             workspace_id: coordinator.workspace_id.clone(),
             is_draft,
+            is_closed,
             has_in_flight_turn: active.has_in_flight_turn(),
             is_cancelling: active.is_cancelling_turn(),
             conversation_can_submit: thread.conversation().can_submit_message(),
@@ -452,6 +475,14 @@ impl ComposerView {
         }
         if let Some(input) = &self.composer_input
             && input.domain().mode_policy().allows_tools
+            && !input.domain().skill_selections.is_empty()
+            && let Some(thread) = self.client.thread_snapshot(&self.thread_id)
+            && can_restore_draft_skills(
+                &thread.semantic(),
+                &self.thread_id,
+                self.client
+                    .is_thread_draft(&thread.coordinator().workspace_id, &self.thread_id),
+            )
         {
             self.client.composer_catalog_intent(
                 pioneer_client::composer::catalog::ComposerCatalogIntent::Observe {
@@ -630,6 +661,30 @@ mod tests {
         App, AppContext, Context, Entity, IntoElement, Render, Task, TestAppContext, Window, div,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn restoring_skills_waits_for_this_threads_initial_page_only() {
+        use super::{SemanticTimelineState, TimelineRequestStatus, can_restore_draft_skills};
+
+        let mut timeline = SemanticTimelineState::default();
+        timeline.thread_mut("other").top_level.has_loaded_page = true;
+        assert!(!can_restore_draft_skills(&timeline, "a", false));
+        assert!(can_restore_draft_skills(&timeline, "a", true));
+        timeline.thread_mut("a").top_level.request_status = TimelineRequestStatus::Loading {
+            request_key: "first".into(),
+        };
+        assert!(!can_restore_draft_skills(&timeline, "a", false));
+        timeline.thread_mut("a").top_level.request_status = TimelineRequestStatus::Failed {
+            message: "offline".into(),
+        };
+        assert!(can_restore_draft_skills(&timeline, "a", false));
+        timeline.thread_mut("a").top_level.has_loaded_page = true;
+        timeline.thread_mut("a").top_level.request_status = TimelineRequestStatus::Loading {
+            request_key: "refresh".into(),
+        };
+        assert!(can_restore_draft_skills(&timeline, "a", false));
+    }
+
     struct Audio(AtomicUsize);
     impl ThreadAudioPort for Audio {
         fn start_capture(
@@ -669,6 +724,27 @@ mod tests {
             div().size_full().children(self.composer.clone())
         }
     }
+    fn writable_thread_capabilities()
+    -> pioneer_client::authorization::AuthorizationCapabilitySnapshot {
+        use serde_json::json;
+        let mut capabilities = workspace_capabilities("workspace");
+        capabilities.thread = Some(serde_json::from_value(json!({
+            "workspace_id": "workspace", "thread_id": "a", "capabilities": {
+                "can_read": true, "can_write": true, "can_edit_own_message": true,
+                "can_delete_own_message": false, "can_start_turn": true,
+                "can_observe_agent_execution": false, "can_cancel_agent_execution": false,
+                "can_resume_agent_execution": false, "can_steer_agent_execution": false,
+                "can_observe_agent_requests": false, "can_respond_to_agent_requests": false,
+                "can_control_cli_runtime": false, "can_create_task": false, "can_review_tasks": false,
+                "can_cancel_tasks": false, "can_read_artifacts": true, "can_write_artifacts": true,
+                "can_bind_artifacts": true, "can_read_agents_document": false,
+                "can_manage_agents_document": false, "can_manage": false,
+                "can_manage_private_participants": false, "can_move": false
+            }
+        })).unwrap());
+        capabilities
+    }
+
     fn workspace_capabilities(
         workspace: &str,
     ) -> pioneer_client::authorization::AuthorizationCapabilitySnapshot {
@@ -904,6 +980,8 @@ mod tests {
         cx.update(gpui_kit::init);
         let client = Arc::new(ClientCore::new());
         crate::test_support::install_thread_timeline(&client, "a", "row");
+        pioneer_client::core::ClientMutationAuthority::for_test()
+            .accept_thread_capabilities_for_test(&client, writable_thread_capabilities());
         client.composer_intent(ComposerIntent::Open {
             thread_id: "a".into(),
             defaults: Default::default(),
@@ -1069,6 +1147,8 @@ mod tests {
         cx.update(gpui_kit::init);
         let client = Arc::new(ClientCore::new());
         crate::test_support::install_thread_timeline(&client, "a", "row");
+        pioneer_client::core::ClientMutationAuthority::for_test()
+            .accept_thread_capabilities_for_test(&client, writable_thread_capabilities());
         client.composer_intent(ComposerIntent::Open {
             thread_id: "a".into(),
             defaults: Default::default(),
@@ -1164,7 +1244,7 @@ mod tests {
     mod interaction {
         // A glob import would shadow the Rust #[test] emitted by GPUI's macro.
         use super::super::{ComposerView, ThreadBindings, TimelineView};
-        use super::workspace_capabilities;
+        use super::writable_thread_capabilities;
         use gpui_kit::component::{Root, input::TextareaState};
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::{
@@ -1231,21 +1311,7 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap();
-                let mut capabilities = workspace_capabilities("workspace");
-                capabilities.thread = Some(serde_json::from_value(json!({
-                "workspace_id": "workspace", "thread_id": "a", "capabilities": {
-                    "can_read": true, "can_write": true, "can_edit_own_message": true,
-                    "can_delete_own_message": false, "can_start_turn": true,
-                    "can_observe_agent_execution": false, "can_cancel_agent_execution": false,
-                    "can_resume_agent_execution": false, "can_steer_agent_execution": false,
-                    "can_observe_agent_requests": false, "can_respond_to_agent_requests": false,
-                    "can_control_cli_runtime": false, "can_create_task": false, "can_review_tasks": false,
-                    "can_cancel_tasks": false, "can_read_artifacts": true, "can_write_artifacts": true,
-                    "can_bind_artifacts": true, "can_read_agents_document": false,
-                    "can_manage_agents_document": false, "can_manage": false,
-                    "can_manage_private_participants": false, "can_move": false
-                }
-            })).unwrap());
+                let capabilities = writable_thread_capabilities();
                 let ticket = client.current_auth_ticket();
                 assert_eq!(
                     client.accept_authorization_projection(
@@ -1565,7 +1631,7 @@ mod tests {
                 fixture.synchronize();
                 fixture.composer.read_with(fixture.cx, |view, _| {
                     let inputs = view.thread_inputs().expect("synchronized composer");
-                    assert_eq!(inputs.catalog_revision.is_some(), mode == ThreadMode::Agent);
+                    assert!(inputs.catalog_revision.is_none());
                 });
                 notifications.set(0);
                 fixture.update_thread_metadata();
@@ -1614,6 +1680,9 @@ mod tests {
                 .can_cancel_agent_execution = true;
             ClientMutationAuthority::for_test()
                 .accept_thread_capabilities_for_test(&fixture.client, capabilities);
+            fixture
+                .client
+                .confirm_selected_model_for_test("a", "workspace");
             fixture.type_text("next message");
             fixture.synchronize();
             fixture
@@ -1915,6 +1984,9 @@ mod tests {
                         action,
                     });
                 }
+                fixture
+                    .client
+                    .confirm_selected_model_for_test("a", "workspace");
                 for catalog in [
                     None,
                     Some(StartupStageState::Pending),
@@ -2184,6 +2256,9 @@ mod tests {
                 &fixture.client,
                 serde_json::from_value(json!({"workspace_id":"workspace","revision":2,"runtime":runtime,"removed":false})).unwrap(),
             );
+            fixture
+                .client
+                .confirm_selected_model_for_test("a", "workspace");
             assert!(
                 fixture
                     .client
@@ -2327,6 +2402,9 @@ mod tests {
                     action,
                 });
             }
+            fixture
+                .client
+                .confirm_selected_model_for_test("a", "workspace");
             assert!(
                 fixture
                     .client

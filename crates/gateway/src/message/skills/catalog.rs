@@ -803,6 +803,9 @@ impl MessageProcessor {
             }
         };
 
+        if !crate::message::catalog_reads::selected(self).await {
+            return;
+        }
         let response_payload = match self
             .selectable_skill_inventory(
                 &workspace_id,
@@ -877,6 +880,10 @@ impl MessageProcessor {
                 return;
             }
         };
+
+        if !crate::message::catalog_reads::selected(self).await {
+            return;
+        }
 
         let context = match self.skills_runtime_context(workspace_id.as_str()) {
             Ok(context) => context,
