@@ -12,8 +12,26 @@ use gpui_kit::{
 use pioneer_client::{
     composer::{state_machine::ComposerMentionCandidate, store::*},
     core::{ClientCore, ClientScope},
+    timeline::semantic::{SemanticTimelineState, TimelineRequestStatus},
 };
 use std::sync::Arc;
+
+// The picker can always request Skills explicitly. Only restoring a saved
+// selection waits for the initial history read to settle.
+fn can_restore_draft_skills(
+    timeline: &SemanticTimelineState,
+    thread_id: &str,
+    is_draft: bool,
+) -> bool {
+    is_draft
+        || timeline.thread(thread_id).is_some_and(|thread| {
+            thread.top_level.has_loaded_page
+                || matches!(
+                    thread.top_level.request_status,
+                    TimelineRequestStatus::Failed { .. }
+                )
+        })
+}
 
 /// Thread reads used by Composer, plus existing draft/catalog revision fences
 /// for inputs read directly from ClientCore before their binding echo arrives.
@@ -458,6 +476,13 @@ impl ComposerView {
         if let Some(input) = &self.composer_input
             && input.domain().mode_policy().allows_tools
             && !input.domain().skill_selections.is_empty()
+            && let Some(thread) = self.client.thread_snapshot(&self.thread_id)
+            && can_restore_draft_skills(
+                &thread.semantic(),
+                &self.thread_id,
+                self.client
+                    .is_thread_draft(&thread.coordinator().workspace_id, &self.thread_id),
+            )
         {
             self.client.composer_catalog_intent(
                 pioneer_client::composer::catalog::ComposerCatalogIntent::Observe {
@@ -636,6 +661,30 @@ mod tests {
         App, AppContext, Context, Entity, IntoElement, Render, Task, TestAppContext, Window, div,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn restoring_skills_waits_for_this_threads_initial_page_only() {
+        use super::{SemanticTimelineState, TimelineRequestStatus, can_restore_draft_skills};
+
+        let mut timeline = SemanticTimelineState::default();
+        timeline.thread_mut("other").top_level.has_loaded_page = true;
+        assert!(!can_restore_draft_skills(&timeline, "a", false));
+        assert!(can_restore_draft_skills(&timeline, "a", true));
+        timeline.thread_mut("a").top_level.request_status = TimelineRequestStatus::Loading {
+            request_key: "first".into(),
+        };
+        assert!(!can_restore_draft_skills(&timeline, "a", false));
+        timeline.thread_mut("a").top_level.request_status = TimelineRequestStatus::Failed {
+            message: "offline".into(),
+        };
+        assert!(can_restore_draft_skills(&timeline, "a", false));
+        timeline.thread_mut("a").top_level.has_loaded_page = true;
+        timeline.thread_mut("a").top_level.request_status = TimelineRequestStatus::Loading {
+            request_key: "refresh".into(),
+        };
+        assert!(can_restore_draft_skills(&timeline, "a", false));
+    }
+
     struct Audio(AtomicUsize);
     impl ThreadAudioPort for Audio {
         fn start_capture(
