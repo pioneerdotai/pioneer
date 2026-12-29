@@ -724,6 +724,27 @@ mod tests {
             div().size_full().children(self.composer.clone())
         }
     }
+    fn writable_thread_capabilities()
+    -> pioneer_client::authorization::AuthorizationCapabilitySnapshot {
+        use serde_json::json;
+        let mut capabilities = workspace_capabilities("workspace");
+        capabilities.thread = Some(serde_json::from_value(json!({
+            "workspace_id": "workspace", "thread_id": "a", "capabilities": {
+                "can_read": true, "can_write": true, "can_edit_own_message": true,
+                "can_delete_own_message": false, "can_start_turn": true,
+                "can_observe_agent_execution": false, "can_cancel_agent_execution": false,
+                "can_resume_agent_execution": false, "can_steer_agent_execution": false,
+                "can_observe_agent_requests": false, "can_respond_to_agent_requests": false,
+                "can_control_cli_runtime": false, "can_create_task": false, "can_review_tasks": false,
+                "can_cancel_tasks": false, "can_read_artifacts": true, "can_write_artifacts": true,
+                "can_bind_artifacts": true, "can_read_agents_document": false,
+                "can_manage_agents_document": false, "can_manage": false,
+                "can_manage_private_participants": false, "can_move": false
+            }
+        })).unwrap());
+        capabilities
+    }
+
     fn workspace_capabilities(
         workspace: &str,
     ) -> pioneer_client::authorization::AuthorizationCapabilitySnapshot {
@@ -959,6 +980,8 @@ mod tests {
         cx.update(gpui_kit::init);
         let client = Arc::new(ClientCore::new());
         crate::test_support::install_thread_timeline(&client, "a", "row");
+        pioneer_client::core::ClientMutationAuthority::for_test()
+            .accept_thread_capabilities_for_test(&client, writable_thread_capabilities());
         client.composer_intent(ComposerIntent::Open {
             thread_id: "a".into(),
             defaults: Default::default(),
@@ -1124,6 +1147,8 @@ mod tests {
         cx.update(gpui_kit::init);
         let client = Arc::new(ClientCore::new());
         crate::test_support::install_thread_timeline(&client, "a", "row");
+        pioneer_client::core::ClientMutationAuthority::for_test()
+            .accept_thread_capabilities_for_test(&client, writable_thread_capabilities());
         client.composer_intent(ComposerIntent::Open {
             thread_id: "a".into(),
             defaults: Default::default(),
@@ -1219,7 +1244,7 @@ mod tests {
     mod interaction {
         // A glob import would shadow the Rust #[test] emitted by GPUI's macro.
         use super::super::{ComposerView, ThreadBindings, TimelineView};
-        use super::workspace_capabilities;
+        use super::writable_thread_capabilities;
         use gpui_kit::component::{Root, input::TextareaState};
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::{
@@ -1286,21 +1311,7 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap();
-                let mut capabilities = workspace_capabilities("workspace");
-                capabilities.thread = Some(serde_json::from_value(json!({
-                "workspace_id": "workspace", "thread_id": "a", "capabilities": {
-                    "can_read": true, "can_write": true, "can_edit_own_message": true,
-                    "can_delete_own_message": false, "can_start_turn": true,
-                    "can_observe_agent_execution": false, "can_cancel_agent_execution": false,
-                    "can_resume_agent_execution": false, "can_steer_agent_execution": false,
-                    "can_observe_agent_requests": false, "can_respond_to_agent_requests": false,
-                    "can_control_cli_runtime": false, "can_create_task": false, "can_review_tasks": false,
-                    "can_cancel_tasks": false, "can_read_artifacts": true, "can_write_artifacts": true,
-                    "can_bind_artifacts": true, "can_read_agents_document": false,
-                    "can_manage_agents_document": false, "can_manage": false,
-                    "can_manage_private_participants": false, "can_move": false
-                }
-            })).unwrap());
+                let capabilities = writable_thread_capabilities();
                 let ticket = client.current_auth_ticket();
                 assert_eq!(
                     client.accept_authorization_projection(
@@ -1669,6 +1680,9 @@ mod tests {
                 .can_cancel_agent_execution = true;
             ClientMutationAuthority::for_test()
                 .accept_thread_capabilities_for_test(&fixture.client, capabilities);
+            fixture
+                .client
+                .confirm_selected_model_for_test("a", "workspace");
             fixture.type_text("next message");
             fixture.synchronize();
             fixture
@@ -2388,6 +2402,9 @@ mod tests {
                     action,
                 });
             }
+            fixture
+                .client
+                .confirm_selected_model_for_test("a", "workspace");
             assert!(
                 fixture
                     .client

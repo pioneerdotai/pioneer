@@ -262,17 +262,20 @@ impl ComposerView {
             self.voice.read(cx).desktop_voice_entry_availability()
         };
         let composer_busy = self.composer_upload_in_progress() || self.message_mutation_pending();
+        let coordinator = self.client.thread_coordinator_snapshot(&self.thread_id);
         let input_enabled = !desktop_voice_context_locked
             && !composer_busy
-            && self.composer_scoped_write_allowed()
+            // A local draft can be edited before bootstrap creates a thread.
+            // Submission still requires the corresponding workspace or thread grant.
+            && (self.composer_scoped_write_allowed()
+                || (coordinator.is_none()
+                    && self.client.thread_start_snapshot().pending_thread_id.as_deref()
+                        == Some(self.thread_id.as_str())))
             && self
                 .composer_input
                 .as_ref()
                 .is_some_and(|input| self.composer_editor_draft == Some(input.draft_id()))
-            && !self
-                .client
-                .thread_coordinator_snapshot(&self.thread_id)
-                .is_some_and(|coordinator| {
+            && !coordinator.is_some_and(|coordinator| {
                     coordinator.thread().is_some_and(|thread| {
                         thread.status == pioneer_client::threads::scope::ThreadStatus::Closed
                     })

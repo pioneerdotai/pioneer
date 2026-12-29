@@ -40,7 +40,10 @@ impl Admission {
         self.changed.notify_waiters();
     }
     fn abort(&self) {
-        let mut u = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        let usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        self.abort_locked(usage);
+    }
+    fn abort_locked(&self, mut u: std::sync::MutexGuard<'_, Usage>) {
         u.closed = true;
         u.aborted = true;
         drop(u);
@@ -258,6 +261,22 @@ impl SessionOutbound {
     }
     pub(crate) fn abort(&self) {
         self.admission.abort();
+        if let Some(audio) = &self.audio {
+            audio.abort();
+        }
+    }
+    /// Cancelling a post-open replay during unregister must not interrupt
+    /// the terminal notification and Close already queued for this socket.
+    pub(crate) fn abort_failed_replay(&self) {
+        let usage = self
+            .admission
+            .usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if usage.closed {
+            return;
+        }
+        self.admission.abort_locked(usage);
         if let Some(audio) = &self.audio {
             audio.abort();
         }
@@ -771,6 +790,25 @@ mod tests {
             .expect("oversized retires admission");
         let (tx, _rx) = SessionOutbound::channel(8, 100, 20);
         assert!(tx.try_send_data(text(81)).is_err());
+        assert!(tx.try_send(text(1)).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_failure_retires_live_writers_but_preserves_terminal_drain() {
+        let (tx, mut rx) = SessionOutbound::channel(4, 100, 20);
+        tx.try_send(text(1)).unwrap();
+        tx.try_send(Message::Close(None)).unwrap();
+        tx.close();
+        tx.abort_failed_replay();
+        assert!(tx.writer_stopped().now_or_never().is_none());
+        rx.seal();
+        assert!(rx.recv().await.is_some());
+        assert!(rx.recv().await.is_some());
+        assert!(rx.recv().await.is_none());
+
+        let (tx, _rx) = SessionOutbound::channel(4, 100, 20);
+        tx.abort_failed_replay();
+        assert!(tx.writer_stopped().now_or_never().is_some());
         assert!(tx.try_send(text(1)).is_err());
     }
 

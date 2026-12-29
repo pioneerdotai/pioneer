@@ -1497,14 +1497,21 @@ mod tests {
                 .is_some()
         );
         assert!(core.thread_start_snapshot().pending_thread_id.is_none());
+        let follow_up = {
+            let mut controller = core.workspace_controller.lock().unwrap();
+            assert_eq!(controller.refresh.len(), 1);
+            match controller.next(Instant::now()) {
+                Some(WorkspaceRequest::ReconcilePush(workspace)) => {
+                    assert_eq!(workspace, "ws");
+                    controller.next(Instant::now())
+                }
+                request => request,
+            }
+        };
         let Some(WorkspaceRequest::Refresh {
             workspace,
             connection,
-        }) = core
-            .workspace_controller
-            .lock()
-            .unwrap()
-            .next(Instant::now())
+        }) = follow_up
         else {
             panic!("read conflict must queue one follow-up")
         };

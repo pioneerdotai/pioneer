@@ -7059,8 +7059,7 @@ mod tests {
                     "Message does not wait for a model or a catalog"
                 );
                 assert_eq!(initial.native_inputs, None);
-                acknowledge_subscription(&core, "a", "ws");
-                queue_history(&core, "a");
+                acknowledge_subscription(&core, "a", "ws", true);
                 let watchdog = Duration::from_secs(5);
                 let (_, response) = requests.recv_timeout(watchdog).unwrap();
                 core.navigate(
@@ -9890,7 +9889,7 @@ mod tests {
             }
             let revision = core.gateway_session().startup.transport_revision;
             connect_subscription_test(&core);
-            acknowledge_subscription(&core, "a", "ws");
+            acknowledge_subscription(&core, "a", "ws", false);
             let _completed = receiver.try_iter().collect::<Vec<_>>();
             let auth = core.current_auth_ticket();
             let scope = ClientScope::Timeline {
@@ -12103,6 +12102,11 @@ mod tests {
                 );
                 core.set_thread_turn_work_expanded("a", "turn", true);
                 core.materialize_demanded_timelines();
+                assert_eq!(
+                    receiver.try_iter().count(),
+                    0,
+                    "reopening must wait for retry"
+                );
                 let retry = retry_initial_work(&core);
                 core.schedule_planned_timeline_request(retry.pages[0].clone())
                     .expect("timeline retry is admitted");
@@ -15843,9 +15847,9 @@ mod tests {
         }
     }
 
-    fn acknowledge_subscription(core: &ClientCore, id: &str, workspace: &str) {
+    fn acknowledge_subscription(core: &ClientCore, id: &str, workspace: &str, hydrate: bool) {
         let (request, ready) = core
-            .admit_thread_subscription(id, workspace, None, false, None)
+            .admit_thread_subscription(id, workspace, None, hydrate, None)
             .unwrap();
         assert!(!ready);
         let snapshot = core
@@ -23257,6 +23261,14 @@ impl ClientCore {
             state
                 .thread(id)
                 .and_then(|thread| thread.work_range(turn))
+                // A failed initial page owns its retry. Refreshing partial rows
+                // on expansion would race the retry and overwrite its status.
+                .filter(|range| {
+                    !matches!(
+                        range.initial_request_status,
+                        crate::timeline::semantic::TimelineRequestStatus::Failed { .. }
+                    )
+                })
                 .map(|range| range.work_items_to_refresh())
                 .unwrap_or_default()
         } else {
@@ -23290,11 +23302,21 @@ impl ClientCore {
         use crate::timeline::semantic::*;
         // A runtime draft accepts thread/open for live delivery. History only
         // becomes readable once the first turn promotes this specific thread.
-        if self
-            .thread_snapshot(id)
-            .is_none_or(|snapshot| snapshot.draft_thread_id.as_deref() == Some(id))
+        // The ACK can promote a draft before the next thread publication.
+        // Inspect the owner here so the first page sees that promotion.
         {
-            return;
+            let registry = self
+                .thread_registry
+                .lock()
+                .expect("thread registry poisoned");
+            let Some(store) = registry.stores.get(id) else {
+                return;
+            };
+            if registry.directory.surface_drafts.contains_key(id)
+                || registry.navigation.draft(&store.coordinator.workspace_id) == Some(id)
+            {
+                return;
+            }
         }
         let _ = self.schedule_thread_semantic_request_generation(
             SemanticTimelineRequestAction::ThreadTimelinePage {

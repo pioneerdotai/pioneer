@@ -5465,7 +5465,14 @@ async fn early_public_stop_and_cli_initial_attempt_share_the_exact_writer_fence(
             timeout(Duration::from_secs(10), reached.notified())
                 .await
                 .unwrap();
-            processor.arm_completed_history_preparation_barrier("__cli_after_initial_binding__");
+            // For cli_first, hold the actual dispatch gate after MCP activation.
+            // Releasing the binding barrier alone races the spawned activation
+            // task against Stop. Ownership replacement must still happen earlier.
+            processor.arm_completed_history_preparation_barrier(if phase == "cli_first" {
+                "__cli_predispatch__"
+            } else {
+                "__cli_after_initial_binding__"
+            });
             processor.release_completed_history_preparation_barrier();
             timeout(
                 Duration::from_secs(10),

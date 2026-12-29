@@ -1783,7 +1783,11 @@ mod tests {
                     ],
                 );
                 core.observe_composer_model_display("a", None);
+                // Discovering a CLI runtime can already have queued a lookup.
+                // Opening the picker invalidates it and can start a fresh one.
                 let old_name = display.take();
+                let refreshed_name = display.try_take();
+                assert!(display.is_empty());
                 let before = core.composer_snapshot("a").unwrap();
                 let runtime_snapshot = core.provider_runtime_snapshot("ws").unwrap();
                 choose(&core, &rx, &identity, target);
@@ -1795,6 +1799,9 @@ mod tests {
                 }
                 let applied = published_selection(&core, target, true);
                 old_name.complete(&core, model_response(source));
+                if let Some(request) = refreshed_name {
+                    request.complete(&core, model_response(source));
+                }
                 assert!(Arc::ptr_eq(&applied, &core.composer_snapshot("a").unwrap()));
                 if list::is_api_provider_key(target) {
                     assert!(display.is_empty(), "API label was available in the picker");

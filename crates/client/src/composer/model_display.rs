@@ -594,7 +594,11 @@ pub(super) mod test_support {
         }
 
         pub(in crate::composer) fn take(&self) -> PendingModelDisplay {
-            PendingModelDisplay(self.next_request().expect("model display request"))
+            self.try_take().expect("model display request")
+        }
+
+        pub(in crate::composer) fn try_take(&self) -> Option<PendingModelDisplay> {
+            self.next_request().map(PendingModelDisplay)
         }
 
         pub(in crate::composer) fn is_empty(&self) -> bool {
