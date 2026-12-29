@@ -2516,25 +2516,14 @@ impl MessageProcessor {
                     return Err(AuthorizationExternalError::NotFound.response(request_id));
                 }
             };
-            let runtime_kind =
-                cli_runtime_kind_config_from_stored_kind(pending.runtime_kind.as_str())
-                    .map(cli_runtime_kind_from_config);
-            let runtime_is_current = runtime_kind.is_some_and(|runtime_kind| {
-                authorization_context
-                    .verify_cli_runtime_projection(
-                        pending.workspace_id.as_str(),
-                        pending.runtime_id.as_str(),
-                        runtime_kind,
-                    )
-                    .is_ok()
-                    && self.load_cli_runtime_instances().is_ok_and(|instances| {
-                        instances.into_iter().any(|instance| {
-                            instance.id == pending.runtime_id
-                                && instance.enabled
-                                && cli_runtime_kind_from_config(instance.kind) == runtime_kind
-                        })
-                    })
-            });
+            let runtime_is_current = self
+                .cli_request_runtime_current(
+                    &authorization_context,
+                    &pending.workspace_id,
+                    &pending.runtime_id,
+                    &pending.runtime_kind,
+                )
+                .unwrap_or(false);
             if !runtime_is_current {
                 if let Err(error) = self
                     .expire_cli_runtime_pending_request_as_stale(&pending)
@@ -12481,6 +12470,35 @@ impl MessageProcessor {
         super::catalog_reads::selected(self)
             .await
             .then_some(workspace_id)
+    }
+
+    // Push and Respond must agree about removed, disabled or replaced runtimes.
+    pub(super) fn cli_request_runtime_current(
+        &self,
+        context: &crate::authorization::ExecutionAuthorizationContext,
+        workspace: &str,
+        runtime: &str,
+        stored_kind: &str,
+    ) -> anyhow::Result<bool> {
+        let Some(kind) =
+            cli_runtime_kind_config_from_stored_kind(stored_kind).map(cli_runtime_kind_from_config)
+        else {
+            return Ok(false);
+        };
+        if context
+            .verify_cli_runtime_projection(workspace, runtime, kind)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .load_cli_runtime_instances()?
+            .into_iter()
+            .any(|instance| {
+                instance.id == runtime
+                    && instance.enabled
+                    && cli_runtime_kind_from_config(instance.kind) == kind
+            }))
     }
 
     pub(crate) fn load_cli_runtime_instances(

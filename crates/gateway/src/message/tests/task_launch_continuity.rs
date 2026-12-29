@@ -1054,6 +1054,10 @@ impl HistoricalTaskFixture {
     }
 
     pub async fn complete(&self) -> pioneer_protocol::TaskDelivery {
+        self.finish_delivery(false).await
+    }
+
+    pub async fn finish_delivery(&self, failed: bool) -> pioneer_protocol::TaskDelivery {
         let now = now_timestamp_secs();
         self.processor
             .crud_store
@@ -1068,18 +1072,35 @@ impl HistoricalTaskFixture {
             self.run.id.clone(),
         );
         handle.mark_started(now).await.unwrap();
-        handle
-            .complete_run(
-                Some(pioneer_protocol::TaskResult {
-                    summary: Some("saved historical answer".into()),
-                    data: None,
-                    artifacts: vec![],
-                    completed_by_run_id: Some(self.run.id.clone()),
-                }),
-                now,
-            )
-            .await
-            .unwrap();
+        if failed {
+            handle
+                .fail_run(
+                    Some(pioneer_protocol::TaskError {
+                        class: pioneer_protocol::TaskErrorClass::Internal,
+                        code: "fixture_failure".into(),
+                        message: "fixture failure".into(),
+                        failed_run_id: Some(self.run.id.clone()),
+                        recovery_diagnostic: None,
+                        details: None,
+                    }),
+                    now,
+                )
+                .await
+                .unwrap();
+        } else {
+            handle
+                .complete_run(
+                    Some(pioneer_protocol::TaskResult {
+                        summary: Some("saved historical answer".into()),
+                        data: None,
+                        artifacts: vec![],
+                        completed_by_run_id: Some(self.run.id.clone()),
+                    }),
+                    now,
+                )
+                .await
+                .unwrap();
+        }
         let deliveries = self
             .processor
             .crud_store
@@ -1093,15 +1114,19 @@ impl HistoricalTaskFixture {
             .await
             .unwrap();
         assert_eq!(deliveries.deliveries.len(), 1);
-        assert_eq!(
-            deliveries.deliveries[0]
-                .result_snapshot
-                .as_ref()
-                .unwrap()
-                .summary
-                .as_deref(),
-            Some("saved historical answer")
-        );
+        if failed {
+            assert!(deliveries.deliveries[0].error_snapshot.is_some());
+        } else {
+            assert_eq!(
+                deliveries.deliveries[0]
+                    .result_snapshot
+                    .as_ref()
+                    .unwrap()
+                    .summary
+                    .as_deref(),
+                Some("saved historical answer")
+            );
+        }
         deliveries.deliveries.into_iter().next().unwrap()
     }
 

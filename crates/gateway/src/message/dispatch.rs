@@ -4275,6 +4275,16 @@ impl MessageProcessor {
                         }
                     }
                 }
+                methods::PUSH_STATUS | methods::PUSH_BIND | methods::PUSH_UNBIND => {
+                    self.push_rpc(
+                        &context,
+                        admission.own_session().expect("own-session proof"),
+                        request.id,
+                        &request.method,
+                        request.params.unwrap_or_else(empty_object_value),
+                    )
+                    .await;
+                }
                 methods::AUTH_SESSION_LIST => {
                     if request.params.as_ref().is_some_and(|params| {
                         params.as_object().is_none_or(|value| !value.is_empty())

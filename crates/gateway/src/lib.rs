@@ -856,6 +856,7 @@ async fn run_gateway_until_shutdown_inner(
             cli_runtime_command_heartbeat: config.gateway.cli_agent_runtime.command_heartbeat,
         },
     )
+    .with_push(&config.push, identity_snapshot.gateway.id.as_str())?
     .with_default_recent_window_hours(config.gateway.thread.recent_window_hours)
     .with_cli_mcp_limits(cli_mcp_limits)
     .with_invitation_gateway_base_url(invitation_gateway_base_url)

@@ -9,6 +9,9 @@ pub mod methods {
     pub const AUTH_ME: &str = "auth/me";
     pub const AUTHORIZATION_CAPABILITIES: &str = "authorization/capabilities";
     pub const AUTH_PROFILE_UPDATE: &str = "auth/profile/update";
+    pub const PUSH_STATUS: &str = "push/status";
+    pub const PUSH_BIND: &str = "push/bind";
+    pub const PUSH_UNBIND: &str = "push/unbind";
     pub const AUTH_SESSION_LIST: &str = "auth/session/list";
     pub const AUTH_SESSION_REVOKE: &str = "auth/session/revoke";
     pub const AUTH_LOGOUT: &str = "auth/logout";
@@ -227,6 +230,9 @@ pub mod methods {
         AUTH_ME,
         AUTHORIZATION_CAPABILITIES,
         AUTH_PROFILE_UPDATE,
+        PUSH_STATUS,
+        PUSH_BIND,
+        PUSH_UNBIND,
         AUTH_SESSION_LIST,
         AUTH_SESSION_REVOKE,
         AUTH_LOGOUT,

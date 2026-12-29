@@ -17,6 +17,7 @@ const KIVIDB_ADMIN_SERVICE: &str = "pioneer.gateway.kividb_admin";
 const GATEWAY_LINKS_SERVICE: &str = "pioneer.gateway.links";
 pub const GATEWAY_REMOTE_ACCESS_SECRET_SERVICE: &str = "pioneer.gateway.remote_access_secret";
 pub const USER_SECRET_SERVICE: &str = "pioneer.user_secret";
+const PUSH_SENDER_SERVICE: &str = "pioneer.gateway.push_sender";
 pub const TASK_WEBHOOK_SECRET_SERVICE: &str = "pioneer.gateway.task_webhook_secret";
 pub const DESKTOP_GATEWAY_SESSION_SERVICE: &str = "pioneer.desktop.gateway_session";
 
@@ -133,6 +134,9 @@ impl SecretId {
         Self::from_service_user(GATEWAY_REMOTE_ACCESS_SECRET_SERVICE, secret_ref)
     }
 
+    pub fn push_sender(key: &str) -> Result<Self> {
+        Self::from_service_user(PUSH_SENDER_SERVICE, key)
+    }
     pub fn task_webhook_secret(secret_ref: &str) -> Result<Self> {
         Self::from_service_user(
             TASK_WEBHOOK_SECRET_SERVICE,
@@ -192,6 +196,7 @@ pub enum SecretKind {
     GatewayRemoteAccessSecret,
     KiviDbAdmin,
     DesktopGatewaySession,
+    PushSender,
     TaskWebhookSecret,
 }
 
@@ -213,6 +218,7 @@ impl SecretKind {
             SecretKind::GatewayRemoteAccessSecret => GATEWAY_REMOTE_ACCESS_SECRET_SERVICE,
             SecretKind::DesktopGatewaySession => DESKTOP_GATEWAY_SESSION_SERVICE,
             SecretKind::UserSecret => USER_SECRET_SERVICE,
+            SecretKind::PushSender => PUSH_SENDER_SERVICE,
             SecretKind::TaskWebhookSecret => TASK_WEBHOOK_SECRET_SERVICE,
         }
     }
@@ -236,6 +242,7 @@ impl SecretKind {
             GATEWAY_REMOTE_ACCESS_SECRET_SERVICE => Some(SecretKind::GatewayRemoteAccessSecret),
             DESKTOP_GATEWAY_SESSION_SERVICE => Some(SecretKind::DesktopGatewaySession),
             USER_SECRET_SERVICE => Some(SecretKind::UserSecret),
+            PUSH_SENDER_SERVICE => Some(SecretKind::PushSender),
             TASK_WEBHOOK_SECRET_SERVICE => Some(SecretKind::TaskWebhookSecret),
             _ => None,
         }

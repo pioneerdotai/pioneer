@@ -38,6 +38,7 @@ impl CrudStore {
             .work_signal("maintenance.receipts")
             .changing();
         let maintenance_changes = [
+            "tasks.push",
             "projection",
             "compaction",
             "maintenance.html",

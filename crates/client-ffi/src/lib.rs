@@ -919,6 +919,15 @@ impl ClientFfiRuntime {
             .prepare_composer_voice_capture(identity)
             .map_err(|error| format!("{error:#}"))
     }
+    fn push_subscription(
+        &self,
+        input_json: &str,
+    ) -> Result<pioneer_client::push::PushReply, String> {
+        self.require_initialized().map_err(|error| error.message)?;
+        let request = serde_json::from_str(input_json)
+            .map_err(|_| "invalid push subscription request".to_owned())?;
+        Ok(self.core.push_subscription(request))
+    }
     fn thread_call(&self, input_json: &str) -> Result<serde_json::Value, String> {
         self.require_initialized().map_err(|error| error.message)?;
         #[derive(Deserialize)]
@@ -1636,6 +1645,7 @@ ffi_client_json_method!(pioneer_client_ffi_workspace_bootstrap, workspace_bootst
 ffi_client_json_method!(pioneer_client_ffi_workspace_switch, workspace_switch);
 ffi_client_json_method!(pioneer_client_ffi_workspace_create, workspace_create);
 ffi_client_json_method!(pioneer_client_ffi_workspace_rename, workspace_rename);
+ffi_client_json_method!(pioneer_client_ffi_push_subscription, push_subscription);
 ffi_client_json_method!(pioneer_client_ffi_thread_call, thread_call);
 ffi_client_json_method!(pioneer_client_ffi_thread_call_updates, thread_call_updates);
 ffi_client_json_method!(pioneer_client_ffi_voice_session_start, voice_session_start);
@@ -2113,6 +2123,29 @@ mod tests {
                 .unwrap()
                 .contains_key(&scope)
         );
+    }
+
+    #[test]
+    fn push_notification_bridge_rejects_malformed_and_disconnected_requests_without_echoing_secrets()
+     {
+        let runtime = ClientFfiRuntime::default();
+        runtime.initialize(r#"{"platform":"ios"}"#).unwrap();
+        let mut request = serde_json::json!({
+            "connection_id": 1, "gateway_id": "g", "principal_id": "p",
+            "device_id": "d", "session_id": "s",
+            "action": {"kind": "bind", "params": {
+                "subscriptionId": "sub", "expectedRevision": 0, "sendToken": "private-capability"
+            }}
+        });
+        let stale = to_json_response(runtime.push_subscription(&request.to_string()));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stale).unwrap(),
+            serde_json::json!({"status": "ok", "value": {"kind": "stale"}})
+        );
+        request["action"]["params"]["principalId"] = serde_json::json!("other");
+        let rejected = runtime.push_subscription(&request.to_string());
+        assert!(rejected.is_err());
+        assert!(!to_json_response(rejected).contains("private-capability"));
     }
 
     #[test]

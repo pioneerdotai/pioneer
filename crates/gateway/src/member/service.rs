@@ -244,6 +244,7 @@ impl MemberService {
                     .await
                     .context("failed to commit Member suspension transaction")
                     .map_err(MemberServiceError::Unavailable)?;
+                database.work_signal("tasks.push").notify();
                 Ok(committed)
             }
             Err(error) => {
@@ -495,6 +496,7 @@ impl MemberService {
                     .await
                     .context("failed to commit Member removal transaction")
                     .map_err(MemberServiceError::Unavailable)?;
+                database.work_signal("tasks.push").notify();
                 Ok(committed)
             }
             Err(error) => {

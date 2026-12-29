@@ -1956,6 +1956,9 @@ mod recovery_failure_tests {
 }
 
 #[cfg(test)]
+pub(super) mod push_tests;
+
+#[cfg(test)]
 mod historical_grant_delivery_tests {
     use super::*;
     use crate::message::tests::task_launch_continuity::{
@@ -2121,6 +2124,105 @@ mod historical_grant_delivery_tests {
                 .unwrap(),
             Some(remote)
         );
+    }
+
+    #[pioneer_postgres_test::postgres_test]
+    async fn push_notification_only_confirmed_personal_results_enter_queue() {
+        for (mode, failed) in [
+            (TaskDeliveryMode::UserNotification, false),
+            (TaskDeliveryMode::UserNotification, true),
+            (TaskDeliveryMode::Thread, false),
+        ] {
+            let fixture = historical_task_fixture(mode).await;
+            fixture
+                .install_historical_grants(&[&fixture.execution.id])
+                .await;
+            let processor = &fixture.processor;
+            let db = &processor.crud_store;
+            let pending = fixture.finish_delivery(failed).await;
+            let origin = Some("https://push.example");
+            if let Some(target) = pending.target_user_id.as_deref() {
+                super::push_tests::bind_phone(db, target).await;
+            }
+            let pioneer_crud::TaskDeliveryTransitionOutcome::Applied((delivery, attempt)) =
+                processor
+                    .task_runtime
+                    .service()
+                    .start_delivery(&pending.id, now_timestamp_secs())
+                    .await
+                    .unwrap()
+            else {
+                panic!("delivery was superseded")
+            };
+            let due = db.push_deadline(origin).await.unwrap();
+            assert!(due.is_none_or(|deadline| deadline > now_timestamp_secs()));
+            let _ = processor
+                .execute_task_delivery(delivery, attempt)
+                .await
+                .unwrap();
+            let n = now_timestamp_secs() + 1;
+            if mode == TaskDeliveryMode::UserNotification {
+                assert!(
+                    db.push_deadline(origin)
+                        .await
+                        .unwrap()
+                        .is_some_and(|due| due <= n)
+                );
+                db.push_page(origin, n).await.unwrap();
+                let job = db.push_claim(n, false).await.unwrap().unwrap();
+                assert_eq!(job.subscription_id, "phone");
+                let permit = db
+                    .push_permit(&job.claim, origin.unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(permit.failed, failed);
+                let message = processor
+                    .prepare_push_for_test(&job, origin.unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    message["type"],
+                    if failed {
+                        "task.failed"
+                    } else {
+                        "task.completed"
+                    }
+                );
+                assert_eq!(message["data"]["runId"], fixture.run.id);
+                assert_eq!(message["data"]["taskId"], fixture.response.task.id);
+                if !failed {
+                    assert_eq!(message["body"], "saved historical answer");
+                }
+                assert!(
+                    db.push_task_title(&fixture.response.task.id, permit.task_sequence)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(db.push_finish(&job.claim, n, n + 2, "retry").await.unwrap());
+                let retry = db.push_claim(n + 2, false).await.unwrap().unwrap();
+                assert!(
+                    !db.push_finish(&job.claim, n + 2, 0, "accepted")
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    db.push_finish(&retry.claim, n + 2, 0, "accepted")
+                        .await
+                        .unwrap()
+                );
+                assert!(db.push_claim(n, false).await.unwrap().is_none());
+                assert!(
+                    db.push_deadline(origin)
+                        .await
+                        .unwrap()
+                        .is_some_and(|due| due > n)
+                );
+            } else {
+                assert!(db.push_deadline(None).await.unwrap().is_none());
+            }
+        }
     }
 
     #[pioneer_postgres_test::postgres_test]

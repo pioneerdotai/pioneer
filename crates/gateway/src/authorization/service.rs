@@ -949,6 +949,12 @@ const fn resource_supports_action(access: ResolvedResourceAccess, action: Resour
                 | ResourceAction::NotificationReadOwn
                 | ResourceAction::NotificationAcknowledgeOwn
         ),
+        // workflow/get requires a second grant on the collaboration root.
+        // Keep this restricted to roots. Reading individual tasks still uses
+        // the Task resource with its own initiator and visibility checks.
+        ResolvedResourceAccess::Thread(thread) if matches!(action, ResourceAction::TaskRead) => {
+            matches!(thread.resource_class, ThreadResourceClass::Root)
+        }
         ResolvedResourceAccess::Thread(_) => matches!(
             action,
             ResourceAction::ThreadRead
@@ -1536,6 +1542,38 @@ mod tests {
         assert!(member.provider_models.is_empty());
         assert!(member.cli_models_all);
         assert!(member.cli_models.is_empty());
+    }
+
+    #[test]
+    fn workflow_read_requires_visible_root_and_task_read_grant() {
+        let service = AuthorizationService::new();
+        let role = RoleKey::member();
+        let action = ResourceAction::TaskRead;
+        let gate = service.authorize_action(PrincipalKind::User, Some(&role), action);
+        let mut root = ThreadAccessFacts {
+            workspace: WorkspaceAccessFacts {
+                workspace_active: true,
+                workspace_member: true,
+            },
+            access_class: ThreadAccessClass::Private,
+            resource_class: ThreadResourceClass::Root,
+            is_pioneer: false,
+            thread_member: false,
+            thread_creator: false,
+        };
+        let allowed = |facts| {
+            service
+                .authorize_resource(&gate, action, ResolvedResourceAccess::Thread(facts))
+                .is_allowed()
+        };
+        assert!(!allowed(root));
+        root.thread_member = true;
+        assert!(allowed(root));
+        root.resource_class = ThreadResourceClass::InternalChild;
+        assert!(!allowed(root));
+        root.resource_class = ThreadResourceClass::Root;
+        root.workspace.workspace_member = false;
+        assert!(!allowed(root));
     }
 
     #[test]

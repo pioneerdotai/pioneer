@@ -480,6 +480,7 @@ impl CrudStore {
             .work_signal("maintenance.receipts")
             .changing();
         let changes = [
+            "tasks.push",
             "gateway.control",
             "gateway.cli",
             "projection",

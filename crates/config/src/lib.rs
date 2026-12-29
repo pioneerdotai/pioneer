@@ -51,11 +51,28 @@ const USER_CONFIG_FILE_NAME: &str = "config.toml";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub push: PushConfig,
     pub home_directory: String,
     pub install_state_file_name: String,
     pub install: InstallConfig,
     pub gateway: GatewayConfig,
     pub desktop: DesktopConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PushConfig {
+    #[serde(default)]
+    pub mode: PushMode,
+    pub origin: Option<String>,
+}
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushMode {
+    #[default]
+    Pioneer,
+    Disabled,
+    Custom,
 }
 
 #[derive(Debug, Clone, Deserialize)]

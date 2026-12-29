@@ -171,6 +171,10 @@ impl CrudStore {
             })
             .map(|(row, _)| row.id.clone())
             .collect();
+        let push = writes
+            .iter()
+            .any(|(row, _)| row.kind == "event" && row.body.contains("\"outcome\""))
+            .then(|| self.connection.work_signal("tasks.push").changing());
         let change = self
             .connection
             .work_signal(WORKFLOW_SIGNAL)
@@ -196,6 +200,9 @@ impl CrudStore {
             tx.rollback().await?
         }
         change.completed(applied);
+        if let Some(push) = push {
+            push.completed(applied);
+        }
         if let Some(wake) = control {
             wake.completed(applied)
         }

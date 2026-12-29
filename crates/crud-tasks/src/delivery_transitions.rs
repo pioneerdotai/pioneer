@@ -53,6 +53,8 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         transition: TaskDeliveryTransition,
         at: i64,
     ) -> Result<TaskDeliveryTransitionOutcome<AppendedTaskEvent>> {
+        let push = crate::composer_push::may_publish(&event)
+            .then(|| self.connection.work_signal("tasks.push").changing());
         let change = crate::work_change::TaskWorkChange::for_tasks(
             &self.connection,
             [event.task_id().to_owned()],
@@ -65,7 +67,11 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         }
         .await;
         if let Ok(value) = &result {
-            change.completed(matches!(value, TaskDeliveryTransitionOutcome::Applied(event) if event.append_status.is_inserted()));
+            let inserted = matches!(value, TaskDeliveryTransitionOutcome::Applied(event) if event.append_status.is_inserted());
+            change.completed(inserted);
+            if let Some(push) = push {
+                push.completed(inserted);
+            }
         }
         result
     }
@@ -344,6 +350,7 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                 Some(owned)
             }
         };
+        let composer_delivery = crate::composer_push::candidate(prepared.payload());
         let prepared = prepared
             .with_delivery_rows(row, attempt_row)
             .with_delivery_authority(Some(authority));
@@ -359,6 +366,9 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         .context("delivery transition returned no event")?;
         if !appended.append_status.is_inserted() {
             bail!("active delivery transition unexpectedly reused an existing event");
+        }
+        if let Some(id) = composer_delivery {
+            crate::composer_push::publish(tx, id).await?;
         }
         Ok(TaskDeliveryTransitionOutcome::Applied(appended))
     }

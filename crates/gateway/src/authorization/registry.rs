@@ -259,6 +259,15 @@ pub(crate) static NORMAL_METHOD_REGISTRY: &[MethodAuthorizationEntry] = &[
         Mutation,
     ),
     method_entry(
+        PUSH_STATUS,
+        SessionReadOwn,
+        OwnSession,
+        NotFound,
+        Authentication,
+    ),
+    method_entry(PUSH_BIND, SessionReadOwn, OwnSession, NotFound, Mutation),
+    method_entry(PUSH_UNBIND, SessionReadOwn, OwnSession, NotFound, Mutation),
+    method_entry(
         AUTH_SESSION_LIST,
         SessionReadOwn,
         OwnSession,
