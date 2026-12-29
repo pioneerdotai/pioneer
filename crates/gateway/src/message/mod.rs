@@ -16,6 +16,7 @@ mod artifact_tools;
 mod artifacts;
 mod auth_handlers;
 mod binary;
+pub(crate) mod catalog_reads;
 mod cli_post_turn;
 #[path = "../cli_runtime/handlers.rs"]
 mod cli_runtime;

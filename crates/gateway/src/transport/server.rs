@@ -25,7 +25,7 @@ use super::http::{GatewayHttpState, gateway_router};
 use super::restricted::{RestrictedExchangeOutcome, run as run_restricted_exchange};
 use super::ws::admission::AdmittedConnection;
 use crate::auth::{AuthenticatedSessionPrincipal, GatewayAuthService};
-use crate::message::MessageProcessor;
+use crate::message::{MessageProcessor, catalog_reads};
 use crate::session::SessionManager;
 
 const ACCESS_CLOSE_GRACE: Duration = crate::session::OUTBOUND_CLOSE_GRACE;
@@ -47,6 +47,7 @@ enum ConnectionRequestClass {
     Cancel,
     VoiceCancel,
     TaskWait,
+    Catalog,
     Read,
     AppPackage(usize),
     UploadChunk(usize),
@@ -56,6 +57,22 @@ enum ConnectionRequestClass {
 pub(crate) enum IngressMode {
     Serial,
     ReadGroup,
+    DrainCatalogs,
+}
+
+// Subscription operations still run serially with each other and with writes.
+// They can pass a validated, explicitly scoped catalog tail. Unrecognized
+// methods and changes to settings, access or workspace remain barriers.
+fn catalog_barrier(request: Option<&pioneer_protocol::JsonRpcRequest>) -> bool {
+    use pioneer_protocol::constants::methods;
+    !request.is_some_and(|r| {
+        independent_read_request(r)
+            || catalog_reads::eligible(r)
+            || matches!(
+                r.method.as_str(),
+                methods::THREAD_OPEN | methods::THREAD_START | methods::AUTH_ACCESS_RENEW
+            )
+    })
 }
 
 // This is an execution allowlist, not an authorization classification. Each
@@ -115,6 +132,7 @@ pub(crate) struct ConnectionHandlers {
     cancels: JoinSet<()>,
     voice_cancels: JoinSet<()>,
     waits: JoinSet<()>,
+    catalogs: JoinSet<()>,
     reads: JoinSet<()>,
     package_jobs: JoinSet<()>,
     app_package_bytes: Option<Arc<tokio::sync::Semaphore>>,
@@ -173,6 +191,7 @@ impl ConnectionHandlers {
         self.cancels.is_empty()
             && self.voice_cancels.is_empty()
             && self.waits.is_empty()
+            && self.catalogs.is_empty()
             && self.reads.is_empty()
             && self.package_jobs.is_empty()
             && self.audio.is_none()
@@ -191,6 +210,9 @@ impl ConnectionHandlers {
         while let Some(result) = self.waits.try_join_next() {
             result?;
         }
+        while let Some(result) = self.catalogs.try_join_next() {
+            result?;
+        }
         while let Some(result) = self.reads.try_join_next() {
             result?;
         }
@@ -206,6 +228,7 @@ impl ConnectionHandlers {
             result = self.voice_cancels.join_next(), if !self.voice_cancels.is_empty() => { result.expect("active voice cancel")?; }
             result = self.cancels.join_next(), if !self.cancels.is_empty() => { result.expect("active cancel")?; }
             result = self.waits.join_next(), if !self.waits.is_empty() => { result.expect("active wait")?; }
+            result = self.catalogs.join_next(), if !self.catalogs.is_empty() => { result.expect("active catalog")?; }
             result = self.reads.join_next(), if !self.reads.is_empty() => { result.expect("active read")?; }
             result = self.package_jobs.join_next(), if !self.package_jobs.is_empty() => { result.expect("active package job")?; }
         }
@@ -223,6 +246,9 @@ impl ConnectionHandlers {
             ConnectionRequestClass::Cancel => (&mut self.cancels, Some(MAX_CANCEL_HANDLERS)),
             ConnectionRequestClass::VoiceCancel => (&mut self.voice_cancels, Some(1)),
             ConnectionRequestClass::TaskWait => (&mut self.waits, Some(MAX_TASK_WAITERS)),
+            ConnectionRequestClass::Catalog => {
+                (&mut self.catalogs, Some(catalog_reads::MAX_OUTSTANDING))
+            }
             ConnectionRequestClass::Read => (&mut self.reads, Some(MAX_READ_HANDLERS)),
             ConnectionRequestClass::AppPackage(bytes) => {
                 // Charge the actual retained ingress bytes with the existing
@@ -268,11 +294,13 @@ impl ConnectionHandlers {
         self.voice_cancels.abort_all();
         self.cancels.abort_all();
         self.waits.abort_all();
+        self.catalogs.abort_all();
         self.reads.abort_all();
         self.package_jobs.abort_all();
         while self.voice_cancels.join_next().await.is_some() {}
         while self.cancels.join_next().await.is_some() {}
         while self.waits.join_next().await.is_some() {}
+        while self.catalogs.join_next().await.is_some() {}
         while self.reads.join_next().await.is_some() {}
         while self.package_jobs.join_next().await.is_some() {}
     }
@@ -776,6 +804,11 @@ pub(crate) async fn run_normal_connection_inner(
     };
     let dispatch_text =
         |context, payload: String| dispatch_owned(context, Message::Text(payload.into()));
+    let catalogs = config
+        .gateway
+        .thread
+        .parallel_catalog_reads
+        .then(|| Arc::new(catalog_reads::Lane::default()));
     let mut ordinary = None;
     let read_result = std::panic::AssertUnwindSafe(async {
         loop {
@@ -869,12 +902,25 @@ pub(crate) async fn run_normal_connection_inner(
                     } else {
                         request.as_ref().map_or("other", |r| method_label(&r.method))
                     };
-                    let renewal = request.filter(|request| request.method == pioneer_protocol::constants::methods::AUTH_ACCESS_RENEW);
+                    let barrier = !handlers.catalogs.is_empty() && catalog_barrier(request.as_ref());
+                    let catalog = catalogs.as_ref().zip(request.as_ref()).filter(|(_, r)| catalog_reads::eligible(r));
+                    let renewal = request.as_ref().filter(|request| request.method == pioneer_protocol::constants::methods::AUTH_ACCESS_RENEW);
                     let mut renewal_failed = false;
                     let mut ingress_alive = true;
                     let mut ordinary_failed = false;
                     let outcome = await_message_processing(
                         async {
+                            if barrier {
+                                if !process_with_access_renewals(
+                                    std::future::pending(), IngressMode::DrainCatalogs, &mut ws_reader,
+                                    &mut deferred_ingress, &auth_service, &session_manager, &mut connection_context,
+                                    &renewal_tx, &outbound_tx, &mut handlers, &dispatch_text,
+                                ).await {
+                                    ingress_alive = false;
+                                    return;
+                                }
+                                arrived.admitted();
+                            }
                             let check = std::time::Instant::now();
                             if let Some(reason) = normal_ingress_lease_failure(&auth_service, &connection_context).await {
                                 send_close_bounded(&outbound_tx, 4401, reason).await;
@@ -884,7 +930,7 @@ pub(crate) async fn run_normal_connection_inner(
                             arrived.checked(check.elapsed());
                             if let Some(request) = renewal {
                                 renewal_failed = !renew_normal_access(
-                                    request,
+                                    request.clone(),
                                     &auth_service,
                                     &session_manager,
                                     &mut connection_context,
@@ -893,7 +939,41 @@ pub(crate) async fn run_normal_connection_inner(
                                 )
                                 .await;
                             } else {
-                                let mode = if independent_read {
+                                let mut catalog_ready = None;
+                                let mode = if let Some((lane, request)) = catalog {
+                                    // Each retained request owns a bounded frame. Never fall back
+                                    // to ordinary ingress when the catalog budget is exhausted.
+                                    if handlers.reap().is_err() {
+                                        ingress_alive = false;
+                                        return;
+                                    }
+                                    if payload.len() > catalog_reads::MAX_FRAME
+                                        || handlers.catalogs.len() >= catalog_reads::MAX_OUTSTANDING {
+                                        let error = pioneer_protocol::JsonRpcErrorResponse::new(
+                                            Some(request.id.clone()), -32029, "catalog.busy",
+                                        );
+                                        if let Ok(text) = serde_json::to_string(&error)
+                                            && outbound_tx.try_send(Message::Text(text.into())).is_ok() {
+                                            return;
+                                        }
+                                        send_close_bounded(&outbound_tx, 1013, "catalog_reply_overloaded").await;
+                                        ingress_alive = false;
+                                        return;
+                                    }
+                                    let (selected, ready) = tokio::sync::oneshot::channel();
+                                    let mut ctx = connection_context.clone();
+                                    ctx.ingress = Some(Box::new(arrived));
+                                    let read = catalog_reads::run(
+                                        lane.clone(), auth_service.clone(), message_processor.clone(),
+                                        ctx, payload.to_string(), selected,
+                                    );
+                                    if handlers.admit(ConnectionRequestClass::Catalog, read).is_err() {
+                                        ingress_alive = false;
+                                        return;
+                                    }
+                                    catalog_ready = Some(ready);
+                                    IngressMode::Serial
+                                } else if independent_read {
                                     if payload.len() > MAX_DEFERRED_BYTES {
                                         send_close_bounded(&outbound_tx, 1009, "ingress_message_too_large").await;
                                         ingress_alive = false;
@@ -918,7 +998,11 @@ pub(crate) async fn run_normal_connection_inner(
                                 };
                                 ingress_alive = process_with_access_renewals(
                                     async {
-                                        if mode == IngressMode::Serial {
+                                        if let Some(ready) = catalog_ready {
+                                            // Keep processing renewal and cancellation frames while
+                                            // the catalog handler authorizes and selects its workspace.
+                                            let _ = ready.await;
+                                        } else if mode == IngressMode::Serial {
                                             if let Err(error) = ordinary.as_mut().expect("ordinary owner").join().await {
                                                 ordinary_failed = true;
                                                 tracing::warn!(error = %error, "ordinary RPC handler failed");
@@ -975,10 +1059,20 @@ pub(crate) async fn run_normal_connection_inner(
                     }
                 }
                 Message::Binary(payload) => {
-                    let processing_context = connection_context.clone();
                     let mut ingress_alive = true;
                     let outcome = await_message_processing(
                         async {
+                            if !handlers.catalogs.is_empty() {
+                                if !process_with_access_renewals(
+                                    std::future::pending(), IngressMode::DrainCatalogs, &mut ws_reader,
+                                    &mut deferred_ingress, &auth_service, &session_manager, &mut connection_context,
+                                    &renewal_tx, &outbound_tx, &mut handlers, &dispatch_text,
+                                ).await {
+                                    ingress_alive = false;
+                                    return;
+                                }
+                            }
+                            let processing_context = connection_context.clone();
                             if let Some(reason) = normal_ingress_lease_failure(&auth_service, &processing_context).await {
                                 send_close_bounded(&outbound_tx, 4401, reason).await;
                                 ingress_alive = false;
@@ -1188,6 +1282,9 @@ where
     loop {
         if handlers.reap().is_err() {
             return false;
+        }
+        if mode == IngressMode::DrainCatalogs && handlers.catalogs.is_empty() {
+            return true;
         }
         if mode == IngressMode::ReadGroup {
             while handlers.reads.len() < MAX_READ_HANDLERS {
@@ -1591,6 +1688,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_explicit_catalog_reads_can_release_ordered_ingress() {
+        use pioneer_protocol::constants::methods;
+        let mut request = pioneer_protocol::JsonRpcRequest {
+            jsonrpc: pioneer_protocol::JSONRPC_VERSION.into(),
+            id: pioneer_protocol::RequestId::new("R00000000000000000001").unwrap(),
+            method: methods::PROVIDER_MODELS_LIST.into(),
+            params: None,
+        };
+        for params in [
+            None,
+            Some(serde_json::json!({"workspace_id":"  "})),
+            Some(serde_json::json!({"workspace_id":5})),
+        ] {
+            request.params = params;
+            assert!(catalog_barrier(Some(&request)));
+        }
+        request.method = methods::CLI_RUNTIME_THREAD_BINDING_GET.into();
+        request.params = Some(serde_json::json!({"workspace_id":"ws"}));
+        assert!(catalog_barrier(Some(&request)));
+        request.params = Some(serde_json::json!({"workspace_id":"ws","thread_id":"thread"}));
+        assert!(catalog_reads::eligible(&request));
+        request.params = Some(serde_json::json!({"workspace_id":"ws"}));
+        for method in [
+            methods::PROVIDER_LIST,
+            methods::PROVIDER_MODELS_LIST,
+            methods::CLI_RUNTIME_LIST,
+            methods::CLI_RUNTIME_LIST_MODELS,
+            methods::SKILLS_LIST,
+        ] {
+            request.method = method.into();
+            assert!(catalog_reads::eligible(&request));
+            assert!(!catalog_barrier(Some(&request)));
+        }
+        for method in [
+            methods::THREAD_START,
+            methods::THREAD_OPEN,
+            methods::THREAD_TIMELINE_PAGE,
+        ] {
+            request.method = method.into();
+            assert!(!catalog_reads::eligible(&request));
+            assert!(!catalog_barrier(Some(&request)));
+        }
+        for method in [
+            methods::WORKSPACE_SELECT,
+            methods::PROVIDER_CONFIGURE,
+            methods::CLI_RUNTIME_LOGIN_START,
+            methods::THREAD_UPDATE,
+            methods::SETTINGS_GET,
+            "unknown",
+        ] {
+            request.method = method.into();
+            assert!(catalog_barrier(Some(&request)));
+        }
+        assert!(catalog_barrier(None));
+    }
+
     #[tokio::test]
     async fn cancel_classes_keep_independent_outstanding_slots() {
         let mut owner = ConnectionHandlers::default();
@@ -1708,6 +1862,7 @@ mod tests {
             ConnectionRequestClass::Cancel,
             ConnectionRequestClass::VoiceCancel,
             ConnectionRequestClass::TaskWait,
+            ConnectionRequestClass::Catalog,
             ConnectionRequestClass::Read,
         ] {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1733,6 +1888,7 @@ mod tests {
 
         for class in [
             ConnectionRequestClass::TaskWait,
+            ConnectionRequestClass::Catalog,
             ConnectionRequestClass::Read,
         ] {
             let mut owner = ConnectionHandlers::default();

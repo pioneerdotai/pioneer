@@ -80,3 +80,11 @@ Compare Gateway waits by observed predecessor. For a specific incident also insp
 3. Repeat during streaming, rapid switches, a reconnect and a failed authorization. A previous visit must never satisfy the new frame. Separate early cancellations from missing coverage.
 4. Compare a small history with one containing many work cards. Check response size, query counts per stage, apply and paint before attributing time to the network.
 5. Check opt-out and inspect attribute names. No thread IDs, provider names, paths, messages, tokens, SQL or request bodies are needed.
+
+## Catalog reads on the same WebSocket
+
+Gateway authorizes explicitly scoped provider, CLI runtime and skill catalog requests and selects their workspace in arrival order. While discovery runs, the same socket can open or subscribe to a thread and read its history. Match replies by RPC ID. Subscription changes still run in order. Writes, settings changes, explicit workspace switches and unknown methods wait for earlier catalog reads.
+
+Each socket allows two active catalog reads and up to 16 outstanding requests including those two. A full queue or a catalog frame larger than 64 KiB returns `catalog.busy` for that request. Concurrent model lookups can share a result within one connection, workspace, provider instance and model purpose. Each caller still gets its own access check and reply. Closing the connection stops its active and queued reads.
+
+Use `opening.catalog_queue_ms` on the catalog RPC to see time waiting for a slot. This interval is part of handler time. Compare `opening.gateway_queue_ms` for the following subscription and newest page, then compare first visible rows or confirmed empty state on each client. Set `gateway.thread.parallel_catalog_reads = false` and restart Gateway to restore serial catalog handling independently of client changes.

@@ -1333,6 +1333,18 @@ impl OutboundSocket {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     ) {
+        Self::with_catalogs(f, stalled, true).await
+    }
+
+    async fn with_catalogs(
+        f: &Fixture,
+        stalled: bool,
+        parallel_catalog_reads: bool,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
         use axum::{Router, extract::ws::WebSocketUpgrade, routing::get};
         let (stop, stop_rx) = watch::channel(false);
         let (finished, completion) = tokio::sync::oneshot::channel();
@@ -1373,6 +1385,7 @@ impl OutboundSocket {
                             concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/default.toml")
                         ))
                         .unwrap();
+                        config.gateway.thread.parallel_catalog_reads = parallel_catalog_reads;
                         if stalled {
                             config.gateway.outbound.write_timeout_ms = 50;
                         }
@@ -1416,6 +1429,243 @@ impl OutboundSocket {
             entered,
         )
     }
+}
+
+async fn next_socket_reply(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> JsonValue {
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+    loop {
+        if let ClientMessage::Text(text) = socket.next().await.unwrap().unwrap() {
+            let value: JsonValue = serde_json::from_str(&text).unwrap();
+            if value.get("id").is_some() {
+                return value;
+            }
+        }
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn catalog_wait_allows_open_start_and_newest_before_the_provider_returns() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+    let f = Fixture::new().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (mut wire, _block, _entered) = OutboundSocket::new(&f, false).await;
+        wire.start_writer.send(()).unwrap();
+        let catalog = |label| ClientMessage::Text(rpc(label, methods::PROVIDER_MODELS_LIST,
+            json!({"workspace_id":f.workspace,"provider":"openai"})).into());
+        wire.socket.send(catalog("models-one")).await.unwrap();
+        f.gate.entered.notified().await;
+        wire.socket.send(catalog("models-two")).await.unwrap();
+        for (label, method, params) in [
+            ("open", methods::THREAD_OPEN, json!({"thread_id":THREAD})),
+            ("mobile-page", methods::THREAD_TIMELINE_PAGE, json!({"threadId":THREAD,"anchor":{"kind":"newest"},"limit":12})),
+            ("start", methods::THREAD_START, json!({"thread_id":THREAD,"workspace_id":f.workspace,"origin_kind":"collaborative"})),
+            ("desktop-page", methods::THREAD_TIMELINE_PAGE, json!({"threadId":THREAD,"anchor":{"kind":"newest"},"limit":12})),
+        ] {
+            wire.socket.send(ClientMessage::Text(rpc(label, method, params).into())).await.unwrap();
+            let reply = next_socket_reply(&mut wire.socket).await;
+            assert_eq!(reply["id"], id(label), "{reply}");
+            assert!(reply.get("error").is_none(), "{reply}");
+            if method == methods::THREAD_TIMELINE_PAGE {
+                assert!(reply["result"]["blocks"].as_array().is_some_and(|rows| !rows.is_empty()));
+            }
+        }
+        // A single provider completion must resolve both independently authorized IDs.
+        f.gate.release.notify_one();
+        let mut replies = HashSet::new();
+        for _ in 0..2 {
+            let reply = next_socket_reply(&mut wire.socket).await;
+            assert!(reply.get("error").is_none(), "{reply}");
+            replies.insert(reply["id"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(replies, HashSet::from([id("models-one"), id("models-two")]));
+        wire.stop.send(true).unwrap();
+        wire.completion.await.unwrap().unwrap();
+        wire.server.abort_and_join().await;
+    }).await.expect("history and subscriptions must not wait for catalog completion");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn disabled_parallel_catalog_reads_preserve_serial_replies_and_control_bypass() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+    let f = Fixture::new().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (mut wire, _block, _entered) = OutboundSocket::with_catalogs(&f, false, false).await;
+        wire.start_writer.send(()).unwrap();
+        wire.socket
+            .send(ClientMessage::Text(
+                rpc(
+                    "models",
+                    methods::PROVIDER_MODELS_LIST,
+                    json!({"workspace_id":f.workspace,"provider":"openai"}),
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+        f.gate.entered.notified().await;
+        for frame in [
+            rpc("open", methods::THREAD_OPEN, json!({"thread_id":THREAD})),
+            rpc(
+                "marker",
+                methods::TURN_CANCEL,
+                json!({"thread_id":THREAD,"turn_id":TURN}),
+            ),
+        ] {
+            wire.socket
+                .send(ClientMessage::Text(frame.into()))
+                .await
+                .unwrap();
+        }
+        // The control marker proves ingress has consumed the open frame.
+        let marker = next_socket_reply(&mut wire.socket).await;
+        assert_eq!(marker["id"], id("marker"), "{marker}");
+        f.gate.release.notify_one();
+        for label in ["models", "open"] {
+            let reply = next_socket_reply(&mut wire.socket).await;
+            assert_eq!(reply["id"], id(label), "{reply}");
+            assert!(reply.get("error").is_none(), "{reply}");
+        }
+        wire.stop.send(true).unwrap();
+        wire.completion.await.unwrap().unwrap();
+        wire.server.abort_and_join().await;
+    })
+    .await
+    .expect("the fallback must keep subscriptions behind discovery");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn cold_cli_seed_cannot_delay_history_or_restore_its_workspace() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+    let f = Fixture::new().await;
+    let cold = f
+        .processor
+        .workspace_manager
+        .create_workspace("cold_cli", Some("Test"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (mut wire, _block, _entered) = OutboundSocket::new(&f, false).await;
+        wire.start_writer.send(()).unwrap();
+        // An unseeded workspace has to take this lock to load its first CLI snapshot.
+        let seed = f.processor.gateway_settings_update_lock.lock().await;
+        for frame in [
+            rpc(
+                "cold-cli",
+                methods::CLI_RUNTIME_LIST,
+                json!({"workspace_id":cold.id}),
+            ),
+            rpc("open", methods::THREAD_OPEN, json!({"thread_id": THREAD})),
+            rpc(
+                "newest",
+                methods::THREAD_TIMELINE_PAGE,
+                json!({"threadId":THREAD,"anchor":{"kind":"newest"},"limit":12}),
+            ),
+        ] {
+            wire.socket
+                .send(ClientMessage::Text(frame.into()))
+                .await
+                .unwrap();
+        }
+        for label in ["open", "newest"] {
+            let reply = next_socket_reply(&mut wire.socket).await;
+            assert_eq!(reply["id"], id(label), "{reply}");
+            assert!(reply.get("error").is_none(), "{reply}");
+        }
+        assert_eq!(
+            f.processor
+                .session_manager
+                .connection_workspace_id(wire.connection)
+                .await
+                .as_deref(),
+            Some(f.workspace.as_str())
+        );
+        drop(seed);
+        let reply = next_socket_reply(&mut wire.socket).await;
+        assert_eq!(reply["id"], id("cold-cli"), "{reply}");
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert_eq!(
+            f.processor
+                .session_manager
+                .connection_workspace_id(wire.connection)
+                .await
+                .as_deref(),
+            Some(f.workspace.as_str())
+        );
+        wire.stop.send(true).unwrap();
+        wire.completion.await.unwrap().unwrap();
+        wire.server.abort_and_join().await;
+    })
+    .await
+    .expect("subscription must only wait for ordered CLI workspace selection");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn saturated_catalog_preserves_subscriptions_and_revocation_cancels_pending_reads() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+    let f = Fixture::new().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (mut wire, _block, _entered) = OutboundSocket::new(&f, false).await;
+        wire.start_writer.send(()).unwrap();
+        let limit = crate::message::catalog_reads::MAX_OUTSTANDING;
+        for n in 0..=limit {
+            wire.socket
+                .send(ClientMessage::Text(
+                    rpc(
+                        &format!("cat{n:03}"),
+                        methods::PROVIDER_MODELS_LIST,
+                        json!({"workspace_id":f.workspace, "provider":"openai"}),
+                    )
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        }
+        f.gate.entered.notified().await;
+        let busy = next_socket_reply(&mut wire.socket).await;
+        assert_eq!(busy["id"], id(&format!("cat{limit:03}")));
+        assert_eq!(busy["error"]["message"], "catalog.busy");
+        wire.socket
+            .send(ClientMessage::Text(
+                rpc(
+                    "fresh-open",
+                    methods::THREAD_OPEN,
+                    json!({"thread_id":THREAD}),
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let opened = next_socket_reply(&mut wire.socket).await;
+        assert_eq!(opened["id"], id("fresh-open"));
+        assert!(opened.get("error").is_none(), "{opened}");
+        f.processor
+            .session_manager
+            .disconnect_session(
+                &authenticated_test_superuser().session_id,
+                pioneer_protocol::AuthSessionTerminationReason::SessionRevoked,
+            )
+            .await;
+        wire.completion.await.unwrap().unwrap();
+        assert!(f.gate.exited.notified().now_or_never().is_some());
+        assert!(
+            f.processor
+                .session_manager
+                .connection_principal(wire.connection)
+                .await
+                .is_err()
+        );
+        wire.server.abort_and_join().await;
+    })
+    .await
+    .expect("saturated catalog must not hold the socket open on revoke");
 }
 
 #[pioneer_postgres_test::postgres_test]

@@ -5707,6 +5707,7 @@ stderr_ring_lines = 73
             keepawake,
             telemetry: Default::default(),
             thread: GatewayThreadConfig {
+                parallel_catalog_reads: pioneer_config::default_parallel_catalog_reads(),
                 recent_window_hours: pioneer_config::default_recent_window_hours(),
                 default_model: Some("gpt-5.4".to_owned()),
                 default_model_provider: Some("openai".to_owned()),
