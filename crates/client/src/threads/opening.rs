@@ -1,6 +1,7 @@
 //! Passive evidence attached to the existing single navigation/open-intent owner.
 //! Tickets identify observations only; business fences remain authoritative.
 use super::*;
+pub use pioneer_observability::opening::desktop_action;
 use pioneer_observability::{
     live::WaitKind,
     opening::{Consent, Fact, Measure, Phase, Result as ObservedResult},
@@ -77,6 +78,12 @@ pub struct OpeningEvidence {
     pub content_structure_observed: Option<(u64, u64)>,
 }
 struct Episode {
+    started: std::time::Instant,
+    cached_history: bool,
+    rendered: bool,
+    frame: bool,
+    input_ready: bool,
+    send_ready: bool,
     token: Arc<()>,
     retired: bool,
     admitted: bool,
@@ -104,10 +111,18 @@ struct Episode {
 pub(crate) struct Handle(Arc<Mutex<Episode>>);
 impl Handle {
     fn start(source: Fact) -> Self {
+        let started = std::time::Instant::now();
         let measure = Measure::start(Phase::Intent, &Correlation::capture(), &[]);
+        let started = measure.action_start(started);
         measure.fact(source);
         measure.fact(Fact::PresentationUnknown);
         Self(Arc::new(Mutex::new(Episode {
+            started,
+            cached_history: false,
+            rendered: false,
+            frame: false,
+            input_ready: false,
+            send_ready: false,
             token: Arc::new(()),
             retired: false,
             admitted: false,
@@ -345,6 +360,7 @@ impl ThreadRegistry {
                     Fact::HistoryNonempty
                 });
             }
+            episode.cached_history = true;
             episode.initial_history = Some(history);
             if let Some(mut wait) = episode.history.take() {
                 wait.finish(ObservedResult::Confirmed);
@@ -1217,6 +1233,22 @@ impl ClientCore {
             {
                 episode.content_structure = None;
                 episode.native = Some(native_state);
+                if matches!(
+                    native_state,
+                    ComposerReadiness::Ready | ComposerReadiness::VoiceDisabled
+                ) && matches!(
+                    state,
+                    ComposerReadiness::Ready | ComposerReadiness::VoiceDisabled
+                ) && !episode.send_ready
+                {
+                    episode.send_ready = true;
+                    pioneer_observability::opening::presented(
+                        &episode.correlation,
+                        pioneer_observability::opening::Timing::ComposerReady,
+                        episode.started.elapsed(),
+                        episode.cached_history,
+                    );
+                }
                 episode.native_revision = Some(applied.revision());
                 if let Some(mut wait) = episode.native_wait.take() {
                     wait.milestone(Fact::NativeApplied);
@@ -1232,5 +1264,97 @@ impl ClientCore {
 impl std::fmt::Debug for Handle {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("OpeningHandle")
+    }
+}
+
+impl ClientCore {
+    /// Passive UI evidence. Never waits for provider discovery or requests data.
+    /// The ticket prevents a frame from a previous visit satisfying a new opening.
+    pub fn observe_opening_render(
+        &self,
+        id: &str,
+        content: Option<(u64, u64, bool)>,
+        frame: Option<&OpeningTicket>,
+    ) -> Option<OpeningTicket> {
+        use pioneer_observability::opening::{Timing, presented};
+        if !pioneer_observability::telemetry_enabled() {
+            return None;
+        }
+        let transport = crate::core::HistoryAuthority::capture(self);
+        let identity = self
+            .identity_authorization
+            .lock()
+            .expect("identity owner poisoned");
+        let registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        let owner = registry.opening.as_ref().filter(|owner| {
+            owner.target.as_deref() == Some(id)
+                && owner.navigation == Some(registry.navigation_revision)
+                && registry.navigation.active_thread_id() == Some(id)
+                && owner.auth == transport.observation_scope().0
+                && identity.history_ticket_matches(owner.auth.0)
+                && owner.authority == identity.authorization_epoch()
+        })?;
+        let (_guard, current) = transport.lock_transport();
+        if !current || self.is_stopped() {
+            return None;
+        }
+        let mut episode = owner.handle.0.lock().expect("opening observation poisoned");
+        if episode.retired || !episode.consent.current() {
+            return None;
+        }
+        let (stage, cached) = if let Some((generation, revision, empty)) = content {
+            if episode.frame
+                || owner.generation != Some(generation)
+                || (empty && episode.initial_history != Some(InitialHistory::Empty))
+                || !self.opening_content_current(id, generation, revision)
+            {
+                return None;
+            }
+            let cached = episode.cached_history || episode.initial_history.is_none();
+            if let Some(ticket) = frame {
+                if !Arc::ptr_eq(&ticket.token, &episode.token) || !episode.rendered {
+                    return None;
+                }
+                episode.frame = true;
+                (
+                    if empty {
+                        Timing::FirstEmpty
+                    } else {
+                        Timing::FirstRows
+                    },
+                    cached,
+                )
+            } else {
+                if !episode.rendered {
+                    episode.rendered = true;
+                    presented(
+                        &episode.correlation,
+                        Timing::Structure,
+                        episode.started.elapsed(),
+                        cached,
+                    );
+                }
+                return Some(OpeningTicket {
+                    token: episode.token.clone(),
+                    correlation: episode.correlation.clone(),
+                });
+            }
+        } else {
+            if episode.input_ready || frame.is_some() {
+                return None;
+            }
+            episode.input_ready = true;
+            (Timing::InputReady, episode.cached_history)
+        };
+        presented(
+            &episode.correlation,
+            stage,
+            episode.started.elapsed(),
+            cached,
+        );
+        None
     }
 }

@@ -20,6 +20,45 @@ pub(crate) fn init(meter: &opentelemetry::metrics::Meter) {
     let _ = DURATION.set(meter.f64_histogram("pioneer.scenario.boundary.duration").with_unit("ms").with_description("Completed observation boundaries by outcome; RPC Confirmed means reply only, not episode readiness; unfinished boundaries remain in existing work live state").build());
 }
 
+/// Shared request boundaries belong to exactly one recorder. Turn startup
+/// owns its scoped work, including nested calls. Other RPCs can contribute
+/// to the current opening only while its request future is being polled.
+#[must_use]
+pub enum RequestStageGuard {
+    Turn(crate::turn_startup::StageGuard),
+    Opening(crate::opening::Segment),
+}
+
+impl RequestStageGuard {
+    fn start(turn: crate::turn_startup::Stage, opening: crate::opening::Timing) -> Self {
+        match crate::turn_startup::current_key() {
+            Some(key) => Self::Turn(crate::turn_startup::stage(&key, turn)),
+            None => Self::Opening(crate::opening::segment(opening)),
+        }
+    }
+
+    pub fn authorization() -> Self {
+        Self::start(
+            crate::turn_startup::Stage::Admission,
+            crate::opening::Timing::Admission,
+        )
+    }
+
+    pub fn db_admission() -> Self {
+        Self::start(
+            crate::turn_startup::Stage::DbAdmission,
+            crate::opening::Timing::DbAdmission,
+        )
+    }
+
+    pub fn db_execute() -> Self {
+        Self::start(
+            crate::turn_startup::Stage::DbExecute,
+            crate::opening::Timing::DbExecute,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Scenario {
     Opening,
@@ -32,6 +71,10 @@ pub enum Scenario {
 pub enum Boundary {
     Episode,
     Attempt,
+    RpcStart,
+    GatewayRpcStart,
+    RpcAuxiliary,
+    GatewayRpcAuxiliary,
     RpcOpen,
     RpcTimelinePage,
     GatewayRpcOpen,
@@ -183,15 +226,15 @@ impl Observation {
     pub fn start_client_rpc(method: &str) -> Option<Self> {
         let boundary = rpc_boundary(method)?;
         let scenario = match boundary {
-            Boundary::RpcOpen | Boundary::RpcTimelinePage => Scenario::Opening,
+            Boundary::RpcOpen
+            | Boundary::RpcTimelinePage
+            | Boundary::RpcStart
+            | Boundary::RpcAuxiliary => Scenario::Opening,
             _ => Scenario::App,
         };
-        Some(Self::start(
-            scenario,
-            boundary,
-            &Correlation::capture(),
-            &[],
-        ))
+        let observation = Self::start(scenario, boundary, &Correlation::capture(), &[]);
+        observation.opening_method(method);
+        Some(observation)
     }
 
     pub fn start(
@@ -277,12 +320,26 @@ impl Observation {
         }
         let context =
             Context::new().with_span(state.tracer.build_with_context(builder, &parent_context));
+        if matches!(scenario, Scenario::Opening) {
+            for (index, link) in links.iter().take(4).enumerate() {
+                let linked = link.context();
+                let sc = linked.span().span_context().clone();
+                if sc.is_valid() {
+                    context.span().set_attribute(KeyValue::new(
+                        format!("opening.link.{index}"),
+                        format!("{}/{}", sc.trace_id(), sc.span_id()),
+                    ));
+                }
+            }
+        }
         result.correlation = Correlation::from_span(context.span().span_context().clone(), epoch);
         result.span = Some(context);
         result
     }
     pub fn accept_rpc(method: &str, parent: &Correlation, ingress: Ingress) -> Option<Self> {
         let (scenario, boundary) = match rpc_boundary(method)? {
+            Boundary::RpcStart => (Scenario::Opening, Boundary::GatewayRpcStart),
+            Boundary::RpcAuxiliary => (Scenario::Opening, Boundary::GatewayRpcAuxiliary),
             Boundary::RpcOpen => (Scenario::Opening, Boundary::GatewayRpcOpen),
             Boundary::RpcTimelinePage => (Scenario::Opening, Boundary::GatewayRpcTimelinePage),
             boundary => (Scenario::App, boundary),
@@ -299,6 +356,7 @@ impl Observation {
             }
         }
         let observation = Self::start(scenario, boundary, parent, &[]);
+        observation.opening_method(method);
         if let Some(span) = &observation.span {
             span.span()
                 .set_attribute(KeyValue::new("rpc.ingress", format!("{ingress:?}")));
@@ -338,6 +396,29 @@ impl Observation {
             if let Some(span) = &self.span {
                 span.span().set_attribute(KeyValue::new(key, value));
             }
+        }
+    }
+    pub fn opening_method(&self, method: &str) {
+        if matches!(self.scenario, Scenario::Opening) {
+            self.annotate("opening.method", crate::opening::method_label(method));
+        }
+    }
+    pub fn opening_elapsed(&self, stage: crate::opening::Timing) {
+        self.opening_timing(stage, self.started.elapsed());
+    }
+    pub fn opening_timing(&self, stage: crate::opening::Timing, duration: std::time::Duration) {
+        if matches!(self.scenario, Scenario::Opening)
+            && self.span.is_some()
+            && self.correlation.is_current()
+        {
+            let ms = duration.as_secs_f64() * 1000.;
+            self.attribute(stage.key(), ms);
+            crate::opening::record_timing(stage, ms);
+        }
+    }
+    pub fn opening_connection(&self, generation: u64) {
+        if matches!(self.scenario, Scenario::Opening) {
+            self.attribute("opening.connection", generation as i64);
         }
     }
     pub fn correlation(&self) -> Correlation {
@@ -382,8 +463,10 @@ impl Drop for Observation {
 
 pub fn rpc_boundary(method: &str) -> Option<Boundary> {
     match method {
+        "thread/start" => Some(Boundary::RpcStart),
         "thread/open" => Some(Boundary::RpcOpen),
         "thread/timeline/page" => Some(Boundary::RpcTimelinePage),
+        method if crate::opening::method_label(method) != "other" => Some(Boundary::RpcAuxiliary),
         "apps/preview" => Some(Boundary::AppPreviewRpc),
         "apps/install" => Some(Boundary::AppInstallRpc),
         "apps/set_enabled" => Some(Boundary::AppSetEnabledRpc),
@@ -824,6 +907,16 @@ mod tests {
                 json!({"thread_id":"business", "_pioneer_telemetry":{"future":true}})
             );
             crate::turn_startup::accept_params("thread/open", &mut params);
+            assert_eq!(params, json!({"thread_id":"business"}));
+        }
+        for method in [
+            "thread/start",
+            "thread/timeline/page",
+            "cli_runtime/list_models",
+            "provider/models/list",
+        ] {
+            let mut params = json!({"thread_id":"business","_pioneer_correlation":wire.clone()});
+            assert_eq!(accept_params(method, &mut params).1, Ingress::Remote);
             assert_eq!(params, json!({"thread_id":"business"}));
         }
         let mut params = json!({"turn_id":"unrelated", "_pioneer_correlation":wire});

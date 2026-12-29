@@ -20,6 +20,7 @@ enum MobileReportKind {
 struct ClientMobileStartupRecordRequest {
     #[serde(default)]
     kind: MobileReportKind,
+    opening: Option<pioneer_observability::opening::MobileDetail>,
     enabled: bool,
     metrics_endpoint: String,
     traces_endpoint: String,
@@ -109,6 +110,13 @@ pub(crate) fn record_mobile_startup(
         });
     }
 
+    if request
+        .opening
+        .as_ref()
+        .is_some_and(|detail| request.kind != MobileReportKind::ThreadOpen || !detail.valid())
+    {
+        return Err("invalid thread opening timings".into());
+    }
     let duration = duration_from_millis(request.duration_ms, "duration_ms")?;
     let outcome = MobileStartupOutcome::parse(request.outcome.as_str())
         .ok_or_else(|| "invalid mobile startup outcome".to_owned())?;
@@ -169,7 +177,9 @@ pub(crate) fn record_mobile_startup(
     };
     match request.kind {
         MobileReportKind::AppStartup => pioneer_observability::record_mobile_startup(report),
-        MobileReportKind::ThreadOpen => pioneer_observability::record_mobile_thread_open(report),
+        MobileReportKind::ThreadOpen => {
+            pioneer_observability::record_mobile_thread_open_detailed(report, request.opening)
+        }
     }
     // The mobile app may move to the background before the periodic metrics
     // interval elapses. Flush this single lifecycle sample immediately, but
@@ -193,6 +203,16 @@ fn duration_from_millis(value: f64, field: &str) -> Result<Duration, String> {
         return Err(format!("{field} is outside the supported startup range"));
     }
     Ok(Duration::from_secs_f64(value / 1_000.0))
+}
+
+// Optional observation data lives only on the bridge envelope. The typed domain
+// DTO, gateway payload, and dispatch result remain unchanged.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpeningEnvelope<T> {
+    pub opening_key: Option<u64>,
+    #[serde(flatten)]
+    pub request: T,
 }
 
 #[cfg(test)]
@@ -244,6 +264,21 @@ mod tests {
         opening["kind"] = "unknown".into();
         assert!(
             serde_json::from_value::<super::ClientMobileStartupRecordRequest>(opening).is_err()
+        );
+    }
+
+    #[test]
+    fn observation_metadata_is_optional_and_stays_out_of_business_dtos() {
+        type Open = super::OpeningEnvelope<crate::active_thread::ClientActiveThreadOpenByIdRequest>;
+        let plain: Open = serde_json::from_value(serde_json::json!({"thread_id":"t"})).unwrap();
+        let tagged: Open =
+            serde_json::from_value(serde_json::json!({"thread_id":"t", "opening_key":12})).unwrap();
+        assert_eq!(plain.opening_key, None);
+        assert_eq!(tagged.opening_key, Some(12));
+        assert_eq!(plain.request, tagged.request);
+        assert!(
+            serde_json::from_value::<Open>(serde_json::json!({"thread_id":"t", "unknown":12}))
+                .is_err()
         );
     }
 

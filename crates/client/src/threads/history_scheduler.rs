@@ -182,6 +182,18 @@ impl ThreadControllerSender {
             self.shared.ready.notify_one();
             return Ok(());
         }
+        if matches!(&value, ThreadControllerRequest::Semantic(_))
+            && pioneer_observability::telemetry_enabled()
+        {
+            value.observe_history_scheduler(
+                pending.jobs.len(),
+                pending.active.len(),
+                pending
+                    .jobs
+                    .iter()
+                    .any(|job| matches!(&job.value, ThreadControllerRequest::Binding { .. })),
+            );
+        }
         let item = WorkItem::new(
             value,
             Boundary::StdThread,

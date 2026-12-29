@@ -547,6 +547,12 @@ pub fn record_mobile_startup(report: MobileStartupReport) {
 /// A navigation-to-composer measurement, independent of app and turn startup.
 /// Reuses the bounded mobile report and process-wide consent-gated exporter.
 pub fn record_mobile_thread_open(report: MobileStartupReport) {
+    record_mobile_thread_open_detailed(report, None);
+}
+pub fn record_mobile_thread_open_detailed(
+    report: MobileStartupReport,
+    detail: Option<crate::opening::MobileDetail>,
+) {
     let (enabled, generation) = super::telemetry_consent_snapshot();
     if !super::telemetry_sample_allowed(enabled.then_some(generation)) {
         return;
@@ -567,6 +573,32 @@ pub fn record_mobile_thread_open(report: MobileStartupReport) {
             .with_start_time(report.started_at)
             .with_attributes(attributes),
     );
+    if let Some(detail) = detail.filter(|d| d.valid()) {
+        span.set_attribute(KeyValue::new("opening.attempt", detail.key as i64));
+        span.set_attribute(KeyValue::new(
+            "opening.origin",
+            format!("{:?}", detail.origin),
+        ));
+        if let Some(surface) = detail.surface {
+            span.set_attribute(KeyValue::new("opening.surface", format!("{surface:?}")));
+        }
+        if let Some(mode) = detail.mode {
+            span.set_attribute(KeyValue::new("opening.mode", format!("{mode:?}")));
+        }
+        if let Some(cached) = detail.cached {
+            span.set_attribute(KeyValue::new("opening.cached", cached));
+        }
+        span.set_attribute(KeyValue::new(
+            "opening.frame_observed",
+            detail.timings.contains_key("first_empty") || detail.timings.contains_key("first_rows"),
+        ));
+        for (name, ms) in detail.timings {
+            if let Some(stage) = crate::opening::MobileDetail::stage(&name) {
+                span.set_attribute(KeyValue::new(stage.key(), ms));
+                crate::opening::record_timing(stage, ms);
+            }
+        }
+    }
     span.set_status(match report.outcome {
         MobileStartupOutcome::Cancelled => Status::Unset,
         MobileStartupOutcome::Degraded => Status::error("thread screen did not become ready"),

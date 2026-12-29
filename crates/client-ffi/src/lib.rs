@@ -270,12 +270,37 @@ impl ClientFfiRuntime {
         input_json: &str,
     ) -> Result<client_binding::ClientTransitionDto, String> {
         self.require_initialized().map_err(|error| error.message)?;
-        let request = serde_json::from_str::<client_binding::ClientIntentDispatchDto>(input_json)
-            .map_err(|_| "invalid Client intent request".to_owned())?;
+        // Preserve the ordinary dispatch decoder and its allocation profile.
+        // Only navigation and opening a notification can carry a local correlation.
+        let (request, key) = match serde_json::from_str::<client_binding::ClientIntentDispatchDto>(
+            input_json,
+        ) {
+            Ok(request) => (request, None),
+            Err(_) => {
+                let tagged = serde_json::from_str::<
+                    telemetry::OpeningEnvelope<client_binding::ClientIntentDispatchDto>,
+                >(input_json)
+                .map_err(|_| "invalid Client intent request".to_owned())?;
+                if tagged.opening_key.is_none()
+                        || !matches!(
+                            &tagged.request.intent,
+                            pioneer_client::core::ClientIntent::Navigation { .. }
+                            | pioneer_client::core::ClientIntent::TaskNotification {
+                                intent: pioneer_client::tasks::notifications::TaskNotificationIntent::Open { .. }
+                            }
+                        )
+                    {
+                        return Err("invalid Client intent request".to_owned());
+                    }
+                (tagged.request, tagged.opening_key)
+            }
+        };
         client_binding::validate_schema_version(request.schema_version)?;
-        let receipt = client_binding::IntentReceipt::from(&request.intent);
-        let transition = self.core.dispatch(request.intent);
-        Ok(client_binding::intent_transition_dto(receipt, transition))
+        pioneer_observability::opening::mobile_bridge(key, || {
+            let receipt = client_binding::IntentReceipt::from(&request.intent);
+            let transition = self.core.dispatch(request.intent);
+            Ok(client_binding::intent_transition_dto(receipt, transition))
+        })
     }
 
     fn observe_client_scope(&self, scope: ClientScope) -> Result<(), String> {
@@ -1239,25 +1264,52 @@ impl ClientFfiRuntime {
     }
 
     fn active_thread_open(&self, input_json: &str) -> Result<(), String> {
-        let request = serde_json::from_str::<ClientActiveThreadOpenRequest>(input_json)
-            .map_err(|_| "invalid active thread open request".to_owned())?;
+        let telemetry::OpeningEnvelope {
+            opening_key,
+            request,
+        } = serde_json::from_str::<telemetry::OpeningEnvelope<ClientActiveThreadOpenRequest>>(
+            input_json,
+        )
+        .map_err(|_| "invalid active thread open request".to_owned())?;
 
-        active_thread::open_thread(&self.core, request).map_err(|error| format!("{error:#}"))
+        pioneer_observability::opening::mobile_bridge(opening_key, || {
+            active_thread::open_thread(&self.core, request)
+        })
+        .map_err(|error| format!("{error:#}"))
     }
 
     fn active_thread_open_by_id(&self, input_json: &str) -> Result<(), String> {
-        let request = serde_json::from_str::<ClientActiveThreadOpenByIdRequest>(input_json)
-            .map_err(|_| "invalid active thread open by id request".to_owned())?;
+        let telemetry::OpeningEnvelope {
+            opening_key,
+            request,
+        } = serde_json::from_str::<telemetry::OpeningEnvelope<ClientActiveThreadOpenByIdRequest>>(
+            input_json,
+        )
+        .map_err(|_| "invalid active thread open by id request".to_owned())?;
 
-        active_thread::open_thread_by_id(&self.core, request).map_err(|error| format!("{error:#}"))
+        pioneer_observability::opening::mobile_bridge(opening_key, || {
+            active_thread::open_thread_by_id(&self.core, request)
+        })
+        .map_err(|error| format!("{error:#}"))
     }
 
     fn active_thread_open_or_create_new(&self, input_json: &str) -> Result<String, String> {
-        let request = serde_json::from_str::<ClientEnsureWorkspaceDraftRequest>(input_json)
-            .map_err(|_| "invalid active thread new request".to_owned())?;
+        let telemetry::OpeningEnvelope {
+            opening_key,
+            request,
+        } = serde_json::from_str::<telemetry::OpeningEnvelope<ClientEnsureWorkspaceDraftRequest>>(
+            input_json,
+        )
+        .map_err(|_| "invalid active thread new request".to_owned())?;
 
-        active_thread::open_or_create_new_thread(&self.core, self.core.transport_runtime(), request)
-            .map_err(|error| format!("{error:#}"))
+        pioneer_observability::opening::mobile_bridge(opening_key, || {
+            active_thread::open_or_create_new_thread(
+                &self.core,
+                self.core.transport_runtime(),
+                request,
+            )
+        })
+        .map_err(|error| format!("{error:#}"))
     }
 
     fn active_thread_send_text(

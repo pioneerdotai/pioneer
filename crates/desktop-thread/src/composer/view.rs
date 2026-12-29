@@ -230,6 +230,17 @@ impl ComposerView {
             self.voice.read(cx).desktop_voice_entry_availability()
         };
         let composer_busy = self.composer_upload_in_progress() || self.message_mutation_pending();
+        if !desktop_voice_hold_ui_active
+            && !desktop_voice_context_locked
+            && !composer_busy
+            && self
+                .composer_input
+                .as_ref()
+                .is_some_and(|input| self.composer_editor_draft == Some(input.draft_id()))
+        {
+            self.client
+                .observe_opening_render(&self.thread_id, None, None);
+        }
         let composer_primary_action =
             resolve_desktop_composer_primary_action(DesktopComposerPrimaryActionInput {
                 voice_hold_ui_active: desktop_voice_hold_ui_active,

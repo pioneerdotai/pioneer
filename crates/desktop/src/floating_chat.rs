@@ -607,6 +607,7 @@ impl FloatingChat {
     }
 
     fn select_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let _opening_action = pioneer_client::threads::opening::desktop_action();
         let Some(workspace) = self.workspace.as_deref() else {
             return;
         };

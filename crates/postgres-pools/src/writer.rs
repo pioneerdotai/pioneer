@@ -4,6 +4,7 @@ use crate::query_scope::{
 use async_trait::async_trait;
 use futures_util::Stream;
 use pioneer_observability::query_cpu::{self, QueryScope};
+use pioneer_observability::scenario::RequestStageGuard;
 use sea_orm::{
     AccessMode, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
     ExecResult, IsolationLevel, QueryResult, QueryStream, RuntimeErr, Statement, StreamTrait,
@@ -733,9 +734,7 @@ impl PostgresWriteExecutor {
     }
 
     async fn acquire(&self, class: PostgresWriteClass) -> PostgresWritePermit {
-        let _startup_wait = pioneer_observability::turn_startup::current_stage(
-            pioneer_observability::turn_startup::Stage::DbAdmission,
-        );
+        let _db_admission = RequestStageGuard::db_admission();
         let (receiver, mut registration) = self.admission.enqueue(class);
         let reservation = receiver
             .await
@@ -770,9 +769,7 @@ impl ConnectionTrait for PostgresWriteConnection {
         {
             pause.await;
         }
-        let _startup_execute = pioneer_observability::turn_startup::current_stage(
-            pioneer_observability::turn_startup::Stage::DbExecute,
-        );
+        let _db_execute = RequestStageGuard::db_execute();
         query_cpu::observe(self.executor.connection.execute_raw(statement))
             .in_pool(writer_pool_context(permit.class()))
             .await
@@ -780,9 +777,7 @@ impl ConnectionTrait for PostgresWriteConnection {
 
     async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
         let permit = self.executor.acquire(self.class).await;
-        let _startup_execute = pioneer_observability::turn_startup::current_stage(
-            pioneer_observability::turn_startup::Stage::DbExecute,
-        );
+        let _db_execute = RequestStageGuard::db_execute();
         query_cpu::observe(self.executor.connection.execute_unprepared(sql))
             .in_pool(writer_pool_context(permit.class()))
             .await
@@ -790,9 +785,7 @@ impl ConnectionTrait for PostgresWriteConnection {
 
     async fn query_one_raw(&self, statement: Statement) -> Result<Option<QueryResult>, DbErr> {
         let permit = self.executor.acquire(self.class).await;
-        let _startup_execute = pioneer_observability::turn_startup::current_stage(
-            pioneer_observability::turn_startup::Stage::DbExecute,
-        );
+        let _db_execute = RequestStageGuard::db_execute();
         query_cpu::observe(self.executor.connection.query_one_raw(statement))
             .in_pool(writer_pool_context(permit.class()))
             .await
@@ -800,9 +793,7 @@ impl ConnectionTrait for PostgresWriteConnection {
 
     async fn query_all_raw(&self, statement: Statement) -> Result<Vec<QueryResult>, DbErr> {
         let permit = self.executor.acquire(self.class).await;
-        let _startup_execute = pioneer_observability::turn_startup::current_stage(
-            pioneer_observability::turn_startup::Stage::DbExecute,
-        );
+        let _db_execute = RequestStageGuard::db_execute();
         query_cpu::observe(self.executor.connection.query_all_raw(statement))
             .in_pool(writer_pool_context(permit.class()))
             .await
@@ -890,9 +881,7 @@ impl StreamTrait for PostgresWriteConnection {
     ) -> Pin<Box<dyn Future<Output = Result<Self::Stream<'a>, DbErr>> + 'a + Send>> {
         Box::pin(async move {
             let permit = self.executor.acquire(self.class).await;
-            let _startup_execute = pioneer_observability::turn_startup::current_stage(
-                pioneer_observability::turn_startup::Stage::DbExecute,
-            );
+            let _db_execute = RequestStageGuard::db_execute();
             let effective_class = permit.class();
             let stream = open_stream(self.executor.connection.stream_raw(statement))
                 .in_pool(writer_pool_context(effective_class))
@@ -1105,9 +1094,7 @@ impl TransactionTrait for PostgresWriteConnection {
 
     async fn begin(&self) -> Result<Self::Transaction, DbErr> {
         let permit = self.executor.acquire(self.class).await;
-        let _startup_execute = pioneer_observability::turn_startup::current_stage(
-            pioneer_observability::turn_startup::Stage::DbExecute,
-        );
+        let _db_execute = RequestStageGuard::db_execute();
         let effective_class = permit.class();
         let transaction = observe_control(self.executor.connection.begin(), "begin")
             .in_pool(writer_pool_context(effective_class))
@@ -1121,9 +1108,7 @@ impl TransactionTrait for PostgresWriteConnection {
         access_mode: Option<AccessMode>,
     ) -> Result<Self::Transaction, DbErr> {
         let permit = self.executor.acquire(self.class).await;
-        let _startup_execute = pioneer_observability::turn_startup::current_stage(
-            pioneer_observability::turn_startup::Stage::DbExecute,
-        );
+        let _db_execute = RequestStageGuard::db_execute();
         let effective_class = permit.class();
         let transaction = observe_control(
             self.executor
@@ -1141,9 +1126,7 @@ impl TransactionTrait for PostgresWriteConnection {
         options: TransactionOptions,
     ) -> Result<Self::Transaction, DbErr> {
         let permit = self.executor.acquire(self.class).await;
-        let _startup_execute = pioneer_observability::turn_startup::current_stage(
-            pioneer_observability::turn_startup::Stage::DbExecute,
-        );
+        let _db_execute = RequestStageGuard::db_execute();
         let effective_class = permit.class();
         let transaction = observe_control(
             self.executor.connection.begin_with_options(options),

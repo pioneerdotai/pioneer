@@ -13,6 +13,7 @@ use pioneer_crud::{
     WORK_VISIBILITY_VISIBLE, approval_block_id,
 };
 use pioneer_entity::{thread_timeline_block, turn_work_item_projection, turn_work_projection};
+use pioneer_observability::opening::{Timing as OpeningTiming, segment as opening_segment};
 use pioneer_protocol::{
     CLIRuntimePendingRequest, CLIRuntimePendingRequestStatus, CLIRuntimeRequestKind,
     ThreadReadParams, ThreadTimelinePageParams, ThreadTimelinePageResponse, TimelineBlock,
@@ -695,11 +696,11 @@ impl MessageProcessor {
             blocks,
             page: page_info,
         };
+        self.foreground_starts
+            .before_opening_snapshot(&response_payload.thread_id)
+            .await;
         let response_encode_stage =
             trace.stage(pioneer_observability::GatewayOperationStage::ThreadTimelineResponseEncode);
-        self.foreground_starts
-            .before_thread_snapshot(&response_payload.thread_id)
-            .await;
         let response = match JsonRpcResponse::from_result(request_id, &response_payload) {
             Ok(response) => {
                 response_encode_stage.succeed();
@@ -1627,7 +1628,10 @@ impl MessageProcessor {
         rows: Vec<thread_timeline_block::Model>,
         approval_scope: Option<&ThreadTimelineApprovalScope>,
     ) -> Result<Vec<TimelineBlock>> {
-        let user_messages = self.user_message_timeline_batch(rows.as_slice()).await?;
+        let user_messages = {
+            let _s = opening_segment(OpeningTiming::Users);
+            self.user_message_timeline_batch(rows.as_slice()).await?
+        };
         let action_targets = rows
             .iter()
             .filter_map(|row| match row.block_kind.as_str() {
@@ -1642,14 +1646,18 @@ impl MessageProcessor {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        let actions_timer = opening_segment(OpeningTiming::Actions);
         let action_timeline = pioneer_crud::load_agent_action_timeline_projections_for_targets(
             &self.crud_store.database_connection(),
             action_targets.as_slice(),
         )
         .await?;
-        let assistant_messages = self
-            .assistant_message_timeline_batch(rows.as_slice())
-            .await?;
+        drop(actions_timer);
+        let assistant_messages = {
+            let _s = opening_segment(OpeningTiming::Assistants);
+            self.assistant_message_timeline_batch(rows.as_slice())
+                .await?
+        };
         let mut blocks = Vec::with_capacity(rows.len());
         for row in rows {
             let target_key = match row.block_kind.as_str() {
@@ -1938,6 +1946,7 @@ impl MessageProcessor {
         turns: &HashMap<String, Turn>,
         turn_ids: &[String],
     ) -> Result<HashMap<String, pioneer_protocol::TurnAuthorSnapshot>> {
+        let _s = opening_segment(OpeningTiming::Authors);
         let database = self.crud_store.database_connection();
         let responses =
             pioneer_crud::load_agent_turn_responses_for_turns(&database, turn_ids).await?;
@@ -2114,6 +2123,12 @@ impl MessageProcessor {
         assistant_messages: &AssistantMessageTimelineBatch,
         action_projection: Option<&pioneer_crud::AgentActionTimelineProjection>,
     ) -> Result<Option<TimelineBlock>> {
+        let _row_timer = match row.block_kind.as_str() {
+            BLOCK_KIND_TURN_WORK => Some(opening_segment(OpeningTiming::WorkSummary)),
+            BLOCK_KIND_DETACHED_TASK_RUN => Some(opening_segment(OpeningTiming::TaskRow)),
+            BLOCK_KIND_APPROVAL => Some(opening_segment(OpeningTiming::Approvals)),
+            _ => None,
+        };
         let kind = match row.block_kind.as_str() {
             BLOCK_KIND_USER_MESSAGE => user_message_timeline_block_kind(
                 &row,
@@ -2391,6 +2406,7 @@ impl MessageProcessor {
         blocks: &mut [TimelineBlock],
     ) -> Result<()> {
         use crate::authorization::{AuthorizationResolver, AuthorizationService, ResourceAction};
+        let _s = opening_segment(OpeningTiming::RetryNotices);
         let source_turns = blocks
             .iter()
             .filter_map(|block| match &block.kind {
@@ -2595,10 +2611,12 @@ impl MessageProcessor {
         };
 
         let visible_work_count = projection.visible_work_count.max(0) as u64;
-        let agent_work_graph = self
-            .crud_store
-            .get_agent_work_graph_projection_for_turn(projection.turn_id.as_str())
-            .await?;
+        let agent_work_graph = {
+            let _s = opening_segment(OpeningTiming::WorkGraph);
+            self.crud_store
+                .get_agent_work_graph_projection_for_turn(projection.turn_id.as_str())
+                .await?
+        };
         Ok(TurnWorkBlock {
             html_publications: Vec::new(),
             turn_id: projection.turn_id,

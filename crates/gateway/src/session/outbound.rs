@@ -71,6 +71,7 @@ impl Drop for Reservation {
     }
 }
 pub(crate) struct OutboundEnvelope {
+    pub(crate) opening: Option<pioneer_observability::opening::Reply>,
     pub(crate) item: WorkItem<Message>,
     pub(crate) reservation: Reservation,
     pub(crate) observation: pioneer_observability::updates::StageObservation,
@@ -448,6 +449,11 @@ impl SessionOutbound {
             pioneer_observability::updates::Stage::QueuedSocketWrite,
         );
         permit.send(OutboundEnvelope {
+            opening: if class == AdmissionClass::ReplyControl {
+                pioneer_observability::opening::Reply::queued(bytes, u.count.saturating_sub(1))
+            } else {
+                None
+            },
             item,
             reservation,
             observation,
@@ -524,6 +530,11 @@ impl SessionOutbound {
         mut message: Message,
         class: AdmissionClass,
     ) -> Result<(), mpsc::error::SendError<Message>> {
+        let _timer = (class == AdmissionClass::ReplyControl).then(|| {
+            pioneer_observability::opening::segment(
+                pioneer_observability::opening::Timing::ReplyAdmission,
+            )
+        });
         let mut wait = self.observer.send_wait();
         let _live_wait = pioneer_observability::live::WaitGuard::new(
             pioneer_observability::live::WaitKind::ChannelCapacity,

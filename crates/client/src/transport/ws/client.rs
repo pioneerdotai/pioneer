@@ -921,7 +921,14 @@ async fn connection_writer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             };
             // Once claimed, finish this write even if the local request retires.
             // Dropping this future is allowed only together with both socket halves.
+            if let Some(r) = &request {
+                r.observe_write_start(connection_id);
+            }
+            let start = std::time::Instant::now();
             let result = writer.send(message).await;
+            if let Some(r) = &request {
+                r.observe_write_end(start);
+            }
             drop(startup_write);
             result
         });

@@ -18082,6 +18082,9 @@ impl ClientCore {
         if self.is_stopped() {
             return None;
         }
+        if let Some(obs) = &request.history_observation {
+            obs.elapsed_stage(pioneer_observability::opening::Timing::HistoryQueue);
+        }
         let key = semantic_timeline_request_key(&request.action).clone();
         let initial_items = {
             let registry = self
@@ -18183,6 +18186,7 @@ impl ClientCore {
             expected_turn,
             ..
         } = prepared;
+        let apply_started = std::time::Instant::now();
         if let Some(observation) = &mut request.history_observation {
             observation.working();
         }
@@ -18499,6 +18503,9 @@ impl ClientCore {
                 },
             ),
             Err(_) => {}
+        }
+        if let Some(obs) = &request.history_observation {
+            obs.history_applied(apply_started.elapsed());
         }
         if opening_page.is_some() {
             if let Some(mut observation) = request.history_observation.take() {
@@ -19366,6 +19373,14 @@ impl HistoryIdentity {
 }
 
 impl ThreadControllerRequest {
+    pub(super) fn observe_history_scheduler(&self, queued: usize, active: usize, binding: bool) {
+        if let Self::Semantic(request) = self {
+            if let Some(obs) = &request.history_observation {
+                obs.history_scheduler(queued, active, binding);
+            }
+        }
+    }
+
     pub(crate) fn observation_current(&self) -> bool {
         match self {
             Self::Semantic(request) => request.consent.current(),
@@ -21494,6 +21509,8 @@ impl ClientCore {
             flight.receiver = Some(rx);
             flight.response = Some(response.clone());
             if let Some(observation) = &mut flight.observation {
+                observation
+                    .elapsed_stage(pioneer_observability::opening::Timing::SubscriptionQueue);
                 observation.wait_for(pioneer_observability::live::WaitKind::Reply);
             }
             response
@@ -21525,7 +21542,7 @@ impl ClientCore {
                     .send_json_rpc_request(payload.request_id, payload.payload, response.clone())
                     .map_err(anyhow::Error::msg)
             };
-            if let Some(correlation) = correlation.filter(|_| request.open_existing) {
+            if let Some(correlation) = correlation {
                 correlation.run(send)
             } else {
                 request.correlation.run(send)

@@ -146,6 +146,7 @@ struct RequestState {
     response: Option<Sender<JsonRpcResponseResult>>,
     deadline: Instant,
     write_started: bool,
+    write_finished: Option<Instant>,
     write_receipt: Option<Arc<std::sync::atomic::AtomicBool>>,
     control_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     transport_live: Option<Arc<Mutex<bool>>>,
@@ -184,6 +185,7 @@ impl JsonRpcResponseSender {
                 response: Some(response),
                 deadline,
                 write_started: false,
+                write_finished: None,
                 write_receipt: None,
                 control_slot: None,
                 transport_live: None,
@@ -218,6 +220,7 @@ impl JsonRpcResponseSender {
             &scenario::Correlation::capture(),
             &[],
         );
+        observation.opening_method(method);
         let correlation = observation.correlation();
         let carrier = correlation.run(|| {
             work::WorkCarrier::child(
@@ -299,7 +302,16 @@ impl JsonRpcResponseSender {
         &self,
         response: Option<JsonRpcResponseResult>,
     ) -> Result<(), SendError<JsonRpcResponseResult>> {
-        let (sender, registration, expired, wake, control_slot, observation, observation_live) = {
+        let (
+            sender,
+            registration,
+            expired,
+            wake,
+            control_slot,
+            observation,
+            observation_live,
+            write_finished,
+        ) = {
             let mut state = self.state.lock().unwrap();
             (
                 state.response.take(),
@@ -309,6 +321,7 @@ impl JsonRpcResponseSender {
                 state.control_slot.take(),
                 state.observation.take(),
                 state.observation_live.take(),
+                state.write_finished,
             )
         };
         // insert holds state before registry; release state before acquiring
@@ -348,6 +361,12 @@ impl JsonRpcResponseSender {
                     outcome => outcome,
                 }
             };
+            if let Some(end) = write_finished {
+                observation.opening_timing(
+                    pioneer_observability::opening::Timing::ClientReply,
+                    end.elapsed(),
+                );
+            }
             observation.finish(outcome);
             if let Some(mut live) = observation_live {
                 use pioneer_observability::work;
@@ -400,6 +419,23 @@ impl JsonRpcResponseSender {
         self.state.lock().unwrap().write_receipt = Some(receipt);
     }
 
+    pub(crate) fn observe_write_start(&self, generation: u64) {
+        let state = self.state.lock().unwrap();
+        if let Some(obs) = &state.observation {
+            obs.opening_connection(generation);
+            obs.opening_elapsed(pioneer_observability::opening::Timing::ClientQueue);
+        }
+    }
+    pub(crate) fn observe_write_end(&self, start: Instant) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(obs) = &state.observation {
+            obs.opening_timing(
+                pioneer_observability::opening::Timing::ClientWrite,
+                start.elapsed(),
+            );
+            state.write_finished = Some(Instant::now());
+        }
+    }
     /// Linearization point: after this claim, a write may reach the peer.
     /// Cancellation after the claim only retires the local waiter; it cannot roll back RPCs.
     pub(crate) fn try_start_write(&self) -> bool {

@@ -3,6 +3,7 @@ use crate::query_scope::{
 };
 use async_trait::async_trait;
 use pioneer_observability::query_cpu::{self, QueryScope};
+use pioneer_observability::scenario::RequestStageGuard;
 use sea_orm::{
     AccessMode, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
     ExecResult, IsolationLevel, QueryResult, Statement, StreamTrait, TransactionError,
@@ -74,9 +75,7 @@ impl PostgresReadPool {
         let mut operation = PostgresReadOperation::start(self.observer.clone(), class);
         let result = async {
             let _permit = self.acquire(class).await?;
-            let _startup_execute = pioneer_observability::turn_startup::current_stage(
-                pioneer_observability::turn_startup::Stage::DbExecute,
-            );
+            let _db_execute = RequestStageGuard::db_execute();
             let row = observe_control(
                 self.connection.query_one_raw(Statement::from_string(
                     DbBackend::Postgres,
@@ -102,9 +101,7 @@ impl PostgresReadPool {
         let mut operation = PostgresReadOperation::start(self.observer.clone(), class);
         let result = async {
             let _permit = self.acquire(class).await?;
-            let _startup_execute = pioneer_observability::turn_startup::current_stage(
-                pioneer_observability::turn_startup::Stage::DbExecute,
-            );
+            let _db_execute = RequestStageGuard::db_execute();
             observe_control(self.connection.ping(), "ping")
                 .in_pool(reader_pool_context(class))
                 .await
@@ -122,9 +119,7 @@ impl PostgresReadPool {
         &self,
         class: PostgresReadClass,
     ) -> Result<Option<PostgresMaintenanceReadPermit>, DbErr> {
-        let _startup_wait = pioneer_observability::turn_startup::current_stage(
-            pioneer_observability::turn_startup::Stage::DbAdmission,
-        );
+        let _db_admission = RequestStageGuard::db_admission();
         match class {
             PostgresReadClass::Interactive => Ok(None),
             PostgresReadClass::Maintenance => self.maintenance.acquire().await.map(Some),
@@ -139,9 +134,7 @@ impl PostgresReadPool {
         let mut operation = PostgresReadOperation::start(self.observer.clone(), class);
         let result = async {
             let _permit = self.acquire(class).await?;
-            let _startup_execute = pioneer_observability::turn_startup::current_stage(
-                pioneer_observability::turn_startup::Stage::DbExecute,
-            );
+            let _db_execute = RequestStageGuard::db_execute();
             query_cpu::observe(self.connection.query_one_raw(statement))
                 .in_pool(reader_pool_context(class))
                 .await
@@ -163,9 +156,7 @@ impl PostgresReadPool {
         let mut operation = PostgresReadOperation::start(self.observer.clone(), class);
         let result = async {
             let _permit = self.acquire(class).await?;
-            let _startup_execute = pioneer_observability::turn_startup::current_stage(
-                pioneer_observability::turn_startup::Stage::DbExecute,
-            );
+            let _db_execute = RequestStageGuard::db_execute();
             query_cpu::observe(self.connection.query_all_raw(statement))
                 .in_pool(reader_pool_context(class))
                 .await
