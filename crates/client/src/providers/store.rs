@@ -328,15 +328,30 @@ impl ProviderRead {
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("provider_read_cancelled"))?;
         let epoch = core.provider_runtime_epoch();
-        anyhow::ensure!(
-            current() && core.provider_collection_allowed(&base.key),
-            "provider_read_cancelled"
-        );
+        let connection = epoch
+            .2
+            .ok_or_else(|| anyhow::anyhow!("provider_read_cancelled"))?;
+        let sender = core
+            .transport_runtime()
+            .ws_command_sender()
+            .requests_for_connection(connection);
+        drop(core);
+        let still_current = || {
+            current()
+                && owner.upgrade().is_some_and(|core| {
+                    epoch == core.provider_runtime_epoch()
+                        && core.provider_collection_allowed(&base.key)
+                })
+        };
+        anyhow::ensure!(still_current(), "provider_read_cancelled");
         let mut params = list::cli_runtime_list_models_params(&base.key.workspace_id, runtime);
         params.model_id = Some(model.to_owned());
-        let sender = core.transport_runtime().ws_command_sender();
-        drop(core);
-        let mut response = sender.cli_runtime_list_models(params).map_err(|error| {
+        let mut response = crate::transport::ws::command_sender::cli_runtime_list_models_while(
+            &sender,
+            params,
+            Some(&still_current),
+        )
+        .map_err(|error| {
             anyhow::anyhow!(
                 "{}",
                 crate::rpc::json_rpc_response_error(&error)
@@ -350,12 +365,7 @@ impl ProviderRead {
         let core = owner
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("provider_read_cancelled"))?;
-        anyhow::ensure!(
-            current()
-                && epoch == core.provider_runtime_epoch()
-                && core.provider_collection_allowed(&base.key),
-            "provider_read_cancelled"
-        );
+        anyhow::ensure!(still_current(), "provider_read_cancelled");
         anyhow::ensure!(
             response.runtime_id == runtime,
             "provider_collection_mismatch"
@@ -981,10 +991,20 @@ impl ClientCore {
                     let Some(budget) = core.begin_provider_collection_rpc(&request) else {
                         continue;
                     };
-                    let sender = crate::rpc::BudgetedTransport {
-                        transport: core.transport_runtime().ws_command_sender(),
-                        budget,
+                    let Some(connection) = request.epoch.2 else {
+                        core.complete_provider_collection(
+                            request,
+                            Err(anyhow::anyhow!("provider_read_cancelled")),
+                        );
+                        processing.processed();
+                        active_work.finish(pioneer_observability::work::Outcome::Failed);
+                        continue;
                     };
+                    let sender = budget.bind(
+                        core.transport_runtime()
+                            .ws_command_sender()
+                            .requests_for_connection(connection),
+                    );
                     drop(core);
                     let key = &request.key;
                     let result = match &key.collection {

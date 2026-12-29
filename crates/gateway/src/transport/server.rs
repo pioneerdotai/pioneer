@@ -1738,6 +1738,7 @@ mod tests {
             methods::CLI_RUNTIME_LIST,
             methods::CLI_RUNTIME_LIST_MODELS,
             methods::SKILLS_LIST,
+            methods::SKILLS_HEALTH,
         ] {
             request.method = method.into();
             assert!(catalog_reads::eligible(&request));

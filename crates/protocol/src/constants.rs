@@ -458,6 +458,7 @@ pub fn is_catalog_read(method: &str) -> bool {
                 | methods::CLI_RUNTIME_THREAD_BINDING_GET
                 | methods::CLI_RUNTIME_LIST_MODELS
                 | methods::SKILLS_LIST
+                | methods::SKILLS_HEALTH
     )
 }
 

@@ -1489,6 +1489,68 @@ fn cancel_catalog(label: &str) -> tokio_tungstenite::tungstenite::Message {
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn catalog_cancel_retires_each_blocked_reply_after_shared_discovery() {
+    use crate::message::catalog_reads;
+    let mut f = Fixture::new().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let lane = Arc::new(catalog_reads::Lane::default());
+        let context = f
+            .processor
+            .session_manager
+            .connection_context(f.connection)
+            .await
+            .unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for label in ["owner", "follower", "keep"] {
+            let (selected, admitted) = tokio::sync::oneshot::channel();
+            tasks.spawn(catalog_reads::run(
+                lane.clone(),
+                f.auth.clone(),
+                f.processor.clone(),
+                context.clone(),
+                rpc(
+                    label,
+                    methods::PROVIDER_MODELS_LIST,
+                    json!({"workspace_id": f.workspace, "provider": "openai"}),
+                ),
+                selected,
+            ));
+            admitted.await.unwrap();
+        }
+        f.gate.entered.notified().await;
+        for _ in 0..128 {
+            f.outbound.try_send(Message::Text("held".into())).unwrap();
+        }
+        f.gate.release.notify_one();
+        while lane.delivering_count() != 3 {
+            tokio::task::yield_now().await;
+        }
+        for label in ["owner", "follower"] {
+            assert!(lane.cancel(&pioneer_protocol::RequestId::new(id(label)).unwrap()));
+            tasks.join_next().await.unwrap().unwrap();
+        }
+        assert_eq!(lane.delivering_count(), 1);
+        for _ in 0..128 {
+            assert!(matches!(
+                f.responses.recv().await,
+                Some(Message::Text(text)) if text.as_str() == "held"
+            ));
+        }
+        tasks.join_next().await.unwrap().unwrap();
+        assert_eq!(lane.delivering_count(), 0);
+        let Message::Text(text) = f.responses.recv().await.unwrap() else {
+            panic!("expected catalog reply")
+        };
+        let response: JsonValue = serde_json::from_str(&text).unwrap();
+        assert_eq!(response["id"], id("keep"));
+        assert!(response.get("error").is_none(), "{response}");
+        assert!(f.responses.try_recv().is_err());
+    })
+    .await
+    .expect("cancellation must not require writer capacity");
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn queued_catalog_duplicates_share_one_lookup_after_the_original_waiter_leaves() {
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message as ClientMessage;

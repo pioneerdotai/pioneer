@@ -339,23 +339,13 @@ impl SessionManager {
         connection_ids
     }
 
-    pub(crate) async fn with_voice_ingress_connection<T>(
-        &self,
-        connection_id: ConnectionId,
-        expected: &AuthenticatedSessionPrincipal,
-        effect: impl FnOnce() -> T,
-    ) -> Option<T> {
-        self.with_live_connection(connection_id, expected, effect)
-            .await
-    }
-
     /// Fence the physical owner after async authorization. Only synchronous
     /// in-memory work or nonblocking queue admission may run under this lock.
-    async fn with_live_connection<T>(
+    pub(crate) async fn with_live_connection<T>(
         &self,
         connection_id: ConnectionId,
         expected: &AuthenticatedSessionPrincipal,
-        effect: impl FnOnce() -> T,
+        effect: impl FnOnce(&SessionOutbound) -> T,
     ) -> Option<T> {
         let connections = self.connections.read().await;
         let connection = connections.get(&connection_id)?;
@@ -372,7 +362,7 @@ impl SessionManager {
         {
             return None;
         }
-        Some(effect())
+        Some(effect(&connection.sender))
     }
 
     pub(crate) async fn connection_context(
@@ -469,7 +459,7 @@ impl SessionManager {
             // every enqueue attempt, without holding the connection registry.
             anyhow::ensure!(authorize().await, "voice delivery resource retired");
             let admission = self
-                .with_voice_ingress_connection(id, original.principal(), || {
+                .with_live_connection(id, original.principal(), |sender| {
                     sender.try_send_audio(message, terminal)
                 })
                 .await;
@@ -502,50 +492,6 @@ impl SessionManager {
                 _ = termination.changed() => {},
                 _ = tokio::time::sleep(Duration::from_secs(current.principal().access_expires_at_unix - now)) => {},
             }
-        }
-    }
-
-    /// Slow discovery may outlive a renewal or revocation. Recheck the
-    /// resource on each capacity wake, then fence the physical socket at enqueue.
-    pub(crate) async fn send_catalog_response<F, Fut>(
-        &self,
-        id: ConnectionId,
-        expected: &AuthenticatedSessionPrincipal,
-        payload: String,
-        authorize: F,
-    ) -> Result<()>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
-    {
-        let sender = self
-            .connections
-            .read()
-            .await
-            .get(&id)
-            .ok_or_else(|| anyhow!("catalog connection retired"))?
-            .sender
-            .clone();
-        let mut message = Message::Text(payload.into());
-        loop {
-            let changed = sender.data_capacity_changed().notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            authorize().await?;
-            let _admission = pioneer_observability::opening::segment(
-                pioneer_observability::opening::Timing::ReplyAdmission,
-            );
-            match self
-                .with_live_connection(id, expected, || sender.try_send(message))
-                .await
-            {
-                Some(Ok(())) => return Ok(()),
-                Some(Err(tokio::sync::mpsc::error::TrySendError::Full(returned))) => {
-                    message = returned
-                }
-                _ => anyhow::bail!("catalog delivery owner retired"),
-            }
-            changed.await;
         }
     }
 
