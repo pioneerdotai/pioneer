@@ -90,6 +90,7 @@ async fn claim_for_thread(
         .expect("missing push");
     assert_eq!(job.subscription_id, "phone");
     let Work::Deliver {
+        event_id,
         principal_id,
         task_id: None,
         run_id: None,
@@ -106,6 +107,37 @@ async fn claim_for_thread(
         .expect("source is not live");
     assert_eq!(source.source["type"], kind);
     assert_eq!(source.source["threadId"], thread);
+    let actor = pioneer_entity::gateway_principal::Entity::find_by_id(principal.to_owned())
+        .one(&db.database_connection())
+        .await
+        .unwrap()
+        .unwrap();
+    let who = |session| pioneer_crud::push::Subject {
+        gateway: &actor.gateway_id,
+        principal,
+        device: "D00000000000000000401",
+        session,
+    };
+    let session = "S00000000000000000401";
+    let target = db
+        .push_target(who(session), ORIGIN, "phone", event_id)
+        .await
+        .unwrap()
+        .expect("live target");
+    assert_eq!(target.source["type"], kind);
+    assert_eq!(target.source["threadId"], thread);
+    for (identity, subscription, event) in [
+        ("wrong-session", "phone", event_id.as_str()),
+        (session, "wrong-subscription", event_id.as_str()),
+        (session, "phone", "wrong-event"),
+    ] {
+        assert!(
+            db.push_target(who(identity), ORIGIN, subscription, event)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     assert!(
         db.push_live_source(&job.claim, "https://other.example")
             .await
@@ -402,6 +434,32 @@ async fn push_notification_request_needs_authority_and_is_revoked_on_answer() {
         row.status = Set("answered".into());
         row.resolved_at = Set(Some(now));
         row.update(&conn).await.unwrap();
+        let Work::Deliver { event_id, .. } = &job.kind else {
+            panic!("expected delivery")
+        };
+        let actor = pioneer_entity::gateway_principal::Entity::find_by_id(
+            a.initiating_principal_id.clone(),
+        )
+        .one(&conn)
+        .await
+        .unwrap()
+        .unwrap();
+        let target = db
+            .push_target(
+                pioneer_crud::push::Subject {
+                    gateway: &actor.gateway_id,
+                    principal: &a.initiating_principal_id,
+                    device: "D00000000000000000401",
+                    session: "S00000000000000000401",
+                },
+                ORIGIN,
+                "phone",
+                event_id,
+            )
+            .await
+            .unwrap()
+            .expect("answered request still opens the thread");
+        assert_eq!(target.details["pending"], false);
         obsolete(db, &key).await;
     }
 }

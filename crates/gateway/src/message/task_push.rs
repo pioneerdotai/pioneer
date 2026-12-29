@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+mod resolve;
 mod worker;
 
 pub(super) struct PushService {
@@ -109,7 +110,17 @@ impl MessageProcessor {
         ) {
             Err(DENIED)
         } else if let Some(service) = &self.push_service {
-            service.rpc(&self.crud_store, ctx, method, params).await
+            if method == methods::PUSH_RESOLVE {
+                match serde_json::from_value::<pioneer_protocol::push::Resolve>(params) {
+                    Ok(query) => match self.resolve_push_target(ctx, service, &query).await {
+                        Ok(target) => return self.send_auth_result(ctx, id, &target).await,
+                        Err(_) => Err(UNAVAILABLE),
+                    },
+                    Err(_) => Err(INVALID),
+                }
+            } else {
+                service.rpc(&self.crud_store, ctx, method, params).await
+            }
         } else {
             Err(UNAVAILABLE)
         };

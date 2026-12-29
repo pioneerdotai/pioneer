@@ -4275,7 +4275,7 @@ impl MessageProcessor {
                         }
                     }
                 }
-                methods::PUSH_STATUS | methods::PUSH_BIND | methods::PUSH_UNBIND => {
+                methods::PUSH_RESOLVE | methods::PUSH_STATUS | methods::PUSH_BIND | methods::PUSH_UNBIND => {
                     self.push_rpc(
                         &context,
                         admission.own_session().expect("own-session proof"),

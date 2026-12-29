@@ -76,13 +76,13 @@ impl Source {
     }
 }
 
-async fn request_is_live(
+pub(in crate::message::task_push) async fn request_is_live(
     processor: &MessageProcessor,
-    live: &LiveSource,
+    route: &Value,
+    details: &Value,
     workspace: &str,
     principal: &str,
 ) -> anyhow::Result<bool> {
-    let route = &live.source;
     let (Some(thread), Some(turn), Some(runtime)) = (
         string(route, "executionThreadId"),
         string(route, "turnId"),
@@ -120,7 +120,7 @@ async fn request_is_live(
         runtime,
         runtime_ids::WORKFLOW | runtime_ids::NATIVE_PERMISSION
     ) {
-        let Some(kind) = string(&live.details, "runtimeKind") else {
+        let Some(kind) = string(details, "runtimeKind") else {
             return Ok(false);
         };
         if !processor.cli_request_runtime_current(&context, workspace, runtime, kind)? {
@@ -130,11 +130,10 @@ async fn request_is_live(
     // As in the response handlers, revalidate the original grant. Other
     // devices of that principal may only answer under their own current ACL.
     Ok(context.initiating_principal_id().as_str() == principal
-        && Some(context.initiating_session_id().as_str())
-            == string(&live.details, "initiatorSession")
+        && Some(context.initiating_session_id().as_str()) == string(details, "initiatorSession")
         && context
             .authorization_fingerprint()
-            .is_ok_and(|v| Some(v.as_str()) == string(&live.details, "fingerprint")))
+            .is_ok_and(|v| Some(v.as_str()) == string(details, "fingerprint")))
 }
 
 impl PushService {
@@ -189,7 +188,7 @@ impl PushService {
         let mut text = None;
         match kind {
             Source::Approval | Source::Input => {
-                if !request_is_live(processor, &live, workspace, principal).await? {
+                if !request_is_live(processor, route, &live.details, workspace, principal).await? {
                     return Ok(None);
                 }
                 text = string(&live.details, "question")

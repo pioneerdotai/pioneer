@@ -261,3 +261,43 @@ impl CrudStore {
         .await
     }
 }
+
+#[derive(Deserialize, PartialEq)]
+pub struct PushTarget {
+    pub workspace: String,
+    pub source: serde_json::Value,
+    pub details: serde_json::Value,
+}
+
+impl CrudStore {
+    // The queue has no generated entity. Its composite binding fence, recursive
+    // lineage and per-source predicates must see one read snapshot.
+    pub async fn push_target(
+        &self,
+        who: Subject<'_>,
+        origin: &str,
+        subscription: &str,
+        event: &str,
+    ) -> Result<Option<PushTarget>> {
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            include_str!("push_target.sql").replace(
+                "/* composer source */",
+                pioneer_crud_tasks::composer_push::ANSWER_SOURCE,
+            )
+        });
+        call(
+            &self.connection,
+            SQL.as_str(),
+            vec![
+                who.gateway.into(),
+                who.principal.into(),
+                who.device.into(),
+                who.session.into(),
+                origin.into(),
+                subscription.into(),
+                event.into(),
+            ],
+        )
+        .await
+    }
+}

@@ -1,5 +1,5 @@
 use super::*;
-mod sources;
+pub(super) mod sources;
 use pioneer_crud::{
     TaskCompletionInboxAccess,
     push::{Claim, Work},

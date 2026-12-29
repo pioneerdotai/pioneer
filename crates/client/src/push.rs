@@ -34,6 +34,8 @@ pub enum PushAction {
     Status,
     Bind(Bind),
     Unbind(Unbind),
+    Resolve(pioneer_protocol::push::Resolve),
+    OpenTask(pioneer_protocol::push::Resolve),
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -41,6 +43,8 @@ pub enum PushAction {
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum PushReply {
     Status(Status),
+    Target(pioneer_protocol::push::Target),
+    TaskThread(String),
     Unsupported,
     Conflict,
     Denied,
@@ -67,6 +71,97 @@ impl ClientCore {
         let transport = sender.requests_for_connection(request.connection_id);
         let timeout = Duration::from_secs(20);
         let response: anyhow::Result<Status> = match &request.action {
+            PushAction::Resolve(params) | PushAction::OpenTask(params) => {
+                use pioneer_protocol::push::Target;
+                let result: anyhow::Result<Target> = rpc::send_json_rpc_request_typed(
+                    &transport,
+                    methods::PUSH_RESOLVE,
+                    params,
+                    timeout,
+                );
+                if !valid() {
+                    return PushReply::Stale;
+                }
+                return match result {
+                    Ok(Target::Task {
+                        workspace_id,
+                        task_id,
+                        run_id,
+                        ..
+                    }) if matches!(&request.action, PushAction::OpenTask(_)) => {
+                        // A notification can be older than the current page. This read must
+                        // never merge an arbitrary row into the keyset or mark it viewed.
+                        let current = || {
+                            valid()
+                                && self.navigation_snapshot().workspace_id()
+                                    == Some(workspace_id.as_str())
+                        };
+                        if !current() {
+                            return PushReply::Stale;
+                        }
+                        let reply: anyhow::Result<
+                            pioneer_protocol::TaskCompletionInboxEntryResponse,
+                        > = rpc::send_json_rpc_request_typed(
+                            &transport,
+                            methods::TASK_COMPLETION_INBOX_GET,
+                            &pioneer_protocol::TaskCompletionInboxEntryParams {
+                                workspace_id: workspace_id.clone(),
+                                run_id: run_id.clone(),
+                            },
+                            timeout,
+                        );
+                        if !current() {
+                            return PushReply::Stale;
+                        }
+                        let entry = match reply {
+                            Ok(r) => r.entry,
+                            Err(e) => return target_error(&e),
+                        };
+                        if entry.workspace_id != workspace_id
+                            || entry.task_id != task_id
+                            || entry.run_id != run_id
+                            || entry.thread_id.is_empty()
+                        {
+                            return PushReply::Target(Target::Unavailable);
+                        }
+                        let thread: anyhow::Result<pioneer_protocol::ThreadGetResponse> =
+                            rpc::send_json_rpc_request_typed(
+                                &transport,
+                                methods::THREAD_GET,
+                                &pioneer_protocol::ThreadGetParams {
+                                    thread_id: entry.thread_id.clone(),
+                                },
+                                timeout,
+                            );
+                        if !current() {
+                            return PushReply::Stale;
+                        }
+                        match thread {
+                            Ok(r)
+                                if r.thread.workspace_id == workspace_id
+                                    && r.thread.id == entry.thread_id =>
+                            {
+                                PushReply::TaskThread(entry.thread_id)
+                            }
+                            Ok(_) => PushReply::Target(Target::Unavailable),
+                            Err(e) => target_error(&e),
+                        }
+                    }
+                    Ok(target) => PushReply::Target(target),
+                    Err(error)
+                        if matches!(
+                            rpc::json_rpc_response_error(&error),
+                            Some(JsonRpcResponseError::Server {
+                                code: Some(pioneer_protocol::METHOD_NOT_FOUND_CODE),
+                                ..
+                            })
+                        ) =>
+                    {
+                        PushReply::Unsupported
+                    }
+                    Err(e) => target_error(&e),
+                };
+            }
             PushAction::Status => rpc::send_json_rpc_request_typed(
                 &transport,
                 methods::PUSH_STATUS,
@@ -101,6 +196,15 @@ impl ClientCore {
                 _ => PushReply::Unavailable,
             },
         }
+    }
+}
+fn target_error(e: &anyhow::Error) -> PushReply {
+    match rpc::json_rpc_response_error(e) {
+        Some(JsonRpcResponseError::Server {
+            code: Some(-32004 | -32043 | -32602),
+            ..
+        }) => PushReply::Target(pioneer_protocol::push::Target::Unavailable),
+        _ => PushReply::Unavailable,
     }
 }
 #[cfg(test)]
