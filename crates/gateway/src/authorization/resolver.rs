@@ -536,7 +536,13 @@ impl AuthorizationResolver {
         } else {
             None
         };
-        let access = self.thread_facts(principal, &scope).await?;
+        let access = self
+            .thread_facts_with_root(
+                principal,
+                &scope,
+                collaboration_root_thread_id.as_ref().map(|id| id.as_str()),
+            )
+            .await?;
         Ok(self
             .finish(
                 principal,
@@ -1591,14 +1597,30 @@ impl AuthorizationResolver {
         principal: &AuthenticatedSessionPrincipal,
         scope: &pioneer_crud::ThreadAuthorizationScope,
     ) -> Result<ThreadAccessFacts> {
+        self.thread_facts_with_root(principal, scope, None).await
+    }
+
+    async fn thread_facts_with_root(
+        &self,
+        principal: &AuthenticatedSessionPrincipal,
+        scope: &pioneer_crud::ThreadAuthorizationScope,
+        known_root: Option<&str>,
+    ) -> Result<ThreadAccessFacts> {
         // An absolute principal can normally access internal children directly.
         // Apply the personal root's owner check here as well as on the root path.
         if scope.access_class == PersistedThreadAccessClass::Internal
             && principal.kind == pioneer_protocol::PrincipalKind::Superuser
-            && let Some(lineage) = self.store.get_task_thread_lineage(&scope.thread_id).await?
+            && let Some(root_id) = (match known_root {
+                Some(id) => Some(id.to_owned()),
+                None => self
+                    .store
+                    .get_task_thread_lineage(&scope.thread_id)
+                    .await?
+                    .map(|v| v.root_thread_id),
+            })
             && let Some(root) = resolve_thread_authorization_scope(
                 &self.store.database_connection(),
-                &lineage.root_thread_id,
+                &root_id,
                 Some(&scope.workspace_id),
             )
             .await?

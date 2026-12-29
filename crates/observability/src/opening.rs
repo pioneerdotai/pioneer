@@ -676,6 +676,34 @@ impl Drop for Segment {
         }
     }
 }
+/// Keep concurrent siblings out of each other's SQL counts while preserving
+/// inclusive counts for the parent RPC and any enclosing materialization stage.
+pub async fn parallel_branch<F: std::future::Future>(future: F) -> F::Output {
+    let Ok(parent) = RPC.try_with(|(c, _)| c.clone()) else {
+        return future.await;
+    };
+    let mut scoped = Box::pin(RPC.scope((parent, Default::default()), future));
+    let result = scoped.as_mut().await;
+    if let Some((_, totals)) = scoped.as_mut().take_value() {
+        let child = totals.into_inner();
+        RPC.with(|(_, parent)| {
+            let mut parent = parent.borrow_mut();
+            parent.queries += child.queries;
+            for entry in child.entries {
+                if let Some(other) = parent.entries.iter_mut().find(|e| e.stage == entry.stage) {
+                    other.count += entry.count;
+                    other.sum += entry.sum;
+                    other.peak = other.peak.max(entry.peak);
+                    other.queries += entry.queries;
+                } else {
+                    parent.entries.push(entry)
+                }
+            }
+        });
+    }
+    result
+}
+
 pub async fn gateway_scope<F: std::future::Future>(
     observation: &Observation,
     future: F,
@@ -858,6 +886,37 @@ mod timing_tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn parallel_reads_contribute_to_the_parent_without_counting_siblings() {
+        RPC.scope((Correlation::default(), Default::default()), async {
+            let outer = segment(Timing::Handler);
+            let read = |stage, count| {
+                parallel_branch(async move {
+                    let _segment = segment(stage);
+                    for _ in 0..count {
+                        query(Duration::from_millis(1));
+                        tokio::task::yield_now().await;
+                    }
+                })
+            };
+            tokio::join!(read(Timing::Users, 2), read(Timing::Assistants, 3));
+            drop(outer);
+            let totals = RPC.with(|(_, totals)| totals.take());
+            let queries = |stage| {
+                totals
+                    .entries
+                    .iter()
+                    .find(|e| e.stage == stage)
+                    .unwrap()
+                    .queries
+            };
+            assert_eq!(queries(Timing::Users), 2);
+            assert_eq!(queries(Timing::Assistants), 3);
+            assert_eq!(queries(Timing::Handler), 5);
+        })
+        .await;
+    }
 
     #[test]
     fn query_counts_are_inclusive_and_do_not_leak_between_requests() {

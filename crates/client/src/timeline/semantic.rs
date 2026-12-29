@@ -2501,7 +2501,17 @@ pub fn apply_work_range_page(
     };
 
     if merge_mode == WorkPageMergeMode::Reset {
-        range.items_by_id.clear();
+        // Keep disclosure only for rows that are still on this page. The
+        // ordinary merge below checks freshness against the retained values.
+        let retained = page
+            .items
+            .iter()
+            .map(|item| item.work_item_id.as_str())
+            .collect::<HashSet<_>>();
+        range.items_by_id.retain(|id, item| {
+            retained.contains(id.as_str())
+                && matches!(item.detail_state(), Some("loading" | "open"))
+        });
         range.ordered_item_ids.clear();
         range.stale_work_item_ids.clear();
     }
@@ -2621,7 +2631,30 @@ pub fn apply_work_items_get_response(
     changed
 }
 
-fn merge_turn_work_item(range: &mut TurnWorkRangeCache, item: TurnWorkItem) -> bool {
+fn merge_turn_work_item(range: &mut TurnWorkRangeCache, mut item: TurnWorkItem) -> bool {
+    if let Some(current) = range.item(&item.work_item_id) {
+        let wanted = matches!(current.detail_state(), Some("loading" | "open"));
+        if wanted && item.detail_state() == Some("collapsed") {
+            // A list page may race a detail read. Never replace a loaded
+            // body with the header for the same revision.
+            if current.detail_state() == Some("open")
+                && (
+                    current.source_sequence,
+                    current.source_updated_at_unix_micros,
+                ) >= (item.source_sequence, item.source_updated_at_unix_micros)
+            {
+                return false;
+            }
+            if current.detail_state() == Some("loading") {
+                item.set_detail_state("loading");
+            }
+        } else if item.detail_state() == Some("open") && !wanted {
+            return false;
+        }
+    } else if item.detail_state() == Some("open") {
+        return false;
+    }
+
     if !should_merge_turn_work_item(range, &item) {
         return range.stale_work_item_ids.remove(item.work_item_id.as_str());
     }
@@ -2663,6 +2696,16 @@ fn incoming_work_item_is_newer(existing: &TurnWorkItem, incoming: &TurnWorkItem)
         return false;
     }
 
+    // The live header has a local receipt time, not a server revision.
+    if incoming.detail_state() == Some("open")
+        && existing
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("live"))
+            .is_some()
+    {
+        return incoming.source_sequence >= existing.source_sequence;
+    }
     match incoming.source_sequence.cmp(&existing.source_sequence) {
         Ordering::Greater => true,
         Ordering::Less => false,
@@ -2846,9 +2889,13 @@ fn set_turn_work_expanded(
 ) -> bool {
     let thread = state.thread_mut(thread_id);
     let before = thread.expansion.clone();
-    thread
-        .expansion
-        .set_turn_work_expanded(turn_id.into(), expanded);
+    let turn_id = turn_id.into();
+    if !expanded && let Some(range) = thread.work_ranges_by_turn.get_mut(&turn_id) {
+        for item in range.items_by_id.values_mut() {
+            item.collapse_detail();
+        }
+    }
+    thread.expansion.set_turn_work_expanded(turn_id, expanded);
     before != thread.expansion
 }
 
@@ -3928,6 +3975,24 @@ fn upsert_turn_work_item(
         .get(work_item_id.as_str())
         .map(|item| item.source_updated_at_unix_micros)
         .unwrap_or_default();
+    let mut metadata = serde_json::json!({"workspaceId":workspace_id,"live":true});
+    let mut item = item;
+    if item_type.has_work_detail() {
+        let previous = range
+            .items_by_id
+            .get_mut(&work_item_id)
+            .filter(|row| row.item_type == item_type);
+        let detail = match previous {
+            Some(row) if row.detail_state() == Some("open") => {
+                // Keep the open body on screen until the targeted refresh arrives.
+                std::mem::swap(&mut item, &mut row.item);
+                "open"
+            }
+            Some(row) if row.detail_state() == Some("loading") => "loading",
+            _ => "collapsed",
+        };
+        metadata["workDetail"] = serde_json::json!(detail);
+    }
     range.items_by_id.insert(
         work_item_id.clone(),
         TurnWorkItem {
@@ -3947,10 +4012,7 @@ fn upsert_turn_work_item(
                 None
             },
             item,
-            metadata: Some(serde_json::json!({
-                "workspaceId": workspace_id,
-                "live": true,
-            })),
+            metadata: Some(metadata),
         },
     );
     sort_work_items(range);
@@ -4437,7 +4499,7 @@ fn push_turn_work_rows_and_hints(
 }
 
 fn work_item_is_visible_in_timeline(item: &TurnWorkItem) -> bool {
-    if item.status == TurnWorkItemStatus::Running {
+    if item.detail_state().is_some() || item.status == TurnWorkItemStatus::Running {
         return true;
     }
 
@@ -7311,6 +7373,7 @@ mod tests {
         let mut pending = SemanticTimelineRequestAction::TurnWorkItemsGet {
             key: key.clone(),
             params: TurnWorkItemsGetParams {
+                detail_ids: Vec::new(),
                 thread_id: "thread_a".to_owned(),
                 turn_id: "turn_a".to_owned(),
                 work_item_ids: vec!["work_a".to_owned()],
@@ -7321,6 +7384,7 @@ mod tests {
             SemanticTimelineRequestAction::TurnWorkItemsGet {
                 key,
                 params: TurnWorkItemsGetParams {
+                    detail_ids: Vec::new(),
                     thread_id: "thread_a".to_owned(),
                     turn_id: "turn_a".to_owned(),
                     work_item_ids: vec!["work_b".to_owned(), "work_a".to_owned()],
@@ -7343,6 +7407,7 @@ mod tests {
         let action = |work_item_id: &str| SemanticTimelineRequestAction::TurnWorkItemsGet {
             key: key.clone(),
             params: TurnWorkItemsGetParams {
+                detail_ids: Vec::new(),
                 thread_id: "thread_a".to_owned(),
                 turn_id: "turn_a".to_owned(),
                 work_item_ids: vec![work_item_id.to_owned()],
@@ -8399,6 +8464,48 @@ mod tests {
             first_work_item_id: None,
             last_work_item_id: None,
         }
+    }
+
+    #[test]
+    fn disclosure_only_accepts_requested_bodies_and_drops_them_on_group_close() {
+        let mut state = SemanticTimelineState::default();
+        let range = state.thread_mut("thread").work_range_mut("turn_a");
+        let mut body = command_work_item("work", "1");
+        body.set_detail_state("open");
+        let mut header = body.clone();
+        header.collapse_detail();
+        assert!(
+            matches!(&header.item, TurnItem::CommandExecution { arguments, .. } if arguments == &serde_json::json!({}))
+        );
+        assert!(merge_turn_work_item(range, header.clone()));
+        assert!(!merge_turn_work_item(range, body.clone()));
+        range
+            .items_by_id
+            .get_mut("work")
+            .unwrap()
+            .set_detail_state("loading");
+        assert!(merge_turn_work_item(range, body.clone()));
+        assert!(!merge_turn_work_item(range, header.clone()));
+        assert_eq!(range.item("work"), Some(&body));
+        collapse_turn_work(&mut state, "thread", "turn_a");
+        let range = state.thread_mut("thread").work_range_mut("turn_a");
+        assert_eq!(range.item("work"), Some(&header));
+        assert!(!merge_turn_work_item(range, body));
+    }
+
+    #[test]
+    fn reasoning_headers_do_not_include_summary_or_content() {
+        let item = TurnItem::Reasoning {
+            id: "r".into(),
+            summary: vec!["summary".into()],
+            content: vec!["body".into()],
+        };
+        let header = item
+            .collapsed_work_item(TurnWorkItemStatus::Running)
+            .unwrap();
+        assert!(
+            matches!(header, TurnItem::Reasoning { summary, content, .. } if summary.is_empty() && content.is_empty())
+        );
     }
 
     fn command_work_item(work_item_id: &str, order_key: &str) -> TurnWorkItem {

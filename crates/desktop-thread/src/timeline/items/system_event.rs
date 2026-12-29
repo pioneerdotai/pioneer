@@ -227,9 +227,10 @@ impl RowPresentation {
         );
         let presentation_message = system_event_message_text(&presentation.message);
         let presentation_label = system_event_label_text(&presentation.label);
-        let has_details = code
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
+        let has_details = item_view.work_detail().is_some()
+            || code
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
             || details_value
                 .as_ref()
                 .and_then(pretty_details)
@@ -306,14 +307,7 @@ impl RowPresentation {
                                                 .text_ellipsis()
                                                 .child(presentation_label.clone()),
                                         )
-                                        .child(
-                                            Icon::new(if open {
-                                                IconName::ChevronUp
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size_4(),
-                                        ),
+                                        .child(self.work_disclosure(open)),
                                 ),
                         )
                         .on_click({
@@ -323,7 +317,12 @@ impl RowPresentation {
                             })
                         }),
                 )
-                .content(self.system_event_details(code.as_deref(), details_value.as_ref(), cx))
+                .content(match (code.as_deref(), details_value.as_ref()) {
+                    (Some("workflow_run" | "workflow_created"), Some(details)) if open => {
+                        self.render_workflow_card(entry, details, cx)
+                    }
+                    _ => self.system_event_details(code.as_deref(), details_value.as_ref(), cx),
+                })
                 .into_any_element()
         } else {
             div()

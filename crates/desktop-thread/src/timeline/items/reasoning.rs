@@ -28,7 +28,7 @@ impl RowPresentation {
         cx: &mut App,
     ) -> AnyElement {
         let body = &self.reasoning_body;
-        let has_body = self.reasoning_has_body;
+        let has_body = item_view.work_detail().is_some() || self.reasoning_has_body;
 
         let code_highlight_policy = CodeHighlightPolicy::for_timeline_status(item_view.status);
         let body_element = self.body_element().unwrap_or_else(|| {
@@ -90,12 +90,7 @@ impl RowPresentation {
                                                 this.child(elapsed)
                                             })
                                             .child(
-                                                Icon::new(if open {
-                                                    IconName::ChevronUp
-                                                } else {
-                                                    IconName::ChevronDown
-                                                })
-                                                .size_4(),
+                                                self.work_disclosure(open),
                                             ),
                                     ),
                             )
@@ -173,14 +168,11 @@ impl RowPresentation {
                                         ),
                                 )
                                 .child(
-                                    h_flex().flex_none().items_center().gap_2().child(
-                                        Icon::new(if open {
-                                            IconName::ChevronUp
-                                        } else {
-                                            IconName::ChevronDown
-                                        })
-                                        .size_4(),
-                                    ),
+                                    h_flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(self.work_disclosure(open)),
                                 ),
                         )
                         .on_click({

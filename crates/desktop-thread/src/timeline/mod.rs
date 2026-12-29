@@ -317,7 +317,10 @@ impl TimelineView {
                     text_style: self.thread_timeline_view_state.layout_text_style.clone(),
                     theme_revision: self.layout_store.theme_revision,
                     locale: rust_i18n::locale().to_string(),
-                    expanded: expanded.contains(row.id().as_str()),
+                    expanded: row
+                        .item()
+                        .and_then(|i| i.work_detail())
+                        .map_or_else(|| expanded.contains(row.id().as_str()), |d| d == "open"),
                     grouping: layout,
                     last: ix + 1 == snapshot.rows().len(),
                     author_label: layout

@@ -56,6 +56,7 @@ pub(crate) struct RowPresentation {
     highlights: HashMap<u64, Entity<super::code_highlighting::MarkdownHighlightController>>,
     dino: Option<Entity<super::running_indicator::RunningDinoView>>,
     spinner: Option<Entity<super::running_indicator::ActivityIndicatorView>>,
+    pub(super) detail_spinner: Option<Entity<super::running_indicator::ActivityIndicatorView>>,
     assets: Arc<super::running_indicator::RunningDinoAssetLoader>,
     elapsed: Option<Entity<super::running_indicator::RunningElapsedView>>,
     pub(super) snapshot: Arc<pioneer_client::timeline::presentation::TimelineRowSnapshot>,
@@ -244,6 +245,7 @@ impl RowPresentation {
             highlights,
             dino,
             spinner: None,
+            detail_spinner: None,
             assets: screen
                 .avatar_activities
                 .borrow()
@@ -638,6 +640,9 @@ impl TimelineRowView {
             presentation.elapsed = self.presentation.elapsed.take();
             presentation.spinner = self.presentation.spinner.take();
         }
+        if presentation.snapshot.item().and_then(|i| i.work_detail()) == Some("loading") {
+            presentation.detail_spinner = self.presentation.detail_spinner.take();
+        }
         self.presentation = presentation;
         self.prepare_html(cx);
         self.prepare_activity(cx);
@@ -934,6 +939,19 @@ impl TimelineRowView {
             ActivityIndicatorView, RunningDinoView, RunningElapsedView,
         };
         let input = self.presentation.activity_input();
+        if self
+            .presentation
+            .snapshot
+            .item()
+            .and_then(|i| i.work_detail())
+            == Some("loading")
+            && self.presentation.detail_spinner.is_none()
+        {
+            let source = input
+                .spinner
+                .unwrap_or(super::running_indicator::ActivitySpinnerKind::DynamicTool);
+            self.presentation.detail_spinner = Some(cx.new(|_| ActivityIndicatorView::new(source)));
+        }
         if input.dino && self.presentation.dino.is_none() {
             self.presentation.dino =
                 Some(cx.new(|_| RunningDinoView::new(self.presentation.assets.clone(), false)));
@@ -1028,6 +1046,9 @@ impl TimelineRowView {
             view.update(cx, |view, cx| view.set_visible(visible, cx));
         }
         if let Some(view) = &self.presentation.elapsed {
+            view.update(cx, |view, cx| view.set_visible(visible, cx));
+        }
+        if let Some(view) = &self.presentation.detail_spinner {
             view.update(cx, |view, cx| view.set_visible(visible, cx));
         }
         if let Some(view) = &self.presentation.spinner {

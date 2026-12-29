@@ -11257,6 +11257,18 @@ fn web_fetch_item(item_id: &str) -> TurnItem {
     }
 }
 
+async fn assert_no_work_delta(harness: &mut ProgressDeltaHarness, method: &str) {
+    assert!(
+        timeout(
+            Duration::from_millis(20),
+            harness.rx.as_mut().unwrap().recv_notification(method)
+        )
+        .await
+        .is_err(),
+        "collapsed work emitted {method}"
+    );
+}
+
 #[pioneer_postgres_test::postgres_test]
 async fn service_items_cannot_gain_markdown_from_stream_or_payload() {
     let mut harness =
@@ -11343,18 +11355,7 @@ async fn service_items_cannot_gain_markdown_from_stream_or_payload() {
                 .processor
                 .handle_progress_agent_event(AgentProgressEvent::ItemDelta { notification })
                 .await;
-            let live = recv_notification_by_method(
-                harness.rx.as_mut().unwrap(),
-                events::ITEM_AGENT_MESSAGE_DELTA,
-            )
-            .await;
-            let live: ItemDeltaNotification = serde_json::from_value(live.params.unwrap()).unwrap();
-            assert_eq!(live.delta, "# **not prose** 🦀");
-            assert_eq!(live.stream, stream);
-            assert!(
-                live.markdown.is_none() && live.markdown_version.is_none(),
-                "{item_type:?}"
-            );
+            assert_no_work_delta(&mut harness, events::ITEM_AGENT_MESSAGE_DELTA).await;
             assert!(
                 harness
                     .processor
@@ -11384,7 +11385,7 @@ async fn service_items_cannot_gain_markdown_from_stream_or_payload() {
 }
 
 #[pioneer_postgres_test::postgres_test]
-async fn unknown_and_late_resolved_items_keep_raw_delta_until_a_full_snapshot() {
+async fn unknown_generic_deltas_are_withheld_until_the_message_type_is_known() {
     let mut harness =
         setup_progress_delta_harness("markdown_late", command_execution_item("known_tool"), true)
             .await;
@@ -11400,14 +11401,7 @@ async fn unknown_and_late_resolved_items_keep_raw_delta_until_a_full_snapshot() 
             .processor
             .handle_progress_agent_event(AgentProgressEvent::ItemDelta { notification })
             .await;
-        let live = recv_notification_by_method(
-            harness.rx.as_mut().unwrap(),
-            events::ITEM_AGENT_MESSAGE_DELTA,
-        )
-        .await;
-        let live: ItemDeltaNotification = serde_json::from_value(live.params.unwrap()).unwrap();
-        assert_eq!(live.delta, "# missing prefix\n```\n");
-        assert!(live.markdown.is_none() && live.markdown_version.is_none());
+        assert_no_work_delta(&mut harness, events::ITEM_AGENT_MESSAGE_DELTA).await;
     }
     assert!(
         harness
@@ -11830,19 +11824,6 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
             row.item().unwrap().item.clone(),
         )
     }
-    fn assert_reasoning_body(item: &TurnItem, expected: &str) {
-        if let TurnItem::Reasoning {
-            summary, content, ..
-        } = item
-        {
-            // Desktop builds its body from this actual row payload, not from
-            // TimelineItemPresentation.text (which prefers content alone).
-            assert_eq!(
-                pioneer_client::timeline::labels::reasoning_text(summary, content, ""),
-                expected,
-            );
-        }
-    }
     fn projected(
         core: &ClientCore,
         thread: &str,
@@ -11877,73 +11858,17 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
         serde_json::from_value(live.params.unwrap()).unwrap()
     }
 
-    // Distinct storage/lifecycle risks: top-level final, work-item commentary,
-    // and Reasoning's existing AST-free semantic representation.
-    let cases: &[(
-        &str,
-        AgentMessagePhase,
-        Option<&[&str]>,
-        &[&str],
-        &str,
-        &str,
-    )] = &[
-        (
-            "fallback_final",
-            AgentMessagePhase::FinalAnswer,
-            None,
-            &[],
-            "**head**",
-            "**head**",
-        ),
-        (
-            "fallback_commentary",
-            AgentMessagePhase::Commentary,
-            None,
-            &[],
-            "**head**",
-            "**head**",
-        ),
-        (
-            "fallback_reasoning_content",
-            AgentMessagePhase::FinalAnswer,
-            Some(&[]),
-            &["**head**"],
-            "**head**",
-            "**head**",
-        ),
-        (
-            "fallback_reasoning_summary",
-            AgentMessagePhase::FinalAnswer,
-            Some(&["**head**", "prefix 🧠"]),
-            &[],
-            "**head**\nprefix 🧠",
-            "**head**\nprefix 🧠",
-        ),
-        (
-            "fallback_reasoning_both",
-            AgentMessagePhase::FinalAnswer,
-            Some(&["summary one", "summary two"]),
-            &["**head**", "independent 🧠"],
-            "**head**\nindependent 🧠",
-            "summary one\nsummary two\n\n**head**\nindependent 🧠",
-        ),
-    ];
-    for &(case, phase, summary, content, head, body) in cases {
-        let reasoning = summary.is_some();
-        let item = if let Some(summary) = summary {
-            TurnItem::Reasoning {
-                id: "message".into(),
-                summary: summary.iter().map(|part| (*part).into()).collect(),
-                content: content.iter().map(|part| (*part).into()).collect(),
-            }
-        } else {
-            TurnItem::AgentMessage {
-                id: "message".into(),
-                text: head.into(),
-                phase,
-                markdown: None,
-                markdown_version: None,
-            }
+    for (case, phase) in [
+        ("fallback_final", AgentMessagePhase::FinalAnswer),
+        ("fallback_commentary", AgentMessagePhase::Commentary),
+    ] {
+        let head = "**head**";
+        let item = TurnItem::AgentMessage {
+            id: "message".into(),
+            text: head.into(),
+            phase,
+            markdown: None,
+            markdown_version: None,
         };
         let mut harness = setup_progress_delta_harness(case, item, true).await;
         let core = Arc::new(ClientCore::new());
@@ -11972,29 +11897,13 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
             turn_id: harness.turn_id.clone(),
             item: started,
         }));
-        let (started_content, started_item) = selected(
+        let (started_content, _) = selected(
             &core,
             &harness.thread_id,
             &harness.turn_id,
             &harness.item_id,
         );
         assert_eq!(started_content.text, head);
-        assert_reasoning_body(&started_item, body);
-        if reasoning {
-            let initial = send(&mut harness, " warm").await;
-            assert!(initial.markdown.is_some());
-            core.apply_thread_notification(GatewayNotification::ItemDelta(initial));
-        }
-        let head = if reasoning {
-            format!("{head} warm")
-        } else {
-            head.into()
-        };
-        let body = if reasoning {
-            format!("{body} warm")
-        } else {
-            body.into()
-        };
         let initial = projected(&core, &harness.thread_id, &harness.item_id);
         assert!(
             initial.partial_markdown.is_some(),
@@ -12006,20 +11915,19 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
                 "the payload fallback must also be populated"
             );
         }
-        let (before, before_item) = selected(
+        let (before, _) = selected(
             &core,
             &harness.thread_id,
             &harness.turn_id,
             &harness.item_id,
         );
         assert_eq!(before.text, head);
-        assert_reasoning_body(&before_item, &body);
-        assert_eq!(before.markdown.is_some(), !reasoning);
-        assert_eq!(before.markdown_presentation.is_some(), !reasoning);
+        assert!(before.markdown.is_some());
+        assert!(before.markdown_presentation.is_some());
 
         // Restore the final-answer row through the actual persisted history page
         // producer and public client page boundary, without a new live ItemStarted.
-        let restored = if !reasoning && phase == AgentMessagePhase::FinalAnswer {
+        let restored = if phase == AgentMessagePhase::FinalAnswer {
             let request_id = generate_test_request_id("fallback", "history");
             harness.processor.process_request_for_connection(harness.connection_id.unwrap(), &json!({
                 "jsonrpc":"2.0", "id":request_id, "method":"thread/timeline/page",
@@ -12076,7 +11984,6 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
             );
             assert_eq!(after_preview.text, before_preview.text);
             assert_eq!(after_preview_item, before_preview_item);
-            assert_reasoning_body(&after_preview_item, &body);
             assert_eq!(after_preview.markdown, before_preview.markdown);
             assert_eq!(
                 after_preview.markdown_presentation,
@@ -12118,7 +12025,7 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
         let full = format!("{head} tail 🦀\r\n");
         for consumer in std::iter::once(&core).chain(restored.iter()) {
             consumer.apply_thread_notification(GatewayNotification::ItemDelta(fallback.clone()));
-            let (raw, raw_item) = selected(
+            let (raw, _) = selected(
                 consumer,
                 &harness.thread_id,
                 &harness.turn_id,
@@ -12129,7 +12036,6 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
                 "the received tail must be selected for display"
             );
             assert!(raw.markdown.is_none() && raw.markdown_presentation.is_none());
-            assert_reasoning_body(&raw_item, &format!("{body} tail 🦀\r\n"));
         }
         let raw = projected(&core, &harness.thread_id, &harness.item_id);
         assert_eq!(raw.partial_text, full);
@@ -12148,20 +12054,12 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
 
         // Only after proving the fallback, give Gateway a new full authoritative
         // prefix. Do not send this started event to the existing clients.
-        let recovered = if reasoning {
-            TurnItem::Reasoning {
-                id: harness.item_id.clone(),
-                summary: vec![],
-                content: vec![full.clone()],
-            }
-        } else {
-            TurnItem::AgentMessage {
-                id: harness.item_id.clone(),
-                text: full.clone(),
-                phase,
-                markdown: None,
-                markdown_version: None,
-            }
+        let recovered = TurnItem::AgentMessage {
+            id: harness.item_id.clone(),
+            text: full.clone(),
+            phase,
+            markdown: None,
+            markdown_version: None,
         };
         assert!(
             harness
@@ -12182,43 +12080,28 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
         assert_eq!(fresh.markdown, Some(recovered_ast.clone()));
         for consumer in std::iter::once(&core).chain(restored.iter()) {
             consumer.apply_thread_notification(GatewayNotification::ItemDelta(fresh.clone()));
-            let (content, content_item) = selected(
+            let (content, _) = selected(
                 consumer,
                 &harness.thread_id,
                 &harness.turn_id,
                 &harness.item_id,
             );
             assert_eq!(content.text, recovered_text);
-            assert_reasoning_body(&content_item, &format!("{body} tail 🦀\r\n**again**"));
-            if !reasoning {
-                assert_eq!(content.markdown, Some(recovered_ast.clone()));
-                assert!(content.markdown_presentation.is_some());
-            }
+            assert_eq!(content.markdown, Some(recovered_ast.clone()));
+            assert!(content.markdown_presentation.is_some());
         }
         assert_eq!(
             projected(&core, &harness.thread_id, &harness.item_id).partial_markdown,
             Some(recovered_ast)
         );
 
-        let final_text = if reasoning {
-            recovered_text.as_str()
-        } else {
-            "# authoritative final"
-        };
-        let final_item = if reasoning {
-            TurnItem::Reasoning {
-                id: harness.item_id.clone(),
-                summary: vec!["authoritative summary".into(), "final detail".into()],
-                content: vec![final_text.into()],
-            }
-        } else {
-            TurnItem::AgentMessage {
-                id: harness.item_id.clone(),
-                text: final_text.into(),
-                phase,
-                markdown: None,
-                markdown_version: None,
-            }
+        let final_text = "# authoritative final";
+        let final_item = TurnItem::AgentMessage {
+            id: harness.item_id.clone(),
+            text: final_text.into(),
+            phase,
+            markdown: None,
+            markdown_version: None,
         };
         assert!(
             harness
@@ -12263,16 +12146,6 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
         );
         assert_eq!(terminal_content.text, final_text);
         assert!(!terminal_content.streaming);
-        if reasoning {
-            assert_eq!(
-                terminal_item, completed,
-                "terminal summary/content must be authoritative"
-            );
-        }
-        assert_reasoning_body(
-            &terminal_item,
-            &format!("authoritative summary\nfinal detail\n\n{final_text}"),
-        );
         let terminal = projected(&core, &harness.thread_id, &harness.item_id);
         let late = send(&mut harness, " late raw").await;
         // A previously valid AST-bearing fragment may also arrive after completion.
@@ -12291,11 +12164,7 @@ async fn gateway_missing_prefix_fallback_replaces_stale_client_markdown_and_reco
                     content_item, terminal_item,
                     "late delta cannot change terminal fields"
                 );
-                assert_reasoning_body(
-                    &content_item,
-                    &format!("authoritative summary\nfinal detail\n\n{final_text}"),
-                );
-                if !reasoning {
+                {
                     assert_eq!(
                         content.markdown,
                         Some(super::markdown::parse_markdown_document(final_text))
@@ -12753,6 +12622,10 @@ async fn reasoning_and_user_progress_preserve_existing_content_and_heartbeat() {
                     ),
                 })
                 .await;
+            if case == "reasoning" {
+                assert_no_work_delta(&mut harness, events::ITEM_AGENT_MESSAGE_DELTA).await;
+                continue;
+            }
             let live = recv_notification_by_method(
                 harness.rx.as_mut().unwrap(),
                 events::ITEM_AGENT_MESSAGE_DELTA,
@@ -12857,16 +12730,7 @@ async fn command_output_is_persisted_before_ack_and_survives_live_progress_clean
                 );
             }
             assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
-            let live = recv_notification_by_method(
-                harness.rx.as_mut().unwrap(),
-                events::ITEM_COMMAND_EXECUTION_OUTPUT_DELTA,
-            )
-            .await;
-            let live: ItemDeltaNotification = serde_json::from_value(live.params.unwrap()).unwrap();
-            assert_eq!(live.delta, *chunk);
-            assert_eq!(live.stream, notification.stream);
-            assert_eq!(live.payload, notification.payload);
-            assert!(live.markdown.is_none() && live.markdown_version.is_none());
+            assert_no_work_delta(&mut harness, events::ITEM_COMMAND_EXECUTION_OUTPUT_DELTA).await;
             assert!(
                 harness
                     .processor
@@ -69668,6 +69532,10 @@ async fn turn_work_items_get_returns_exact_visible_rows_and_reports_missing_ids(
         5,
     )
     .await;
+    assert!(page.items.iter().all(|row| row.detail_state() == Some("collapsed")
+        && matches!(&row.item, TurnItem::CommandExecution { display: ToolDisplayPayload::Hidden,
+            storage: ToolStoragePayload::None, arguments, command, .. }
+            if arguments == &json!({}) && !command.is_empty())));
     let requested_work_item_id = page.items[0].work_item_id.clone();
     let request_id = generate_test_request_id("semantic", "work-items-get");
     let request = json!({
@@ -69699,6 +69567,44 @@ async fn turn_work_items_get_returns_exact_visible_rows_and_reports_missing_ids(
     );
     assert_eq!(response.source_high_watermark, page.source_high_watermark);
     assert!(response.projection_updated_at_unix_micros > 0);
+    assert_eq!(response.items[0].detail_state(), Some("collapsed"));
+
+    let detail_id = generate_test_request_id("semantic", "work-detail");
+    let detail_request = json!({
+        "jsonrpc": "2.0", "id": detail_id, "method": "turn/work/items/get",
+        "params": {
+            "threadId": harness.sandbox_thread_id, "turnId": harness.sandbox_turn_id,
+            "workItemIds": [requested_work_item_id, page.items[1].work_item_id],
+            "detailIds": [requested_work_item_id]
+        }
+    });
+    harness
+        .processor
+        .process_request_for_connection(harness.connection_id, &detail_request.to_string())
+        .await;
+    let reply = recv_response_by_id(&mut harness.rx, detail_id.as_str()).await;
+    let details: pioneer_protocol::TurnWorkItemsGetResponse =
+        serde_json::from_value(reply.result).unwrap();
+    assert_eq!(details.items.len(), 2);
+    let selected = details
+        .items
+        .iter()
+        .find(|r| r.work_item_id == requested_work_item_id)
+        .unwrap();
+    assert_eq!(selected.detail_state(), Some("open"));
+    assert!(matches!(
+        &selected.item,
+        TurnItem::CommandExecution {
+            display: ToolDisplayPayload::Shell { .. },
+            ..
+        }
+    ));
+    assert!(
+        details
+            .items
+            .iter()
+            .any(|r| r.work_item_id == page.items[1].work_item_id && r == &page.items[1])
+    );
 }
 
 #[pioneer_postgres_test::postgres_test(flavor = "multi_thread", worker_threads = 2)]

@@ -1760,6 +1760,7 @@ mod tests {
                 turn_id: turn.to_string(),
             },
             params: pioneer_protocol::TurnWorkItemsGetParams {
+                detail_ids: Vec::new(),
                 thread_id: "a".into(),
                 turn_id: turn.to_string(),
                 work_item_ids: (0..count).map(|id| format!("item-{id}")).collect(),
@@ -1784,6 +1785,7 @@ mod tests {
                 turn_id: "turn".into(),
             },
             params: pioneer_protocol::TurnWorkItemsGetParams {
+                detail_ids: Vec::new(),
                 thread_id: "a".into(),
                 turn_id: "turn".into(),
                 work_item_ids: ids,

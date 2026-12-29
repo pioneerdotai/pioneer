@@ -2965,6 +2965,7 @@ impl ClientCore {
                                 turn_id: turn_id.clone(),
                             },
                             params: pioneer_protocol::TurnWorkItemsGetParams {
+                                detail_ids: Vec::new(),
                                 thread_id,
                                 turn_id,
                                 work_item_ids: reconciliation.running_work_item_ids,
@@ -8741,6 +8742,7 @@ mod tests {
                 turn_id: "turn".into(),
             },
             params: TurnWorkItemsGetParams {
+                detail_ids: Vec::new(),
                 thread_id: "a".into(),
                 turn_id: "turn".into(),
                 work_item_ids: (0..405).map(|index| format!("item-{index}")).collect(),
@@ -12257,6 +12259,7 @@ mod tests {
                                 turn_id: "turn".into(),
                             },
                             params: TurnWorkItemsGetParams {
+                                detail_ids: Vec::new(),
                                 thread_id: "a".into(),
                                 turn_id: "turn".into(),
                                 work_item_ids: vec![work_item_id.clone(), removed_id.clone()],
@@ -12551,6 +12554,7 @@ mod tests {
                     turn_id: "turn".into(),
                 },
                 params: TurnWorkItemsGetParams {
+                    detail_ids: Vec::new(),
                     thread_id: "a".into(),
                     turn_id: "turn".into(),
                     work_item_ids: (0..405).map(|ix| format!("item-{ix}")).collect(),
@@ -12676,6 +12680,7 @@ mod tests {
                         turn_id: "turn".into(),
                     },
                     params: TurnWorkItemsGetParams {
+                        detail_ids: Vec::new(),
                         thread_id: "a".into(),
                         turn_id: "turn".into(),
                         work_item_ids: ids.clone(),
@@ -12788,6 +12793,7 @@ mod tests {
                         SemanticTimelineRequestAction::TurnWorkItemsGet {
                             key: key.clone(),
                             params: TurnWorkItemsGetParams {
+                                detail_ids: Vec::new(),
                                 thread_id: "a".into(),
                                 turn_id: "turn".into(),
                                 work_item_ids: vec!["blocked-required".into()],
@@ -12838,6 +12844,7 @@ mod tests {
                         SemanticTimelineRequestAction::TurnWorkItemsGet {
                             key: key.clone(),
                             params: TurnWorkItemsGetParams {
+                                detail_ids: Vec::new(),
                                 thread_id: "a".into(),
                                 turn_id: "turn".into(),
                                 work_item_ids: vec!["item-0".into(), "fresh-required".into()],
@@ -12878,6 +12885,7 @@ mod tests {
                         SemanticTimelineRequestAction::TurnWorkItemsGet {
                             key: key.clone(),
                             params: TurnWorkItemsGetParams {
+                                detail_ids: Vec::new(),
                                 thread_id: "a".into(),
                                 turn_id: "turn".into(),
                                 work_item_ids: vec!["trailing-old".into()],
@@ -12955,6 +12963,7 @@ mod tests {
                             SemanticTimelineRequestAction::TurnWorkItemsGet {
                                 key: key.clone(),
                                 params: TurnWorkItemsGetParams {
+                                    detail_ids: Vec::new(),
                                     thread_id: "a".into(),
                                     turn_id: "turn".into(),
                                     work_item_ids: vec!["item-0".into()],
@@ -13107,6 +13116,7 @@ mod tests {
                                 turn_id: "turn".into(),
                             },
                             params: TurnWorkItemsGetParams {
+                                detail_ids: Vec::new(),
                                 thread_id: "a".into(),
                                 turn_id: "turn".into(),
                                 work_item_ids: vec!["item-0".into()],
@@ -13419,6 +13429,7 @@ mod tests {
                         turn_id: "expected".into(),
                     },
                     params: TurnWorkItemsGetParams {
+                        detail_ids: Vec::new(),
                         thread_id: "a".into(),
                         turn_id: "expected".into(),
                         work_item_ids: vec!["item".into()],
@@ -18500,6 +18511,31 @@ impl ClientCore {
                 } else {
                     params.work_item_ids =
                         params.work_item_ids[request.work_items.next..end].to_vec();
+                    // Re-evaluate disclosure at dispatch, after coalescing and chunking.
+                    let registry = self
+                        .thread_registry
+                        .lock()
+                        .expect("thread registry poisoned");
+                    let range = registry
+                        .stores
+                        .get(&request.id)?
+                        .semantic
+                        .thread(&request.id)
+                        .and_then(|t| t.work_range(&params.turn_id));
+                    params.detail_ids = params
+                        .work_item_ids
+                        .iter()
+                        .filter(|id| {
+                            matches!(
+                                range
+                                    .and_then(|r| r.item(id))
+                                    .and_then(|i| i.detail_state()),
+                                Some("loading" | "open")
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    drop(registry);
                     Some((
                         pioneer_protocol::constants::methods::TURN_WORK_ITEMS_GET,
                         serde_json::to_value(params).expect("items params"),
@@ -18851,13 +18887,25 @@ impl ClientCore {
                     );
                 }
             }
-            Err(error) if !preserve_failure_status => set_request_status(
-                &mut store.semantic,
-                &key,
-                TimelineRequestStatus::Failed {
+            Err(error) if !preserve_failure_status => {
+                let status = TimelineRequestStatus::Failed {
                     message: format!("{error:#}"),
-                },
-            ),
+                };
+                if let SemanticTimelineRequestKey::TurnWorkItems { turn_id, .. } = &key {
+                    // Only this batch's pending disclosures are released below.
+                    // A tap queued behind it still owns its loading indicator.
+                    if let Some(range) = store
+                        .semantic
+                        .threads_by_id
+                        .get_mut(&request.id)
+                        .and_then(|t| t.work_ranges_by_turn.get_mut(turn_id))
+                    {
+                        range.request_status = status;
+                    }
+                } else {
+                    set_request_status(&mut store.semantic, &key, status);
+                }
+            }
             Err(_) => {}
         }
         if let Some(obs) = &request.history_observation {
@@ -18947,6 +18995,24 @@ impl ClientCore {
             }
             None => None,
         };
+        // A stale response may lose admission to a concurrent live update.
+        // Don't leave a spinner behind when no follow-up read owns it.
+        if let SemanticTimelineRequestKey::TurnWorkItems { turn_id, .. } = &key
+            && let Some(range) = registry
+                .stores
+                .get_mut(&request.id)
+                .and_then(|s| s.semantic.threads_by_id.get_mut(&request.id))
+                .and_then(|t| t.work_ranges_by_turn.get_mut(turn_id))
+        {
+            for id in request.work_items.baseline.keys() {
+                if !matches!(&next, Some(SemanticTimelineRequestAction::TurnWorkItemsGet { params, .. }) if params.work_item_ids.contains(id))
+                    && let Some(item) = range.items_by_id.get_mut(id)
+                    && item.detail_state() == Some("loading")
+                {
+                    item.collapse_detail();
+                }
+            }
+        }
         if next.is_some() && matches!(key, SemanticTimelineRequestKey::TurnWorkInitial { .. }) {
             let store = registry.stores.get_mut(&request.id).expect("request owner");
             set_request_status(
@@ -19113,7 +19179,23 @@ fn set_request_status(
         TurnWorkBefore { turn_id, .. }
         | TurnWorkAfter { turn_id, .. }
         | TurnWorkItems { turn_id, .. } => {
-            thread.work_range_mut(turn_id.clone()).request_status = status
+            let range = thread.work_range_mut(turn_id.clone());
+            if matches!(key, TurnWorkItems { .. })
+                && matches!(
+                    status,
+                    crate::timeline::semantic::TimelineRequestStatus::Failed { .. }
+                        | crate::timeline::semantic::TimelineRequestStatus::Idle
+                )
+            {
+                for item in range
+                    .items_by_id
+                    .values_mut()
+                    .filter(|i| i.detail_state() == Some("loading"))
+                {
+                    item.set_detail_state("collapsed");
+                }
+            }
+            range.request_status = status
         }
     }
 }
@@ -19202,6 +19284,7 @@ fn thread_reconcile_actions(
                     turn_id: n.turn_id.clone(),
                 },
                 params: pioneer_protocol::TurnWorkItemsGetParams {
+                    detail_ids: Vec::new(),
                     thread_id: n.thread_id.clone(),
                     turn_id: n.turn_id.clone(),
                     work_item_ids: ids,
@@ -19988,6 +20071,26 @@ impl ClientCore {
         if registry.has_visible_thread_view(id) {
             return;
         }
+        // A retained thread can keep receiving updates after its last view
+        // exits. Stop requesting bodies, including for queued refreshes.
+        let mut collapsed = false;
+        if !registry.timeline.has_current_demand(id)
+            && let Some(thread) = registry
+                .stores
+                .get_mut(id)
+                .and_then(|s| s.semantic.threads_by_id.get_mut(id))
+        {
+            for item in thread
+                .work_ranges_by_turn
+                .values_mut()
+                .flat_map(|r| r.items_by_id.values_mut())
+            {
+                if matches!(item.detail_state(), Some("loading" | "open")) {
+                    item.collapse_detail();
+                    collapsed = true;
+                }
+            }
+        }
         // The subscription may still serve a send. Drop just the departed
         // view's request for a page, even if the ACK has not arrived yet.
         if !registry.timeline.has_current_demand(id)
@@ -20038,6 +20141,8 @@ impl ClientCore {
             if let Some(receipt) = store.subscription_receipt.as_mut() {
                 receipt.hydration_claimed = false;
             }
+        }
+        if cancelled || collapsed {
             let drafts = registry.publish(id);
             self.transition_directory(
                 &mut registry,
@@ -23069,9 +23174,70 @@ impl ClientCore {
                     .strip_prefix(crate::timeline::semantic_render::SEMANTIC_TURN_WORK_GROUP_PREFIX)
                 {
                     self.set_thread_turn_work_expanded(id, turn, expanded);
+                } else if row.starts_with("turn:") && row.contains(":work:") {
+                    self.set_work_item_expanded(id, row, expanded);
                 }
             }
         }
+    }
+
+    /// Return false for ordinary, locally expandable rows.
+    pub fn set_work_item_expanded(&self, id: &str, row: &str, expanded: bool) -> bool {
+        let Some(mut state) = self.existing_thread_timeline_mutation(id) else {
+            return false;
+        };
+        let Some(thread) = state.threads_by_id.get_mut(id) else {
+            return false;
+        };
+        let Some(item) = thread
+            .work_ranges_by_turn
+            .values_mut()
+            .find_map(|r| r.items_by_id.get_mut(row))
+        else {
+            return false;
+        };
+        let Some(current) = item.detail_state() else {
+            return false;
+        };
+        if expanded == matches!(current, "loading" | "open") {
+            return true;
+        }
+        if !expanded {
+            item.collapse_detail();
+            return true;
+        }
+        let turn = item.turn_id.clone();
+        item.set_detail_state("loading");
+        let generation = state.registry.stores[id].generation;
+        drop(state);
+        let result = self.schedule_thread_semantic_request_generation(
+            SemanticTimelineRequestAction::TurnWorkItemsGet {
+                key: SemanticTimelineRequestKey::TurnWorkItems {
+                    thread_id: id.to_owned(),
+                    turn_id: turn.clone(),
+                },
+                params: pioneer_protocol::TurnWorkItemsGetParams {
+                    thread_id: id.to_owned(),
+                    turn_id: turn.clone(),
+                    work_item_ids: vec![row.to_owned()],
+                    detail_ids: Vec::new(),
+                },
+            },
+            Some(generation),
+        );
+        if result.is_err()
+            && let Some(mut state) = self.existing_thread_timeline_mutation(id)
+            && state.registry.stores[id].generation == generation
+            && let Some(item) = state
+                .threads_by_id
+                .get_mut(id)
+                .and_then(|t| t.work_ranges_by_turn.get_mut(&turn))
+                .and_then(|r| r.items_by_id.get_mut(row))
+            && item.detail_state() == Some("loading")
+        {
+            item.set_detail_state("collapsed");
+        }
+        true
     }
 
     pub fn set_thread_turn_work_expanded(&self, id: &str, turn: &str, expanded: bool) -> bool {
@@ -23105,6 +23271,7 @@ impl ClientCore {
                         turn_id: turn.to_owned(),
                     },
                     params: pioneer_protocol::TurnWorkItemsGetParams {
+                        detail_ids: Vec::new(),
                         thread_id: id.to_owned(),
                         turn_id: turn.to_owned(),
                         work_item_ids: stale,
@@ -23177,6 +23344,7 @@ impl ClientCore {
                             turn_id: turn_id.clone(),
                         },
                         params: pioneer_protocol::TurnWorkItemsGetParams {
+                            detail_ids: Vec::new(),
                             thread_id: id.to_owned(),
                             turn_id: turn_id.clone(),
                             work_item_ids,

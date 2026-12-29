@@ -748,7 +748,6 @@ pub struct MessageProcessor {
     progress_items: Arc<Mutex<ProgressItemRegistry>>,
     agent_action_bindings:
         Arc<Mutex<HashMap<String, agent_action_tools::AgentActionRuntimeBinding>>>,
-    parent_timeline_targets: Arc<Mutex<HashMap<String, agent_runtime::ParentTimelineTarget>>>,
     user_turn_cancel_intents: Arc<Mutex<HashMap<(String, String), UserTurnCancellationIntent>>>,
     cli_runtime_pending_turn_events:
         Arc<Mutex<HashMap<CLIRuntimePendingTurnEventKey, Vec<CLIRuntimePendingTurnEvent>>>>,
@@ -1482,7 +1481,6 @@ impl MessageProcessor {
             progress_item_type_lookup_count: Arc::new(AtomicU64::new(0)),
             progress_items: Arc::new(Mutex::new(ProgressItemRegistry::default())),
             agent_action_bindings: Arc::new(Mutex::new(HashMap::new())),
-            parent_timeline_targets: Arc::new(Mutex::new(HashMap::new())),
             user_turn_cancel_intents: Arc::new(Mutex::new(HashMap::new())),
             cli_runtime_pending_turn_events: Arc::new(Mutex::new(HashMap::new())),
             cli_runtime_pending_turn_server_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -6124,7 +6122,6 @@ impl MessageProcessor {
             progress_item_type_lookup_count: Arc::new(AtomicU64::new(0)),
             progress_items: Arc::new(Mutex::new(ProgressItemRegistry::default())),
             agent_action_bindings: Arc::new(Mutex::new(HashMap::new())),
-            parent_timeline_targets: Arc::new(Mutex::new(HashMap::new())),
             user_turn_cancel_intents: Arc::new(Mutex::new(HashMap::new())),
             cli_runtime_pending_turn_events: Arc::new(Mutex::new(HashMap::new())),
             cli_runtime_pending_turn_server_requests: Arc::new(Mutex::new(HashMap::new())),

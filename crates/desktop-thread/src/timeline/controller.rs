@@ -73,6 +73,26 @@ impl DesktopTimelineController {
         window: &mut Window,
         cx: &mut Context<TimelineView>,
     ) {
+        if let Some(detail) = view
+            .thread_timeline_view_state
+            .model
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .rows()
+                    .iter()
+                    .find(|row| row.id().as_str() == entry_id)
+            })
+            .and_then(|row| row.item())
+            .and_then(|i| i.work_detail())
+        {
+            if detail != "loading" {
+                view.client
+                    .set_work_item_expanded(&view.thread_id, entry_id, detail != "open");
+            }
+            return;
+        }
         let expanded = &mut view.thread_timeline_view_state.expanded;
         if !expanded.remove(entry_id) {
             expanded.insert(entry_id.to_owned());

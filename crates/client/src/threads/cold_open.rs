@@ -326,6 +326,7 @@ impl ClientCore {
                             turn_id: reconciliation.turn_id.clone(),
                         },
                         params: pioneer_protocol::TurnWorkItemsGetParams {
+                            detail_ids: Vec::new(),
                             thread_id: reconciliation.thread_id,
                             turn_id: reconciliation.turn_id,
                             work_item_ids: reconciliation.running_work_item_ids,
