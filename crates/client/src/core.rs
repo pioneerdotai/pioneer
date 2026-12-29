@@ -4280,6 +4280,12 @@ mod tests {
         assert_eq!(observed.thread().unwrap().name, fixture_thread.name);
         assert!(live::snapshot().unwrap().journal.iter().any(|record| matches!(&record.payload,
             JournalPayload::Work(w) if w.context.parent == Some(event_context.token) && w.context.kind == WorkKind::ClientPublication)));
+        let _visible = core.subscribe(
+            ClientScope::Timeline {
+                thread_id: "thread".into(),
+            },
+            NonZeroUsize::new(4).unwrap(),
+        );
         let (sender, rx) = crate::threads::history_scheduler::channel();
 
         *core.thread_request_sender.lock().unwrap() = Some(sender.clone());

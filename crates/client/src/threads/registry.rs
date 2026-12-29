@@ -7360,6 +7360,82 @@ mod tests {
     }
 
     #[test]
+    fn retired_binding_read_preserves_the_last_confirmed_binding() {
+        let core = crate::catalog_test_support::settings_client();
+        core.upsert_thread(thread("a", "ws"));
+        core.upsert_thread(thread("b", "ws"));
+        core.activate_thread(Some("a"), Some("ws"));
+        let binding = pioneer_protocol::CLIRuntimeThreadBinding {
+            workspace_id: "ws".into(),
+            thread_id: "a".into(),
+            runtime_id: "codex".into(),
+            runtime_kind: pioneer_protocol::CLIAgentRuntimeKind::Codex,
+            status: "ready".into(),
+        };
+        core.set_thread_cli_binding("a", Some(binding.clone()));
+        let generation = core.thread_operation_token("a").unwrap().generation;
+        let prepare = || {
+            core.prepare_thread_cli_binding_request("a".into(), "ws".into(), generation)
+                .unwrap()
+        };
+        let retired = prepare();
+        let late = prepare();
+        core.activate_thread(Some("b"), Some("ws"));
+        let (sender, receiver) = crate::threads::history_scheduler::channel();
+        *core.thread_request_sender.lock().unwrap() = Some(sender);
+        core.schedule_thread_cli_binding("a", "ws").unwrap();
+        assert!(receiver.take_ready_by(|_| true).is_none());
+        (late.apply)(&core, Ok(serde_json::json!({})), None);
+        assert_eq!(
+            core.thread_snapshot("a").unwrap().cli_binding(),
+            Some(&binding)
+        );
+
+        core.activate_thread(Some("a"), Some("ws"));
+        (retired.apply)(
+            &core,
+            Err(anyhow::anyhow!("History request authority retired")),
+            None,
+        );
+        assert_eq!(
+            core.thread_snapshot("a").unwrap().cli_binding(),
+            Some(&binding)
+        );
+        (prepare().apply)(&core, Ok(serde_json::json!({})), None);
+        assert!(core.thread_snapshot("a").unwrap().cli_binding().is_none());
+
+        core.set_thread_cli_binding("a", Some(binding));
+        let denied = crate::rpc::JsonRpcResponseError::server(
+            Some(pioneer_protocol::FORBIDDEN_CODE),
+            "forbidden",
+            None,
+        );
+        let pending = prepare();
+        core.activate_thread(Some("b"), Some("ws"));
+        (pending.apply)(&core, Err(denied.into()), None);
+        assert!(core.thread_snapshot("a").unwrap().cli_binding().is_none());
+    }
+
+    #[test]
+    fn leaving_threads_retires_binding_even_if_navigation_remembers_the_thread() {
+        let core = crate::catalog_test_support::settings_client();
+        core.upsert_thread(thread("a", "ws"));
+        core.activate_thread(Some("a"), Some("ws"));
+        let (sender, receiver) = crate::threads::history_scheduler::channel();
+        *core.thread_request_sender.lock().unwrap() = Some(sender);
+        core.schedule_thread_cli_binding("a", "ws").unwrap();
+        let (reservation, _job) = receiver.take_ready_by(|_| true).unwrap();
+        core.navigate(
+            crate::navigation::NavigationIntent::Navigate {
+                destination: crate::navigation::SemanticDestination::Apps,
+            },
+            None,
+        );
+        assert_eq!(core.active_thread_id().as_deref(), Some("a"));
+        assert!(!receiver.applicable(reservation));
+    }
+
+    #[test]
     fn canonical_history_scheduler_enforces_two_active_semantic_reservations() {
         let core = crate::catalog_test_support::settings_client();
         let (sender, receiver) = crate::threads::history_scheduler::channel();
@@ -19564,6 +19640,17 @@ impl ThreadRegistry {
         !retired.is_empty()
     }
 
+    fn needs_cli_binding(&self, id: &str) -> bool {
+        (matches!(
+            self.navigation.destination(),
+            crate::navigation::SemanticDestination::Threads
+        ) && self.navigation.active_thread_id() == Some(id))
+            || self
+                .stores
+                .get(id)
+                .is_some_and(|store| store.demand == ClientDemand::Visible)
+    }
+
     fn controller_request_current(&self, request: &ThreadControllerRequest) -> bool {
         use ThreadControllerRequest as R;
         match request {
@@ -19646,12 +19733,7 @@ impl ClientCore {
             .thread_registry
             .lock()
             .expect("thread registry poisoned");
-        if registry.navigation.active_thread_id() == Some(id)
-            || registry
-                .stores
-                .get(id)
-                .is_some_and(|store| store.demand == ClientDemand::Visible)
-        {
+        if registry.needs_cli_binding(id) {
             return;
         }
         let retired = sender.retire_history(
@@ -21428,6 +21510,7 @@ impl ClientCore {
             .expect("thread request sender poisoned")
             .clone();
         let sender = sender.ok_or_else(|| anyhow::anyhow!("History worker unavailable"))?;
+        self.retire_thread_controller_jobs();
         let mut registry = self
             .thread_registry
             .lock()
@@ -21436,9 +21519,12 @@ impl ClientCore {
             !self.is_stopped() && registry.require(id, workspace),
             "Binding source retired"
         );
+        // Navigation retires this job under the same lock. A delayed mount
+        // must not enqueue it again after the last visible view has left.
+        if !registry.needs_cli_binding(id) {
+            return Ok(());
+        }
         let generation = registry.stores[id].generation;
-        drop(registry);
-        self.retire_thread_controller_jobs();
         sender
             .send(ThreadControllerRequest::Binding {
                 id: id.into(),
@@ -22263,8 +22349,24 @@ impl ClientCore {
             apply: Box::new(move |core, response, authority| {
                 let id = id.as_str();
                 let workspace = workspace.as_str();
-                let result: anyhow::Result<pioneer_protocol::CLIRuntimeThreadBindingGetResponse> =
-                    response.and_then(|v| Ok(serde_json::from_value(v)?));
+                // Retirement, overload and transport errors carry no binding state.
+                // An explicit loss of access still invalidates the cached binding.
+                let (binding, access_lost) = match response {
+                    Ok(value) => {
+                        let reply: pioneer_protocol::CLIRuntimeThreadBindingGetResponse =
+                            serde_json::from_value(value).ok()?;
+                        if reply.binding.as_ref().is_some_and(|binding| {
+                            binding.thread_id != id || binding.workspace_id != workspace
+                        }) {
+                            return None;
+                        }
+                        (reply.binding, false)
+                    }
+                    Err(error) if crate::rpc::json_rpc_authorization_failure(&error).is_some() => {
+                        (None, true)
+                    }
+                    Err(_) => return None,
+                };
                 if core.current_auth_ticket() != auth
                     || core.gateway_session().startup.transport_revision != revision
                 {
@@ -22282,6 +22384,9 @@ impl ClientCore {
                 if transport_guard.as_ref().is_some_and(|a| !a.1) {
                     return None;
                 }
+                if !access_lost && !registry.needs_cli_binding(id) {
+                    return None;
+                }
                 let Some(store) = registry
                     .stores
                     .get_mut(id)
@@ -22289,13 +22394,10 @@ impl ClientCore {
                 else {
                     return None;
                 };
-                if core.is_stopped() {
+                if core.is_stopped() || store.cli_binding == binding {
                     return None;
                 }
-                store.cli_binding = result
-                    .ok()
-                    .and_then(|r| r.binding)
-                    .filter(|binding| binding.thread_id == id && binding.workspace_id == workspace);
+                store.cli_binding = binding;
                 drop(transport_guard);
                 drop(authority_guard);
                 let drafts = registry.publish(id);
