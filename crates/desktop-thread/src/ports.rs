@@ -241,7 +241,7 @@ impl ThreadAudioRequest {
         presentation: ThreadPresentationOperation,
         plan: ComposerOperationPlan,
     ) -> Self {
-        assert_eq!(presentation.thread_id(), plan.identity.thread_id);
+        assert_eq!(presentation.thread_id(), plan.identity.target_thread_id());
         Self { presentation, plan }
     }
     pub fn presentation(&self) -> &ThreadPresentationOperation {
