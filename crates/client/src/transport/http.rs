@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use pioneer_protocol::{AuthSecretString, AuthSessionId, GatewayId};
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    IF_NONE_MATCH, IF_RANGE, RANGE,
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, RANGE,
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -595,6 +595,9 @@ impl GatewayHttpExecutor for ReqwestGatewayHttpExecutor {
         let mut builder = self
             .client
             .request(method, request.url)
+            // Storage verifies the original strong ETag, byte length and range offsets.
+            // Proxy compression can weaken the ETag and drop Content-Length on GET.
+            .header(ACCEPT_ENCODING, "identity")
             .header(AUTHORIZATION, authorization)
             .header(PIONEER_PROTOCOL_VERSION_HEADER, PIONEER_PROTOCOL_VERSION);
         if let Some(value) = request.range {
@@ -877,6 +880,97 @@ mod tests {
             authority,
             executor,
         )
+    }
+
+    #[tokio::test]
+    async fn html_download_preserves_the_verified_representation_through_a_compressing_proxy() {
+        use crate::artifacts::http_download::{
+            ArtifactHttpDownloadRequest, ArtifactHttpDownloadService,
+        };
+        use flate2::{Compression, write::GzEncoder};
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut access = access();
+        access.gateway_base_url = GatewayBaseUrl::parse_presentation(&format!(
+            "http://{}/",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let authority = Arc::new(FakeAuthority {
+            access: Mutex::new(access.clone()),
+            refreshes: AtomicUsize::new(0),
+            terminal: None,
+        });
+        let session = GatewayHttpSession::from_access(&access, authority).unwrap();
+        let html = "<p>Interactive chart</p>".repeat(512);
+        let digest = hex::encode(Sha256::digest(html.as_bytes()));
+        let etag = format!("\"sha256-{digest}\"");
+        let source = html.clone();
+        let proxy = tokio::spawn(async move {
+            for method in ["HEAD", "GET"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                assert!(
+                    lines
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .starts_with(method)
+                );
+                let mut gzip = false;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("accept-encoding")
+                    {
+                        gzip = value.contains("gzip");
+                    }
+                }
+                // An edge may leave HEAD intact but weaken the ETag on compressed GETs.
+                let mut response = String::from(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n",
+                );
+                let body = if gzip && method == "GET" {
+                    response.push_str(&format!("Content-Encoding: gzip\r\nETag: W/{etag}\r\n"));
+                    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                    encoder.write_all(source.as_bytes()).unwrap();
+                    encoder.finish().unwrap()
+                } else {
+                    response.push_str(&format!("ETag: {etag}\r\n"));
+                    source.as_bytes().to_vec()
+                };
+                response.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+                socket.write_all(response.as_bytes()).await.unwrap();
+                if method == "GET" {
+                    socket.write_all(&body).await.unwrap();
+                }
+            }
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let request = ArtifactHttpDownloadRequest {
+            gateway_profile_id: "profile".into(),
+            workspace_id: "workspace".into(),
+            artifact_id: "chart".into(),
+            version_id: "version".into(),
+            display_name: "chart.html".into(),
+            expected_size_bytes: html.len() as u64,
+            expected_sha256: digest,
+        };
+        let result = ArtifactHttpDownloadService::new(session, temp.path())
+            .download(request, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        proxy.await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(result.local_path.as_path()).unwrap(),
+            html
+        );
     }
 
     #[tokio::test]
