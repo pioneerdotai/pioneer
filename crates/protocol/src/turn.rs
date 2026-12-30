@@ -4671,31 +4671,26 @@ pub struct ToolRecoveryView {
 }
 
 pub const CUA_TOOL_NAMES: &[&str] = &[
+    "cua_active_context",
     "cua_click",
     "cua_clipboard_read",
     "cua_clipboard_write",
     "cua_drag",
-    "cua_get_cursor_position",
+    "cua_get_agent_cursor_state",
     "cua_get_desktop_state",
-    "cua_get_screen_size",
     "cua_get_window_state",
-    "cua_hotkey",
+    "cua_hover",
     "cua_invoke_menu",
     "cua_list_apps",
     "cua_list_windows",
     "cua_press_key",
+    "cua_screen_lock",
     "cua_scroll",
     "cua_set_window_frame",
     "cua_type_text",
-    "cua_verify_state",
     "cua_get_browser_state",
     "cua_browser_prepare",
-    "cua_browser_navigate",
-    "cua_browser_click",
-    "cua_browser_type",
-    "cua_browser_select",
-    "cua_browser_dialog",
-    "cua_browser_set_input_files",
+    "cua_browser_cdp",
 ];
 
 impl ToolOutputPolicySnapshot {

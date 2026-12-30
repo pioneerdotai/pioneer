@@ -33,6 +33,20 @@ native architecture checks.
    Persistent data stays under the Gateway data home in `postgres/data` and
    `app-services/kividb` respectively.
 
+## Updating Cua Driver
+
+From the repository root, run `python3 scripts/packaging/update-cua.py 0.90.0`
+with the desired release version (Python 3.11+ and Cargo). The script updates
+the SDK tag and lockfile, the packaged binaries' checksums, license hashes and
+the native tool schemas already selected by Pioneer. It does not build or
+launch the driver.
+
+Review SDK changes in Gateway and compare the browser schemas in
+[browser_catalog.rs](../../crates/tools/src/handlers/computer_use/browser_catalog.rs)
+with the driver's `cua-driver-core/src/browser/tools.rs`. New upstream tools
+require a separate review of permissions and observation requirements before
+adding them to `CUA_TOOL_NAMES`. Gateway owns the session and cursor setup.
+
 ## Upgrading the standalone server
 
 Older default CLI installers reject unknown runtime directories. For the first

@@ -112,17 +112,25 @@ pub fn is_passive_operation(name: &str) -> bool {
             | "get_browser_state"
             | "list_apps"
             | "list_windows"
-            | "get_screen_size"
-            | "get_cursor_position"
+            | "active_context"
+            | "get_agent_cursor_state"
+            | "screen_lock"
             | "clipboard_read"
-            | "verify_state"
     )
 }
-fn is_capture(name: &str) -> bool {
-    matches!(
-        name,
-        "get_window_state" | "get_desktop_state" | "get_browser_state"
-    )
+
+/// Desktop input needs a frame delivered to the model that also updates
+/// the driver's coordinate mapping. Metadata and previews don't provide both.
+pub fn is_capture(name: &str, arguments: &Value) -> bool {
+    match name {
+        "get_window_state" | "get_browser_state" => true,
+        "get_desktop_state" => {
+            arguments.get("metadata_only").is_none()
+                && arguments.get("display_only") != Some(&Value::Bool(true))
+                && arguments.get("screenshot_out_file").is_none()
+        }
+        _ => false,
+    }
 }
 
 pub fn materialize_computer_use_domain_bundle(
@@ -181,7 +189,8 @@ impl ToolHandler for ComputerUseHandler {
                 "A successfully delivered fresh CUA observation is required before input.".into(),
             ));
         }
-        if is_capture(name) || !is_passive_operation(name) {
+        let capture = is_capture(name, &arguments);
+        if capture || !is_passive_operation(name) {
             guard.observed = false;
         }
         let delivery = Arc::new(DeliveryReceipt {
@@ -205,7 +214,7 @@ impl ToolHandler for ComputerUseHandler {
                 .pointer("/structuredContent/status")
                 .and_then(Value::as_str)
                 != Some("refused");
-        if is_capture(name) && success {
+        if capture && success {
             // Only the actual injected backend's result supplies this context.
             // External JSON/name matching never reaches this receipt constructor.
             *delivery.observation.lock().unwrap() = Some(
