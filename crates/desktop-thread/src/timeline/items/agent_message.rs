@@ -1,5 +1,8 @@
 use super::super::TimelineRowTopSpacing;
-use super::super::layout::{TIMELINE_MESSAGE_END_BOTTOM_SPACING, is_standalone_media};
+use super::super::layout::{
+    TIMELINE_GROUP_MESSAGE_GAP, TIMELINE_ITEM_BOTTOM_SPACING, TIMELINE_MESSAGE_END_BOTTOM_SPACING,
+    is_standalone_media,
+};
 use super::super::markdown::CodeHighlightPolicy;
 use crate::assets::PioneerIconName;
 use crate::timeline::row_view::RowPresentation;
@@ -94,28 +97,26 @@ impl RowPresentation {
         let copy_text = text.to_owned();
         let code_highlight_policy = CodeHighlightPolicy::for_timeline_status(item_view.status);
 
+        let body = v_flex()
+            .w_full()
+            .gap(TIMELINE_ITEM_BOTTOM_SPACING + TIMELINE_GROUP_MESSAGE_GAP)
+            .children(self.html_body());
+        let has_text = markdown.map_or_else(
+            || !text.trim().is_empty(),
+            |document| !document.nodes.is_empty(),
+        );
+        let text_body = has_text.then(|| {
+            self.render_markdown_auto(
+                item_view.id.as_str(),
+                text,
+                markdown,
+                code_highlight_policy,
+                cx,
+            )
+        });
+
         if content.task_timeline {
-            let body_element = if let Some(document) = markdown {
-                self.render_markdown_document(
-                    item_view.id.as_str(),
-                    document,
-                    code_highlight_policy,
-                    cx,
-                )
-            } else {
-                self.render_markdown_auto(
-                    item_view.id.as_str(),
-                    text,
-                    None,
-                    CodeHighlightPolicy::Disabled,
-                    cx,
-                )
-            };
-            let body_element = v_flex()
-                .w_full()
-                .children(self.html_body())
-                .child(body_element)
-                .into_any_element();
+            let body_element = body.children(text_body).into_any_element();
             let open = expanded;
             let entry_id = entry.id.clone();
 
@@ -234,27 +235,9 @@ impl RowPresentation {
                     menu
                 })
                 .child(
-                    v_flex()
-                        .w_full()
-                        .overflow_hidden()
-                        .children(self.html_body())
+                    body.overflow_hidden()
                         .when(media_count > 0, |this| this.child(media))
-                        .child(if let Some(document) = markdown {
-                            self.render_markdown_document(
-                                item_view.id.as_str(),
-                                document,
-                                code_highlight_policy,
-                                cx,
-                            )
-                        } else {
-                            self.render_markdown_auto(
-                                item_view.id.as_str(),
-                                text,
-                                None,
-                                CodeHighlightPolicy::Disabled,
-                                cx,
-                            )
-                        }),
+                        .children(text_body),
                 ),
         )
         .into_any_element()
