@@ -8,6 +8,8 @@
 //!
 //! - a verified immutable final file is reused without network or overwrite;
 //! - an invalid final file is moved out of the publish path before downloading;
+//! - full GETs may use gzip. All offsets, progress and verification refer to
+//!   decoded bytes, pinned to the strong ETag from the identity HEAD;
 //! - a partial file is resumed only when its persisted identity, size and ETag
 //!   match a fresh authenticated HEAD response;
 //! - changed/malformed integrity state restarts from an empty owned partial;
@@ -335,7 +337,9 @@ impl ArtifactHttpDownloadService {
     ) -> Result<GatewayHttpResponse, ArtifactHttpDownloadError> {
         let mut request =
             GatewayHttpRequest::get(storage_path.to_owned()).map_err(map_http_error)?;
-        if resume_from > 0 {
+        if resume_from == 0 {
+            request = request.with_gzip();
+        } else {
             request = request
                 .with_range(format!("bytes={resume_from}-"))
                 .and_then(|request| request.with_if_range(etag.to_owned()))
@@ -540,22 +544,37 @@ fn validate_get_response(
     representation: &CurrentRepresentation,
     resume_from: u64,
 ) -> Result<DownloadResponseMode, ArtifactHttpDownloadError> {
-    if response.head.etag.as_deref() != Some(representation.etag.as_str()) {
+    let head = &response.head;
+    // reqwest decodes gzip as a stream and removes the encoded Content-Length.
+    // A proxy may also weaken the original ETag. Only a fresh full stream can
+    // use that hint: HEAD pins the strong tag, and the write loop bounds and
+    // verifies the decoded size before the final SHA-256 check.
+    let streamed_full = resume_from == 0 && head.status == 200 && head.content_length.is_none();
+    let etag = head.etag.as_deref().map(|tag| {
+        if streamed_full {
+            tag.strip_prefix("W/").unwrap_or(tag)
+        } else {
+            tag
+        }
+    });
+    if etag != Some(representation.etag.as_str()) {
         return Err(integrity_failure("get_etag_mismatch"));
     }
     if resume_from == 0 {
-        return if response.head.status == 200
-            && response.head.content_length == Some(request.expected_size_bytes)
-            && response.head.content_range.is_none()
+        return if head.status == 200
+            && head
+                .content_length
+                .is_none_or(|length| length == request.expected_size_bytes)
+            && head.content_range.is_none()
         {
             Ok(DownloadResponseMode::FreshFull)
         } else {
             Err(ArtifactHttpDownloadError::InvalidResponse)
         };
     }
-    if response.head.status == 200
-        && response.head.content_length == Some(request.expected_size_bytes)
-        && response.head.content_range.is_none()
+    if head.status == 200
+        && head.content_length == Some(request.expected_size_bytes)
+        && head.content_range.is_none()
     {
         return Ok(DownloadResponseMode::RestartedFull);
     }
@@ -566,9 +585,9 @@ fn validate_get_response(
         request.expected_size_bytes.saturating_sub(1),
         request.expected_size_bytes
     );
-    if response.head.status == 206
-        && response.head.content_length == Some(remaining)
-        && response.head.content_range.as_deref() == Some(expected_content_range.as_str())
+    if head.status == 206
+        && head.content_length == Some(remaining)
+        && head.content_range.as_deref() == Some(expected_content_range.as_str())
     {
         Ok(DownloadResponseMode::ResumedPartial)
     } else {
@@ -1203,6 +1222,71 @@ pub(super) mod tests {
                     .exists()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn streamed_get_still_checks_the_tag_decoded_length_and_digest() {
+        use ArtifactHttpDownloadError::{Integrity, InvalidResponse};
+        let expected = b"hello";
+        let weak = format!("W/{}", etag(expected));
+        for (tag, body, error) in [
+            (
+                format!("W/{}", etag(b"other")),
+                expected.as_slice(),
+                Integrity,
+            ),
+            (weak.clone(), b"hell".as_slice(), InvalidResponse),
+            (weak.clone(), b"hello!".as_slice(), InvalidResponse),
+            (weak, b"other".as_slice(), Integrity),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let request = request(expected);
+            let http = FakeHttp::new(vec![
+                head(expected),
+                response_head(200, None, Some(tag), None, vec![Ok(body.to_vec())]),
+            ]);
+            let service = ArtifactHttpDownloadService::with_http(Arc::new(http), temp.path());
+            let result = service
+                .download(request.clone(), CancellationToken::new(), None)
+                .await;
+            assert_eq!(result.unwrap_err(), error);
+            let paths = owned_paths(temp.path(), &request);
+            assert!(!paths.cache.final_path.as_path().exists());
+            assert!(!paths.cache.part_path.as_path().exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_decoded_stream_resumes_with_the_strong_head_tag() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = b"hello world";
+        let request = request(bytes);
+        let http = Arc::new(FakeHttp::new(vec![
+            head(bytes),
+            response_head(
+                200,
+                None,
+                Some(format!("W/{}", etag(bytes))),
+                None,
+                vec![Ok(b"hello ".to_vec()), Err(GatewayHttpError::Transport)],
+            ),
+            head(bytes),
+            partial(bytes, 6, vec![b"world".to_vec()]),
+        ]));
+        let service = ArtifactHttpDownloadService::with_http(http.clone(), temp.path());
+        let error = service
+            .download(request.clone(), CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error, ArtifactHttpDownloadError::Transport);
+        let result = service
+            .download(request, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(result.local_path.as_path()).await.unwrap(), bytes);
+        let requests = http.requests();
+        assert_eq!(requests[3].range.as_deref(), Some("bytes=6-"));
+        assert_eq!(requests[3].if_range.as_deref(), Some(etag(bytes).as_str()));
     }
 
     #[tokio::test]

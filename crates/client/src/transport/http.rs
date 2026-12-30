@@ -88,6 +88,7 @@ pub enum GatewayHttpMethod {
 pub struct GatewayHttpRequest {
     method: GatewayHttpMethod,
     storage_path: String,
+    accept_gzip: bool,
     range: Option<String>,
     if_none_match: Option<String>,
     if_range: Option<String>,
@@ -114,10 +115,17 @@ impl GatewayHttpRequest {
         Ok(Self {
             method,
             storage_path: canonical,
+            accept_gzip: false,
             range: None,
             if_none_match: None,
             if_range: None,
         })
+    }
+
+    /// Opt in only for consumers that verify the decoded stream without a wire length.
+    pub(crate) fn with_gzip(mut self) -> Self {
+        self.accept_gzip = true;
+        self
     }
 
     pub fn with_range(mut self, value: impl Into<String>) -> Result<Self, GatewayHttpError> {
@@ -498,6 +506,10 @@ impl GatewayHttpSession {
             .execute(
                 PreparedGatewayHttpRequest {
                     method: request.method,
+                    accept_gzip: request.accept_gzip
+                        && request.method == GatewayHttpMethod::Get
+                        && request.range.is_none()
+                        && request.if_range.is_none(),
                     url,
                     access_token: access.access_token.clone(),
                     range: request.range.clone(),
@@ -542,6 +554,7 @@ impl GatewayHttpSession {
 #[derive(Clone)]
 struct PreparedGatewayHttpRequest {
     method: GatewayHttpMethod,
+    accept_gzip: bool,
     url: Url,
     access_token: AuthSecretString,
     range: Option<String>,
@@ -595,9 +608,14 @@ impl GatewayHttpExecutor for ReqwestGatewayHttpExecutor {
         let mut builder = self
             .client
             .request(method, request.url)
-            // Storage verifies the original strong ETag, byte length and range offsets.
-            // Proxy compression can weaken the ETag and drop Content-Length on GET.
-            .header(ACCEPT_ENCODING, "identity")
+            .header(
+                ACCEPT_ENCODING,
+                if request.accept_gzip {
+                    "gzip"
+                } else {
+                    "identity"
+                },
+            )
             .header(AUTHORIZATION, authorization)
             .header(PIONEER_PROTOCOL_VERSION_HEADER, PIONEER_PROTOCOL_VERSION);
         if let Some(value) = request.range {
@@ -932,6 +950,11 @@ mod tests {
                         gzip = value.contains("gzip");
                     }
                 }
+                assert_eq!(
+                    gzip,
+                    method == "GET",
+                    "only the full GET should negotiate gzip"
+                );
                 // An edge may leave HEAD intact but weaken the ETag on compressed GETs.
                 let mut response = String::from(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n",
@@ -940,7 +963,9 @@ mod tests {
                     response.push_str(&format!("Content-Encoding: gzip\r\nETag: W/{etag}\r\n"));
                     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
                     encoder.write_all(source.as_bytes()).unwrap();
-                    encoder.finish().unwrap()
+                    let encoded = encoder.finish().unwrap();
+                    assert!(encoded.len() < source.len());
+                    encoded
                 } else {
                     response.push_str(&format!("ETag: {etag}\r\n"));
                     source.as_bytes().to_vec()
