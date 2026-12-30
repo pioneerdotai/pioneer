@@ -76,14 +76,12 @@ members = [
 ]
 
 [workspace.package]
-version = "1.14.0"
+version = "1.15.0"
 edition = "2024"
 license = "MIT"
 authors = ["Pioneer Contributors"]
 
 [workspace.dependencies]
-microsandbox = { version = "=0.8.5", default-features = false, features = ["local", "net"] }
-microsandbox-metrics = "=0.8.5"
 # Local
 pioneer-compaction = { path = "crates/compaction" }
 pioneer-agent = { path = "crates/agent" }
@@ -166,6 +164,11 @@ cua-driver-sdk = { git = "https://github.com/trycua/cua", tag = "cua-driver-rs-v
 # Error handling
 anyhow = "1"
 
+# Sandboxing
+microsandbox = { version = "=0.8.5", default-features = false, features = ["local", "net"] }
+microsandbox-metrics = "=0.8.5"
+nono = { git = "https://github.com/nolabs-ai/nono", tag = "v0.66.0", default-features = false }
+
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -218,7 +221,6 @@ config = "0.15"
 dirs = "7"
 rand = "0.10"
 webclaw-core = { git = "https://github.com/0xMassi/webclaw", package = "webclaw-core", default-features = false }
-nono = { git = "https://github.com/nolabs-ai/nono", tag = "v0.66.0", default-features = false }
 scraper = "0.29"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = "0.10"
