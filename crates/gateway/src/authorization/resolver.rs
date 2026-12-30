@@ -1724,19 +1724,18 @@ impl AuthorizationResolver {
         if !allowed(ResourceAction::ThreadRead, access) {
             return Ok(false);
         }
+        if review.is_some() != (action == ResourceAction::TaskReview) {
+            return Ok(false);
+        }
         if let Some(task) = review {
-            let Some(target) = resolve_task_authorization_scope(
+            if !pioneer_crud::task_review_recipient_matches(
                 &self.store.database_connection(),
                 task,
-                Some(workspace),
-                Some(thread),
+                workspace,
+                thread,
+                principal,
             )
             .await?
-            else {
-                return Ok(false);
-            };
-            if target.initiating_principal_id.as_ref() != Some(principal)
-                || target.root_thread_id.as_deref() != Some(thread)
             {
                 return Ok(false);
             }

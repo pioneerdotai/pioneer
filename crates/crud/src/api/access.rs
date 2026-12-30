@@ -44,7 +44,7 @@ pub use pioneer_crud_access::authorization_scope::{
     resolve_runtime_draft_artifact_authorization_scope, resolve_session_authorization_scope,
     resolve_task_authorization_scope, resolve_thread_authorization_scope,
     resolve_thread_start_authorization_scope, resolve_turn_authorization_scope,
-    resolve_workspace_authorization_scope,
+    resolve_workspace_authorization_scope, task_review_recipient_matches,
 };
 pub use pioneer_crud_access::identity::{
     ActorReferenceRow, ActorResourceKind, GATEWAY_SINGLETON_KEY, GatewayIdentityRecord,

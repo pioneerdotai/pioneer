@@ -293,6 +293,10 @@ async fn push_notification_turn_replay_and_obsolete_status() {
             let mut update = row.into_active_model();
             update.status = Set(state.to_owned());
             update.send_mode = Set(Some("agent".to_owned()));
+            if state == status {
+                // A malformed presentation snapshot must not hide the terminal event.
+                update.mentions_json = Set(json!("broken").to_string());
+            }
             row = update.update(&conn).await.unwrap();
         }
         let key = claim(
@@ -333,8 +337,11 @@ async fn push_notification_mention_is_personal_and_disappears_on_edit() {
             .is_none()
     );
     row.initiated_by_actor_id = Set(Some("P00000000000000000402".into()));
-    row.mentions_json = Set("[]".into());
+    // The previous value may be a JSON object. It neither emits a mention
+    // nor counts as a previous mention once the list is repaired.
+    row.mentions_json = Set(mention.to_string());
     let mut row = row.update(&conn).await.unwrap().into_active_model();
+    assert_no_launch_push(db).await;
     row.mentions_json = Set(json!([mention, mention]).to_string());
     let mut row = row.update(&conn).await.unwrap().into_active_model();
     let key = claim(
@@ -565,12 +572,34 @@ async fn push_notification_review_uses_admission_round_and_human_policy() {
     .await
     .unwrap();
     db.append_task_event(enter, now).await.unwrap();
-    let key = claim(
-        &f.processor,
+    let mut job = claim_for_thread(
+        db,
         &a.initiating_principal_id,
         "task.review_requested",
+        &a.root_thread_id,
     )
     .await;
+    let body = f
+        .processor
+        .prepare_push_for_test(&job, ORIGIN)
+        .await
+        .expect("the admitted user can review a thread-owned task");
+    assert_eq!(body["type"], "task.review_requested");
+    assert_eq!(body["data"]["threadId"], a.root_thread_id);
+    assert_eq!(body["data"]["candidateId"], "candidate-push");
+    assert_eq!(body["body"], "Review this");
+    // Thread access alone does not make another principal the recipient.
+    let Work::Deliver { principal_id, .. } = &mut job.kind else {
+        panic!("expected delivery")
+    };
+    *principal_id = "P00000000000000000402".into();
+    assert!(
+        f.processor
+            .prepare_push_for_test(&job, ORIGIN)
+            .await
+            .is_none()
+    );
+    let key = job.claim;
     let mut row = task_result_candidate::Entity::find_by_id("candidate-push".to_owned())
         .one(&conn)
         .await
