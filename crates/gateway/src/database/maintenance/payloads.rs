@@ -2,7 +2,11 @@ use pioneer_crud::{CrudStore, PAYLOAD_DICTIONARY_WORK, PayloadDictionaryPass};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-pub(super) async fn run(store: Arc<CrudStore>, cancel: CancellationToken) {
+pub(super) async fn run(
+    store: Arc<CrudStore>,
+    state: tokio::sync::watch::Sender<Option<i64>>,
+    cancel: CancellationToken,
+) {
     let db = store.database_connection();
     let mut wake = db.work_signal(PAYLOAD_DICTIONARY_WORK).subscribe();
     loop {
@@ -15,7 +19,11 @@ pub(super) async fn run(store: Arc<CrudStore>, cancel: CancellationToken) {
             while !cancel.is_cancelled() {
                 match store.maintain_payloads(&mut pass).await {
                     Ok(false) => break,
-                    Ok(true) => {}
+                    Ok(true) => {
+                        if pass.converting() {
+                            state.send_if_modified(|ready| ready.take().is_some());
+                        }
+                    }
                     Err(_) => failed = true,
                 }
                 tokio::select! {
@@ -24,6 +32,10 @@ pub(super) async fn run(store: Arc<CrudStore>, cancel: CancellationToken) {
                 }
             }
             anyhow::ensure!(!failed, "payload dictionary pass incomplete");
+            if !cancel.is_cancelled() {
+                let ready = Some(pass.generation());
+                state.send_if_modified(|previous| std::mem::replace(previous, ready) != ready);
+            }
             Ok(())
         }
         .await;

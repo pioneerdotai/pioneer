@@ -11,7 +11,9 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 mod command;
+mod repack;
 use command::LongCommand;
+pub use repack::Table;
 
 const MIN_GAIN: i64 = 1024 * 1024;
 const CATALOG: &str = include_str!("catalog.sql");
@@ -42,11 +44,15 @@ impl Index {
         self.clean
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn bytes(&self) -> i64 {
+        self.bytes
+    }
+
     fn required_space(&self) -> u64 {
-        // Single-volume preflight for replacement, sort and WAL plus a reserve.
-        (self.bytes as u64)
-            .saturating_mul(4)
-            .saturating_add(2 << 30)
+        required_space(self.bytes)
     }
 
     fn same_definition(&self, other: &Self) -> bool {
@@ -57,14 +63,19 @@ impl Index {
     }
 }
 
+// Single-volume preflight for replacement, sort and WAL plus a reserve.
+fn required_space(bytes: i64) -> u64 {
+    (bytes as u64).saturating_mul(4).saturating_add(2 << 30)
+}
+
 pub enum Outcome {
-    Rebuilt(i64),
-    Deferred,
-    NeedsReview,
+    Rebuilt { before: i64, after: i64 },
+    Deferred(&'static str),
+    NeedsReview(&'static str),
 }
 
 impl PhysicalMaintenance {
-    /// Only constructed from BundledPostgres options by the operational Gateway.
+    /// Only constructed from BundledPostgres options by Gateway or its offline updater.
     pub async fn open(
         mut options: ConnectOptions,
         control: PostgresDatabase,
@@ -130,12 +141,19 @@ impl PhysicalMaintenance {
         sqlx::query("CREATE EXTENSION IF NOT EXISTS pgstattuple WITH SCHEMA pioneer_maintenance")
             .execute(&mut *tx)
             .await?;
-        ensure!(sqlx::query_scalar::<_,bool>(
-            "SELECT EXISTS (SELECT FROM pg_extension e JOIN pg_depend d ON d.refobjid=e.oid
+        ensure!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT count(*)=2 FROM pg_extension e JOIN pg_depend d ON d.refobjid=e.oid
              WHERE e.extname='pgstattuple' AND e.extowner=current_user::regrole
                AND d.refclassid='pg_extension'::regclass AND d.classid='pg_proc'::regclass
-               AND d.deptype='e' AND d.objid='pioneer_maintenance.pgstatindex(regclass)'::regprocedure)"
-        ).fetch_one(&mut *tx).await?, "unexpected pgstatindex installation");
+               AND d.deptype='e' AND d.objid IN (
+                 'pioneer_maintenance.pgstatindex(regclass)'::regprocedure,
+                 'pioneer_maintenance.pgstattuple_approx(regclass)'::regprocedure)"
+            )
+            .fetch_one(&mut *tx)
+            .await?,
+            "unexpected pgstattuple installation"
+        );
         tx.commit().await?;
         Ok(
             sqlx::query_scalar("SELECT coalesce(max(indexrelid::bigint),0) FROM pg_index")
@@ -182,8 +200,11 @@ impl PhysicalMaintenance {
     }
 
     pub async fn rebuild(&self, index: &Index, free: u64) -> Result<Outcome> {
-        if self.stop.is_cancelled() || free < index.required_space() {
-            return Ok(Outcome::Deferred);
+        if self.stop.is_cancelled() {
+            return Ok(Outcome::Deferred("shutdown"));
+        }
+        if free < index.required_space() {
+            return Ok(Outcome::Deferred("insufficient_space"));
         }
         let mut conn = self.pool.acquire().await?;
         // Never recycle an advisory lock, even on a failed command or panic.
@@ -255,52 +276,62 @@ async fn rebuild_locked(
     index: &Index,
     free: u64,
 ) -> Result<Outcome> {
-    let admitted: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_lock(1885957998, 1) AND NOT EXISTS (
-           SELECT FROM pg_stat_activity WHERE datname=current_database()
-             AND pid <> pg_backend_pid() AND (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL)
-             AND xact_start < now() - interval '5 seconds')",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
+    let admitted: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(1885957998, 1)")
+        .fetch_one(&mut *conn)
+        .await?;
     if !admitted {
-        return Ok(Outcome::Deferred);
+        return Ok(Outcome::Deferred("maintenance_busy"));
     }
     let Some(before) = catalog(conn, 0, 0, Some(&index.name)).await?.pop() else {
-        return Ok(Outcome::Deferred);
+        return Ok(Outcome::Deferred("index_unavailable"));
     };
     if !before.clean {
-        return Ok(Outcome::NeedsReview);
+        return Ok(Outcome::NeedsReview("invalid_index"));
     }
-    if before.oid != index.oid
-        || before.file != index.file
-        || !before.same_definition(index)
-        || before.required_space() > free
-        || maintenance.stop.is_cancelled()
-    {
-        return Ok(Outcome::Deferred);
+    if before.oid != index.oid || before.file != index.file || !before.same_definition(index) {
+        return Ok(Outcome::Deferred("index_changed"));
+    }
+    if before.required_space() > free {
+        return Ok(Outcome::Deferred("insufficient_space"));
+    }
+    if maintenance.stop.is_cancelled() {
+        return Ok(Outcome::Deferred("shutdown"));
     }
     // PostgreSQL cannot bind identifiers. Only the schema-qualified %I.%I
     // produced by the catalog query above can reach this standalone statement.
     let ddl = format!("REINDEX INDEX CONCURRENTLY {}", before.name);
     let command = LongCommand::begin(maintenance, conn).await?;
+    // Waiting for an old snapshot can exceed the catalog lock budget and
+    // leave an invalid sibling. This session is closed after this one DDL.
+    sqlx::query("SET lock_timeout = 0")
+        .execute(&mut *conn)
+        .await?;
     let reindex = sqlx::query(sqlx::AssertSqlSafe(ddl.as_str()))
         .persistent(false)
         .execute(&mut *conn);
     let result = command.run(&ddl, reindex).await?;
+    sqlx::query("RESET lock_timeout")
+        .execute(&mut *conn)
+        .await?;
     sqlx::query("RESET statement_timeout")
         .execute(&mut *conn)
         .await?;
     // A timeout can leave an invalid sibling even if the original is usable.
     let Some(after) = catalog(conn, 0, 0, Some(&before.name)).await?.pop() else {
-        return Ok(Outcome::NeedsReview);
+        return Ok(Outcome::NeedsReview("index_missing_after_rebuild"));
     };
-    if !after.clean || !after.same_definition(&before) {
-        return Ok(Outcome::NeedsReview);
+    if !after.clean {
+        return Ok(Outcome::NeedsReview("invalid_index"));
+    }
+    if !after.same_definition(&before) {
+        return Ok(Outcome::NeedsReview("definition_changed"));
     }
     result?;
     ensure!(after.oid != before.oid, "unconfirmed index replacement");
-    Ok(Outcome::Rebuilt(before.bytes - after.bytes))
+    Ok(Outcome::Rebuilt {
+        before: before.bytes,
+        after: after.bytes,
+    })
 }
 
 #[cfg(test)]

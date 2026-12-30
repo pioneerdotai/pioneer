@@ -1154,13 +1154,15 @@ async fn run_gateway_until_shutdown_inner(
                     }
                     post_readiness.set_status(GatewayReadinessStatus::Operational);
 
-                    // Physical work on the bundled server is independent of the
-                    // initial application refill. Shutdown joins both owners.
+                    // Initial discovery and any payload backfill must finish before
+                    // indexing. The supervisor joins both workers on shutdown.
+                    let (payload_state, payloads) = tokio::sync::watch::channel(None);
                     if let Some((options, control)) = index_maintenance {
                         scope.spawn(database::maintenance::physical_maintenance::run(
                             options,
                             control,
                             post_runtime_home.join("postgres"),
+                            payloads,
                             cancellation.clone(),
                         ));
                     }
@@ -1195,6 +1197,7 @@ async fn run_gateway_until_shutdown_inner(
                     database::maintenance::run(
                         post_crud_store,
                         post_message_processor.artifact_service.clone(),
+                        payload_state,
                         cancellation.clone(),
                     )
                     .await;
@@ -2151,6 +2154,11 @@ pub fn compiled_database_migration_names() -> Vec<String> {
         .into_iter()
         .map(|migration| migration.name().to_owned())
         .collect()
+}
+
+/// Best-effort physical maintenance between service stop and start, before migrations.
+pub async fn repack_on_update(runtime_home: &Path, config: &AppConfig) -> anyhow::Result<()> {
+    database::repack_on_update(runtime_home, config).await
 }
 
 /// Read-only installer inspection; does not start Gateway or migrate its DB.
