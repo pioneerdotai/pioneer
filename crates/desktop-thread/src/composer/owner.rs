@@ -1245,6 +1245,10 @@ mod tests {
         // A glob import would shadow the Rust #[test] emitted by GPUI's macro.
         use super::super::{ComposerView, ThreadBindings, TimelineView};
         use super::writable_thread_capabilities;
+        use crate::ports::{
+            ThreadAudioCompletion, ThreadAudioError, ThreadAudioPort, ThreadAudioRequest,
+            ThreadPresentationOperation,
+        };
         use gpui_kit::component::{Root, input::TextareaState};
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::{
@@ -1254,7 +1258,10 @@ mod tests {
         use pioneer_client::{
             composer::{
                 state_machine::ComposerDomainState,
-                store::{ComposerIntent, ComposerOperationKind, ComposerOperationStatus},
+                store::{
+                    ComposerIntent, ComposerOperationIdentity, ComposerOperationKind,
+                    ComposerOperationStatus,
+                },
             },
             core::{
                 ClientCore, ClientMutationAuthority, ClientRevisions, ClientScope,
@@ -1268,7 +1275,7 @@ mod tests {
             timeline::{semantic::TopLevelPageMergeMode, types::ThreadMode},
         };
         use serde_json::json;
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
 
         struct Host {
             composer: Entity<ComposerView>,
@@ -1340,8 +1347,18 @@ mod tests {
                 TopLevelPageMergeMode::Reset,
             );
                 authority.accept_thread_capabilities_for_test(&client, capabilities);
+                publish_connection(&client, GatewayConnectionState::Connected);
+                Self::mount(cx, client, "a", 1)
+            }
+
+            fn mount(
+                cx: &'a mut TestAppContext,
+                client: Arc<ClientCore>,
+                composer_key: &str,
+                mount: u64,
+            ) -> Self {
                 client.composer_intent(ComposerIntent::Open {
-                    thread_id: "a".into(),
+                    thread_id: composer_key.into(),
                     defaults: ComposerDomainState {
                         selected_mode: ThreadMode::Message,
                         mode_manually_selected: true,
@@ -1350,16 +1367,17 @@ mod tests {
                 });
                 assert_eq!(
                     client
-                        .composer_snapshot("a")
+                        .composer_snapshot(composer_key)
                         .unwrap()
                         .authorization_fingerprint(),
                     Some("synthetic-policy"),
                     "fixture thread must be loaded after the authorization fence"
                 );
-                publish_connection(&client, GatewayConnectionState::Connected);
                 let (registrar, deliver) = crate::test_support::binding_router(client.clone());
-                let screen_binding = ThreadBindings::new(registrar.clone(), "a", vec![]);
-                let composer_binding = ThreadBindings::new(registrar, "a", vec![]);
+                let screen_binding =
+                    ThreadBindings::for_composer(registrar.clone(), "a", composer_key, vec![]);
+                let composer_binding =
+                    ThreadBindings::for_composer(registrar, "a", composer_key, vec![]);
                 deliver();
                 let (root, cx) = cx.add_window_view(|window, cx| {
                     let ports = Arc::new(crate::test_support::ThreadPorts);
@@ -1369,7 +1387,7 @@ mod tests {
                         screen_binding,
                         ports.clone(),
                         ports.clone(),
-                        1,
+                        mount,
                         window,
                         cx,
                     );
@@ -1380,7 +1398,7 @@ mod tests {
                         screen.downgrade(),
                         ports.clone(),
                         ports,
-                        1,
+                        mount,
                         window,
                         cx,
                     );
@@ -1399,7 +1417,7 @@ mod tests {
                 cx.run_until_parked();
                 assert!(
                     client
-                        .composer_snapshot("a")
+                        .composer_snapshot(composer_key)
                         .unwrap()
                         .authorization_fingerprint()
                         .is_some()
@@ -2444,40 +2462,185 @@ mod tests {
         }
 
         #[derive(Default)]
-        struct TerminalAudio(
-            std::sync::Mutex<Vec<pioneer_client::composer::store::ComposerOperationIdentity>>,
-        );
-        impl crate::ports::ThreadAudioPort for TerminalAudio {
+        struct TerminalAudio {
+            starts: Mutex<Vec<ThreadAudioRequest>>,
+            finalized: Mutex<Vec<ComposerOperationIdentity>>,
+            cancelled: Mutex<Vec<ComposerOperationIdentity>>,
+        }
+        impl ThreadAudioPort for TerminalAudio {
             fn start_capture(
                 &self,
-                _: crate::ports::ThreadAudioRequest,
+                request: ThreadAudioRequest,
                 _: &mut gpui_kit::App,
-            ) -> gpui_kit::Task<
-                Result<crate::ports::ThreadAudioCompletion, crate::ports::ThreadAudioError>,
-            > {
-                unreachable!()
+            ) -> gpui_kit::Task<Result<ThreadAudioCompletion, ThreadAudioError>> {
+                self.starts.lock().unwrap().push(request);
+                gpui_kit::Task::ready(Ok(ThreadAudioCompletion::CaptureReady))
             }
             fn stop_recording(
                 &self,
-                _: &crate::ports::ThreadAudioRequest,
-            ) -> Result<crate::ports::ThreadAudioCompletion, crate::ports::ThreadAudioError>
-            {
-                unreachable!()
+                _: &ThreadAudioRequest,
+            ) -> Result<ThreadAudioCompletion, ThreadAudioError> {
+                Ok(ThreadAudioCompletion::RecordingStopped)
             }
             fn finalize_capture(
                 &self,
-                _: crate::ports::ThreadAudioRequest,
-                _: pioneer_client::composer::turn_prepare::PreparedVoiceComposerSnapshot,
+                request: ThreadAudioRequest,
+                prepared: pioneer_client::composer::turn_prepare::PreparedVoiceComposerSnapshot,
                 _: &mut gpui_kit::App,
-            ) -> gpui_kit::Task<
-                Result<crate::ports::ThreadAudioCompletion, crate::ports::ThreadAudioError>,
-            > {
-                unreachable!()
+            ) -> gpui_kit::Task<Result<ThreadAudioCompletion, ThreadAudioError>> {
+                assert_eq!(
+                    prepared.context.thread_id,
+                    request.presentation().thread_id()
+                );
+                self.finalized
+                    .lock()
+                    .unwrap()
+                    .push(request.plan().identity.clone());
+                gpui_kit::Task::ready(Ok(ThreadAudioCompletion::Finalized))
             }
-            fn cancel_capture(&self, request: &crate::ports::ThreadAudioRequest) {
-                self.0.lock().unwrap().push(request.plan().identity.clone());
+            fn cancel_capture(&self, request: &ThreadAudioRequest) {
+                self.cancelled
+                    .lock()
+                    .unwrap()
+                    .push(request.plan().identity.clone());
             }
             fn retire_mount(&self, _: &str, _: u64) {}
+        }
+
+        impl Fixture<'_> {
+            fn start_voice(&mut self, audio: &Arc<TerminalAudio>) -> ComposerOperationIdentity {
+                let voice = self
+                    .composer
+                    .read_with(self.cx, |view, _| view.voice.clone());
+                self.cx.update(|window, cx| {
+                    voice.update(cx, |view, cx| {
+                        view.audio = audio.clone();
+                        view.set_window_active(true, cx);
+                        // Simulate the Gateway's readiness response for this draft.
+                        let draft = view.composer_input.as_deref().unwrap();
+                        let mut input = serde_json::to_value(draft).unwrap();
+                        input["voice_readiness"] = json!({
+                            "identity": {
+                                "thread_id": draft.thread_id(),
+                                "draft_id": draft.draft_id(),
+                                "generation": 1
+                            },
+                            "demand": "until_ready",
+                            "loading": false,
+                            "response": {"status": "ready"}
+                        });
+                        view.composer_input =
+                            Some(Arc::new(serde_json::from_value(input).unwrap()));
+                        view.start_desktop_voice_hold(Default::default(), window, cx);
+                    });
+                });
+                self.cx.run_until_parked();
+                let starts = audio.starts.lock().unwrap();
+                assert_eq!(starts.len(), 1);
+                let request = &starts[0];
+                assert_eq!(request.presentation().thread_id(), "a");
+                assert_eq!(request.plan().voice_start.as_ref().unwrap().thread_id, "a");
+                request.plan().identity.clone()
+            }
+        }
+
+        #[gpui_kit::test]
+        fn floating_voice_capture_targets_the_thread_and_preserves_the_main_draft(
+            cx: &mut TestAppContext,
+        ) {
+            use crate::composer::voice::DesktopVoiceComposerState;
+            use pioneer_client::{
+                apps::{AppContextAttachment, AppViewContextSource},
+                composer::{app_context::PendingAppContext, store::ComposerOperationCompletion},
+            };
+
+            let mut main = Fixture::new(cx);
+            main.type_text("main draft");
+            main.synchronize();
+            let client = main.client.clone();
+            let original = client.composer_snapshot("a").unwrap();
+            assert_eq!(original.draft().text, "main draft");
+            let surface = client.create_composer_surface();
+            let key = surface.key("a");
+            let mut floating = Fixture::mount(main.cx, client.clone(), &key, 2);
+            let voice = floating
+                .composer
+                .read_with(floating.cx, |view, _| view.voice.clone());
+            for with_context in [false, true] {
+                let context = with_context.then(|| {
+                    PendingAppContext::new(AppViewContextSource {
+                        workspace_id: "workspace".into(),
+                        package_revision: 1,
+                        attachment: AppContextAttachment {
+                            app_id: "sheets".into(),
+                            app_name: "Sheets".into(),
+                            context: None,
+                        },
+                    })
+                });
+                floating.composer.update(floating.cx, |view, cx| {
+                    view.set_pending_app_context(context, cx);
+                    assert_eq!(view.active_pending_app_context().is_some(), with_context);
+                });
+                for send in [false, true] {
+                    let audio = Arc::new(TerminalAudio::default());
+                    let draft = client.composer_snapshot(&key).unwrap();
+                    let identity = floating.start_voice(&audio);
+                    assert_eq!(identity.thread_id, key);
+                    assert_eq!(identity.draft_id, draft.draft_id());
+                    assert_eq!(
+                        client
+                            .composer_intent(ComposerIntent::VoiceSessionStarted {
+                                identity: identity.clone(),
+                                session_id: "session".into(),
+                            })
+                            .outcome(),
+                        ClientTransitionOutcome::Changed
+                    );
+                    voice.update(floating.cx, |view, cx| {
+                        assert!(matches!(
+                            view.desktop_voice_composer,
+                            DesktopVoiceComposerState::Holding { .. }
+                        ));
+                        if send {
+                            view.release_desktop_voice_hold_at(Default::default(), cx);
+                        } else {
+                            view.cancel_desktop_voice_hold("test_cancel", cx);
+                        }
+                    });
+                    floating.cx.run_until_parked();
+                    if send {
+                        assert_eq!(
+                            audio.finalized.lock().unwrap().as_slice(),
+                            std::slice::from_ref(&identity)
+                        );
+                        assert!(client.complete_composer_operation(
+                            identity.clone(),
+                            ComposerOperationCompletion::Sent
+                        ));
+                    } else {
+                        assert!(audio.finalized.lock().unwrap().is_empty());
+                    }
+                    floating.synchronize();
+                    let current = client.composer_snapshot(&key).unwrap();
+                    assert_eq!(
+                        current.operation().unwrap().status,
+                        if send {
+                            ComposerOperationStatus::Completed
+                        } else {
+                            ComposerOperationStatus::Cancelled
+                        }
+                    );
+                    assert_eq!(audio.cancelled.lock().unwrap().as_slice(), &[identity]);
+                    let other = client.composer_snapshot("a").unwrap();
+                    assert_eq!(other.draft_id(), original.draft_id());
+                    assert_eq!(other.draft(), original.draft());
+                    assert!(other.operation().is_none());
+                }
+            }
+            drop(floating);
+            main.synchronize();
+            main.assert_editor("main draft", "main draft".len());
         }
 
         #[gpui_kit::test]
@@ -2485,9 +2648,6 @@ mod tests {
             cx: &mut TestAppContext,
         ) {
             use crate::composer::voice::DesktopVoiceComposerState;
-            use crate::ports::{
-                ThreadAudioCompletion, ThreadAudioRequest, ThreadPresentationOperation,
-            };
             use pioneer_client::composer::store::ComposerOperationCompletion;
             let fixture = Fixture::new(cx);
             let voice = fixture
@@ -2566,7 +2726,7 @@ mod tests {
                         );
                     }
                 });
-                assert_eq!(audio.0.lock().unwrap().last(), Some(&identity));
+                assert_eq!(audio.cancelled.lock().unwrap().last(), Some(&identity));
                 // A late native completion cannot change the next manually created owner.
                 let draft = fixture.client.composer_snapshot("a").unwrap();
                 fixture
@@ -2595,7 +2755,7 @@ mod tests {
                     view.cancel_desktop_voice_operation("test_end");
                 });
             }
-            assert_eq!(audio.0.lock().unwrap().len(), 2);
+            assert_eq!(audio.cancelled.lock().unwrap().len(), 2);
         }
 
         #[gpui_kit::test]
@@ -2603,9 +2763,6 @@ mod tests {
             cx: &mut TestAppContext,
         ) {
             use crate::composer::voice::DesktopVoiceComposerState;
-            use crate::ports::{
-                ThreadAudioCompletion, ThreadAudioRequest, ThreadPresentationOperation,
-            };
             use pioneer_client::composer::store::ComposerOperationCompletion;
             let mut fixture = Fixture::new(cx);
             let voice = fixture
@@ -2652,7 +2809,7 @@ mod tests {
                         thread_id: "a".into(),
                     };
                 });
-                let cancellations = audio.0.lock().unwrap().len();
+                let cancellations = audio.cancelled.lock().unwrap().len();
                 assert!(
                     fixture
                         .client
@@ -2696,8 +2853,8 @@ mod tests {
                     assert!(!view.desktop_voice_composer.is_active());
                     assert_eq!(view.desktop_voice_error_message().is_some(), failed);
                 });
-                assert_eq!(audio.0.lock().unwrap().len(), cancellations + 1);
-                assert_eq!(audio.0.lock().unwrap().last(), Some(&identity));
+                assert_eq!(audio.cancelled.lock().unwrap().len(), cancellations + 1);
+                assert_eq!(audio.cancelled.lock().unwrap().last(), Some(&identity));
                 assert_eq!(
                     fixture
                         .client
@@ -2716,7 +2873,7 @@ mod tests {
                     );
                     assert_eq!(view.desktop_voice_error_message().is_some(), failed);
                 });
-                assert_eq!(audio.0.lock().unwrap().len(), cancellations + 1);
+                assert_eq!(audio.cancelled.lock().unwrap().len(), cancellations + 1);
             }
         }
 
