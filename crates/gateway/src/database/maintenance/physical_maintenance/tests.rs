@@ -6,11 +6,11 @@ use sea_orm::{ConnectionTrait, sqlx};
 async fn deadline_survives_restart_and_collapses_missed_or_invalid_schedules() -> Result<()> {
     let root = tempfile::tempdir()?;
     let now = Utc::now().timestamp();
-    assert_eq!(deadline(root.path(), now)?, now);
+    assert_eq!(deadline(root.path(), now, 0)?, now);
     for delay in [RETRY, WEEK, -1, WEEK + 1] {
-        save(root.path().to_owned(), now + delay).await?;
+        save(root.path().to_owned(), now + delay, 0).await?;
         assert_eq!(
-            deadline(root.path(), now)?,
+            deadline(root.path(), now, 0)?,
             if (0..=WEEK).contains(&delay) {
                 now + delay
             } else {
@@ -18,8 +18,14 @@ async fn deadline_survives_restart_and_collapses_missed_or_invalid_schedules() -
             }
         );
     }
+    // A completed backfill must override the old release's weekly marker.
+    save(root.path().to_owned(), now + WEEK, 0).await?;
+    assert_eq!(deadline(root.path(), now, 4)?, now);
+    save(root.path().to_owned(), now + WEEK, 4).await?;
+    assert_eq!(deadline(root.path(), now, 4)?, now + WEEK);
+    assert_eq!(deadline(root.path(), now, 5)?, now);
     std::fs::write(root.path().join(MARKER), "invalid")?;
-    assert_eq!(deadline(root.path(), now)?, now);
+    assert_eq!(deadline(root.path(), now, 0)?, now);
     Ok(())
 }
 
@@ -65,8 +71,9 @@ async fn skipped_table_does_not_block_healthy_table_or_trigger_another_pass_on_r
         let stop = CancellationToken::new();
         let pool =
             PhysicalMaintenance::open(options.clone(), control.clone(), stop.clone()).await?;
+        let (_ready, payloads) = watch::channel(Some(0));
         let mut stats = Stats::default();
-        pass(&pool, root.path(), &stop, &mut stats).await?;
+        pass(&pool, root.path(), &stop, &mut stats, &payloads).await?;
         assert!(stats.review > 0);
         assert_eq!(stats.rebuilt, 1);
         assert!(stats.saved_bytes > 0);
@@ -76,7 +83,7 @@ async fn skipped_table_does_not_block_healthy_table_or_trigger_another_pass_on_r
         let stop = CancellationToken::new();
         let wait = async {
             loop {
-                if deadline(root.path(), Utc::now().timestamp())? > start + WEEK - 60 {
+                if deadline(root.path(), Utc::now().timestamp(), 0)? > start + WEEK - 60 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -90,6 +97,7 @@ async fn skipped_table_does_not_block_healthy_table_or_trigger_another_pass_on_r
                     options.clone(),
                     control.clone(),
                     root.path().to_owned(),
+                    payloads.clone(),
                     stop.clone()
                 ),
                 wait
@@ -103,7 +111,13 @@ async fn skipped_table_does_not_block_healthy_table_or_trigger_another_pass_on_r
             .await?;
         let stop = CancellationToken::new();
         tokio::join!(
-            run(options, control, root.path().to_owned(), stop.clone()),
+            run(
+                options,
+                control,
+                root.path().to_owned(),
+                payloads,
+                stop.clone()
+            ),
             async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 stop.cancel();
@@ -156,8 +170,9 @@ async fn shutdown_joins_current_swap_and_stops_before_the_next_index() -> Result
         let options = ConnectOptions::new(db.url().to_string());
         let dir = root.path().to_owned();
         let control = PostgresDatabase::from(connection.clone());
+        let (_ready, payloads) = watch::channel(Some(0));
         let mut supervisor = PostStartupSupervisor::start(move |scope| async move {
-            scope.spawn(run(options, control, dir, scope.cancellation()));
+            scope.spawn(run(options, control, dir, payloads, scope.cancellation()));
         });
         tokio::time::timeout(Duration::from_secs(10), async {
             while !sqlx::query_scalar::<_, bool>(
@@ -194,7 +209,64 @@ async fn shutdown_joins_current_swap_and_stops_before_the_next_index() -> Result
         .await?;
         assert_eq!(state, (2, 1, true));
         let now = Utc::now().timestamp();
-        assert!((now + RETRY - 60..=now + RETRY).contains(&deadline(root.path(), now)?));
+        assert!((now + RETRY - 60..=now + RETRY).contains(&deadline(root.path(), now, 0)?));
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn only_transient_outcomes_shorten_the_deadline() {
+    let mut stats = Stats::default();
+    stats.record(
+        "reindex",
+        "items",
+        Instant::now(),
+        Ok(Outcome::NeedsReview("invalid_index")),
+    );
+    assert_eq!(stats.delay(false), WEEK);
+    assert_eq!(stats.delay(true), RETRY);
+    stats.record(
+        "reindex",
+        "other",
+        Instant::now(),
+        Ok(Outcome::Deferred("maintenance_busy")),
+    );
+    assert_eq!(stats.delay(false), RETRY);
+}
+
+#[tokio::test]
+async fn completed_backfill_wakes_weekly_pass_only_once() -> Result<()> {
+    with_empty_database(async |db| {
+        let root = tempfile::tempdir()?;
+        let now = Utc::now().timestamp();
+        save(root.path().to_owned(), now + WEEK, 1).await?;
+        let (ready, payloads) = watch::channel(None);
+        let stop = CancellationToken::new();
+        let wait = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(deadline(root.path(), now, 1)?, now + WEEK);
+            ready.send_replace(Some(2));
+            while deadline(root.path(), Utc::now().timestamp(), 2)? < now + WEEK - 60 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            stop.cancel();
+            Ok::<_, io::Error>(())
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                run(
+                    ConnectOptions::new(db.url().to_string()),
+                    db.connection().clone().into(),
+                    root.path().to_owned(),
+                    payloads,
+                    stop.clone()
+                ),
+                wait
+            )
+        })
+        .await?;
+        result?;
         Ok(())
     })
     .await

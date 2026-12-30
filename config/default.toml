@@ -278,7 +278,9 @@ circuit_breaker_failure_threshold = 5
 circuit_breaker_open_ms = 30000
 
 [gateway.database]
-# Rebuild bloated B-tree indexes weekly on the bundled database only.
+# Bundled PostgreSQL only. Rebuild bloated B-tree indexes weekly and after
+# payload conversion. Repack tables with >=128 MiB of estimated reclaimable
+# space during updates while the Gateway service is stopped.
 # Uses one additional connection while running. Restart Gateway after changing.
 index_maintenance = true
 # Capacity per application pool (runtime minimum: 4).

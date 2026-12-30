@@ -103,6 +103,7 @@ async fn conversion_checkpoints_only_committed_pages_and_restores_original_facts
         let state = entry::Entity::find_by_id(id).one(db).await?.context("missing checkpoint")?;
         assert_eq!(state.after_key.as_deref(), Some("128"));
         assert!(!state.complete);
+        assert!(pass.converting());
         assert_eq!(fact::Entity::find_by_id(129).one(db).await?.unwrap().facts_json, facts);
         drop(binding);
 
@@ -110,6 +111,8 @@ async fn conversion_checkpoints_only_committed_pages_and_restores_original_facts
         let mut pass = Pass::default();
         for _ in 0..=Family::ALL.len() { assert!(pass.step(db).await?); }
         assert!(!pass.step(db).await?);
+        assert!(!pass.converting());
+        assert_eq!(pass.generation(), 1);
         let state = entry::Entity::find_by_id(id).one(db).await?.context("missing state")?;
         assert!(state.complete);
         assert_eq!(state.skipped, 0);

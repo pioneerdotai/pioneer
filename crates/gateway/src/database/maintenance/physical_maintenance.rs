@@ -15,31 +15,38 @@ use pioneer_postgres_pools::{
     wait_for_unix_deadline,
 };
 use sea_orm::ConnectOptions;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+const MIN_REPACK: i64 = 128 << 20;
 const RETRY: i64 = 3600;
 const WEEK: i64 = 7 * 24 * RETRY;
 const MARKER: &str = "index-maintenance.next";
 
-fn deadline(root: &Path, now: i64) -> io::Result<i64> {
+fn deadline(root: &Path, now: i64, generation: i64) -> io::Result<i64> {
     let contents = match std::fs::read_to_string(root.join(MARKER)) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(now),
         Err(err) => return Err(err),
     };
-    Ok(contents
-        .trim()
-        .parse()
-        .ok()
-        .filter(|t| (now..=now + WEEK).contains(t))
+    // A legacy one-line marker predates payload coordination. A changed
+    // generation makes the pass due even if Gateway exited at the last commit.
+    let mut lines = contents.lines();
+    let next = lines.next().and_then(|s| s.parse().ok());
+    let saved = lines.next().unwrap_or("0").parse::<i64>().ok();
+    Ok(next
+        .filter(|t| saved == Some(generation) && (now..=now + WEEK).contains(t))
         .unwrap_or(now))
 }
 
-async fn save(root: PathBuf, next: i64) -> Result<()> {
+async fn save(root: PathBuf, next: i64, generation: i64) -> Result<()> {
     spawn_blocking(move || -> io::Result<()> {
         let mut marker = tempfile::NamedTempFile::new_in(&root)?;
         writeln!(marker, "{next}")?;
+        if generation != 0 {
+            writeln!(marker, "{generation}")?;
+        }
         marker.as_file().sync_all()?;
         marker.persist(root.join(MARKER))?;
         Ok(())
@@ -80,36 +87,56 @@ pub(crate) async fn run(
     options: ConnectOptions,
     control: PostgresDatabase,
     root: PathBuf,
+    mut payloads: watch::Receiver<Option<i64>>,
     stop: CancellationToken,
 ) {
     let Ok(pool) = PhysicalMaintenance::open(options, control, stop.clone()).await else {
         warn!("index maintenance pool unavailable");
         return;
     };
-    let dir = root.clone();
-    let mut next = spawn_blocking(move || deadline(&dir, Utc::now().timestamp()))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    let mut previous = None;
+    let mut next = 0;
     loop {
+        let ready = *payloads.borrow_and_update();
+        let Some(generation) = ready else {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                changed = payloads.changed() => if changed.is_err() { break; },
+            }
+            continue;
+        };
+        if previous != ready {
+            let dir = root.clone();
+            next = spawn_blocking(move || deadline(&dir, Utc::now().timestamp(), generation))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            previous = ready;
+        }
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
+            changed = payloads.changed() => {
+                if changed.is_err() { break; }
+                continue;
+            }
             _ = wait_for_unix_deadline(next) => {}
         }
         let start = Instant::now();
         // Record a fallback before the first SQL call so short-lived processes
         // do not repeatedly scan the same indexes on startup.
         next = Utc::now().timestamp() + RETRY;
-        if save(root.clone(), next).await.is_err() {
+        if save(root.clone(), next, generation).await.is_err() {
             warn!(next, "cannot persist index maintenance deadline");
             continue;
         }
         let mut stats = Stats::default();
-        let failed = pass(&pool, &root, &stop, &mut stats).await.is_err();
+        let failed = pass(&pool, &root, &stop, &mut stats, &payloads)
+            .await
+            .is_err();
         if stop.is_cancelled() {
-            if failed || stats.review > 0 || stats.errors > 0 {
+            if failed || stats.review > 0 || stats.errors > 0 || stats.deferred > 0 {
                 warn!(
                     review = stats.review,
                     errors = stats.errors,
@@ -118,13 +145,15 @@ pub(crate) async fn run(
             }
             break;
         }
-        // A deferred or broken individual index must not trigger another
-        // multi-gigabyte scan of the entire database every hour.
-        next = Utc::now().timestamp() + if failed { RETRY } else { WEEK };
-        if save(root.clone(), next).await.is_err() {
+        // Never overwrite the fallback for an interrupted generation.
+        if payloads.has_changed().unwrap_or(true) {
+            continue;
+        }
+        next = Utc::now().timestamp() + stats.delay(failed);
+        if save(root.clone(), next, generation).await.is_err() {
             warn!(next, "cannot persist index maintenance deadline");
         }
-        if failed || stats.review > 0 || stats.errors > 0 {
+        if failed || stats.review > 0 || stats.errors > 0 || stats.deferred > 0 {
             warn!(
                 failed,
                 review = stats.review,
@@ -153,6 +182,7 @@ struct Stats {
     review: usize,
     errors: usize,
     saved_bytes: i64,
+    retry: bool,
 }
 
 async fn pass(
@@ -160,6 +190,7 @@ async fn pass(
     root: &Path,
     stop: &CancellationToken,
     stats: &mut Stats,
+    payloads: &watch::Receiver<Option<i64>>,
 ) -> Result<()> {
     if stop.is_cancelled() {
         return Ok(());
@@ -168,7 +199,7 @@ async fn pass(
         warn!("index maintenance setup failed, check bundled storage and pgstattuple");
     })?;
     let mut cursor = 0;
-    while !stop.is_cancelled() {
+    while !stop.is_cancelled() && !payloads.has_changed().unwrap_or(true) {
         let page = pool.page(cursor, through).await?;
         let Some(last) = page.last() else {
             break;
@@ -176,18 +207,29 @@ async fn pass(
         cursor = last.oid();
         let mut ranked = Vec::new();
         for index in page {
-            if stop.is_cancelled() {
+            if stop.is_cancelled() || payloads.has_changed().unwrap_or(true) {
                 return Ok(());
             }
             if !index.clean() {
+                warn!(
+                    index = index.name(),
+                    reason = "invalid_index",
+                    "index maintenance skipped"
+                );
                 stats.review += 1;
                 continue;
             }
             stats.checked += 1;
+            let started = Instant::now();
             match pool.estimate(&index).await {
                 Ok(Some(gain)) => ranked.push((gain, index)),
-                Ok(None) => {}
-                Err(_) => stats.errors += 1,
+                Ok(None) => tracing::debug!(
+                    index = index.name(),
+                    bytes = index.bytes(),
+                    reason = "below_threshold",
+                    "index maintenance skipped"
+                ),
+                Err(error) => stats.error("inspect_index", index.name(), started, &error),
             }
             tokio::task::yield_now().await;
         }
@@ -197,28 +239,186 @@ async fn pass(
                 _ = stop.cancelled() => return Ok(()),
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
-            let dir = root.to_owned();
-            let free = spawn_blocking(move || available(&dir)).await??;
-            if free == 0 {
+            if stop.is_cancelled() || payloads.has_changed().unwrap_or(true) {
+                return Ok(());
+            }
+            let free = free_space(root).await.inspect_err(|_| {
                 warn!(
-                    "index maintenance deferred, cannot confirm local free space for data and WAL"
+                    index = index.name(),
+                    reason = "space_unavailable",
+                    "index maintenance deferred"
                 );
+            })?;
+            if stop.is_cancelled() || payloads.has_changed().unwrap_or(true) {
                 return Ok(());
             }
-            if stop.is_cancelled() {
-                return Ok(());
+            let start = Instant::now();
+            let outcome = pool.rebuild(&index, free).await;
+            stats.record("reindex", index.name(), start, outcome);
+        }
+    }
+    Ok(())
+}
+
+async fn free_space(root: &Path) -> Result<u64> {
+    let dir = root.to_owned();
+    let free = spawn_blocking(move || available(&dir)).await??;
+    anyhow::ensure!(free > 0, "cannot confirm available space for data and WAL");
+    Ok(free)
+}
+
+impl Stats {
+    fn delay(&self, failed: bool) -> i64 {
+        if failed || self.retry { RETRY } else { WEEK }
+    }
+
+    fn error(
+        &mut self,
+        operation: &'static str,
+        relation: &str,
+        start: Instant,
+        error: &anyhow::Error,
+    ) {
+        self.errors += 1;
+        // Log SQLSTATE only. A server message can contain SQL or user data.
+        let code = error
+            .downcast_ref::<sea_orm::sqlx::Error>()
+            .and_then(|e| e.as_database_error())
+            .and_then(|e| e.code());
+        let reason = code.as_deref().unwrap_or("maintenance_error");
+        self.retry |= pioneer_postgres_pools::is_anyhow_database_transient_access(error)
+            || matches!(reason.get(..2), Some("08" | "53" | "57" | "58"))
+            || matches!(
+                error.downcast_ref::<sea_orm::sqlx::Error>(),
+                Some(sea_orm::sqlx::Error::Io(_))
+            );
+        warn!(
+            operation,
+            relation,
+            reason,
+            elapsed_ms = start.elapsed().as_millis() as u64,
+            "physical maintenance failed"
+        );
+    }
+
+    fn record(
+        &mut self,
+        operation: &'static str,
+        relation: &str,
+        start: Instant,
+        result: Result<Outcome>,
+    ) {
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        match result {
+            Ok(Outcome::Rebuilt { before, after }) => {
+                self.rebuilt += 1;
+                self.saved_bytes += before - after;
+                info!(
+                    operation,
+                    relation,
+                    before,
+                    after,
+                    saved_bytes = before - after,
+                    elapsed_ms,
+                    "physical maintenance complete"
+                );
             }
-            match pool.rebuild(&index, free).await {
-                Ok(Outcome::Rebuilt(saved)) => {
-                    stats.rebuilt += 1;
-                    stats.saved_bytes += saved;
-                }
-                Ok(Outcome::Deferred) => stats.deferred += 1,
-                Ok(Outcome::NeedsReview) => stats.review += 1,
-                Err(_) => stats.errors += 1,
+            Ok(Outcome::Deferred(reason)) => {
+                self.deferred += 1;
+                self.retry = true;
+                warn!(
+                    operation,
+                    relation, reason, elapsed_ms, "physical maintenance deferred"
+                );
+            }
+            Ok(Outcome::NeedsReview(reason)) => {
+                self.review += 1;
+                warn!(
+                    operation,
+                    relation, elapsed_ms, reason, "physical maintenance requires review"
+                );
+            }
+            Err(error) => self.error(operation, relation, start, &error),
+        }
+    }
+}
+
+pub(crate) async fn repack(
+    options: ConnectOptions,
+    control: PostgresDatabase,
+    root: PathBuf,
+) -> Result<()> {
+    let pool = PhysicalMaintenance::open(options, control, CancellationToken::new()).await?;
+    let result = repack_tables(&pool, &root).await;
+    pool.close().await;
+    result
+}
+
+async fn repack_tables(pool: &PhysicalMaintenance, root: &Path) -> Result<()> {
+    pool.prepare().await?;
+    let mut stats = Stats::default();
+    let mut cursor = 0;
+    let mut ranked = Vec::new();
+    loop {
+        let page = pool.tables(cursor, MIN_REPACK).await?;
+        if page.is_empty() {
+            break;
+        }
+        for table in page {
+            cursor = table.oid;
+            if !table.clean {
+                stats.review += 1;
+                warn!(
+                    relation = table.name,
+                    reason = "invalid_index_or_tablespace",
+                    "repack skipped"
+                );
+                continue;
+            }
+            let started = Instant::now();
+            match pool.table_gain(&table).await {
+                Ok(gain) if gain >= MIN_REPACK => ranked.push((gain, table)),
+                Ok(gain) => tracing::debug!(
+                    relation = table.name,
+                    bytes = table.bytes,
+                    gain,
+                    reason = "below_threshold",
+                    "repack skipped"
+                ),
+                Err(error) => stats.error("inspect_table", &table.name, started, &error),
             }
         }
     }
+    ranked.sort_unstable_by_key(|(gain, _)| std::cmp::Reverse(*gain));
+    for (_, table) in ranked {
+        let free = free_space(root).await.inspect_err(|_| {
+            warn!(
+                relation = table.name,
+                reason = "space_unavailable",
+                "repack deferred"
+            );
+        })?;
+        let start = Instant::now();
+        let result = pool.repack(&table, free).await;
+        let first = stats.rebuilt == 0;
+        stats.record("repack", &table.name, start, result);
+        if first && stats.rebuilt == 1 {
+            // The offline owner has exclusive access to the schedule.
+            save(root.to_owned(), 0, 0).await?;
+        }
+    }
+    info!(
+        rebuilt = stats.rebuilt,
+        deferred = stats.deferred,
+        review = stats.review,
+        errors = stats.errors,
+        saved_bytes = stats.saved_bytes,
+        "offline repack finished"
+    );
+    anyhow::ensure!(
+        stats.errors == 0 && stats.review == 0 && stats.deferred == 0,
+        "offline repack incomplete"
+    );
     Ok(())
 }
 

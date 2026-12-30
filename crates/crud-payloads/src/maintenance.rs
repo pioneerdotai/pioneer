@@ -167,6 +167,7 @@ pub struct Pass {
     discover: VecDeque<Family>,
     samples: Samples,
     conversions: VecDeque<Conversion>,
+    generation: i64,
 }
 
 impl Default for Pass {
@@ -175,11 +176,22 @@ impl Default for Pass {
             discover: Family::ALL.into(),
             samples: Samples::default(),
             conversions: VecDeque::new(),
+            generation: 0,
         }
     }
 }
 
 impl Pass {
+    /// Each family only advances. Publish the sum only after successful EOF,
+    /// so a restart can recover a commit that preceded its notification.
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    pub fn converting(&self) -> bool {
+        !self.conversions.is_empty()
+    }
+
     /// Capture one page, train once, or commit one page. Never overlap CPU
     /// batches. Each candidate family gets a turn before draining the backlog.
     pub async fn step(&mut self, db: &(impl ConnectionTrait + TransactionTrait)) -> Result<bool> {
@@ -210,6 +222,7 @@ impl Pass {
             }
             if let Some(row) = active {
                 Dictionaries::publish(&row)?;
+                self.generation += row.generation;
                 if !row.complete {
                     self.conversions.push_back(Conversion {
                         family,
