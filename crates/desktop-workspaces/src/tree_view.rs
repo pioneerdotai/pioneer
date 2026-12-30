@@ -444,16 +444,7 @@ impl Render for SidebarRowView {
                                     .hover(|this| this.bg(cx.theme().sidebar_accent))
                                     .when(selected, |this| this.bg(cx.theme().sidebar_accent))
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .text_sm()
-                                            .text_color(cx.theme().foreground)
-                                            .line_height(relative(1.0))
-                                            .font_normal()
-                                            .opacity(SIDEBAR_MENU_ITEM_OPACITY)
+                                        tree_row_label(cx)
                                             .when(selected, |this| this.opacity(1.0))
                                             .child({
                                                 #[cfg(test)]
@@ -705,19 +696,7 @@ impl Render for SidebarRowView {
                                             .opacity(SIDEBAR_MENU_ITEM_OPACITY)
                                             .text_color(cx.theme().foreground),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .text_sm()
-                                            .text_color(cx.theme().foreground)
-                                            .line_height(relative(1.0))
-                                            .font_normal()
-                                            .opacity(SIDEBAR_MENU_ITEM_OPACITY)
-                                            .child(folder_name),
-                                    )
+                                    .child(tree_row_label(cx).child(folder_name))
                                     .when(unread_count > 0, |this| {
                                         this.child(
                                             div()
@@ -1903,6 +1882,19 @@ fn folder_node_key(folder_id: &str) -> String {
     client_thread_tree::sidebar_folder_node_id(folder_id)
 }
 
+fn tree_row_label(cx: &App) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_sm()
+        .text_color(cx.theme().foreground)
+        // Leave room for descenders inside the clip as the font scales.
+        .line_height(relative(18.0 / 14.0))
+        .font_normal()
+        .opacity(SIDEBAR_MENU_ITEM_OPACITY)
+}
+
 fn render_agents_doc_file_row(
     item_id: &str,
     depth: usize,
@@ -1941,16 +1933,7 @@ fn render_agents_doc_file_row(
                                 .text_color(cx.theme().foreground),
                         )
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_sm()
-                                .text_color(cx.theme().foreground)
-                                .line_height(relative(1.0))
-                                .font_normal()
-                                .opacity(SIDEBAR_MENU_ITEM_OPACITY)
+                            tree_row_label(cx)
                                 .when(selected, |this| this.opacity(1.0))
                                 .child("AGENTS.md"),
                         ),
