@@ -351,7 +351,6 @@ impl Worker {
                     ttl_seconds: 86_400,
                     idle_ttl_seconds: 3_600,
                     capability_manifest_path: None,
-                    bounded_manifest_path: None,
                 })
             })
             .await;
@@ -374,7 +373,7 @@ impl Worker {
         let entry = self.sessions.get(owner).unwrap();
         let observation = pioneer_tools::handlers::computer_use::is_passive_operation(name);
         if !observation && !entry.control.observation.lock().unwrap().observed {
-            return Err(ToolError::Rejected("A fresh cua_get_window_state or cua_get_desktop_state observation is required before an action. Old references must not be replayed after interruption or daemon restart.".into()));
+            return Err(ToolError::Rejected("Observe the target with cua_get_window_state, cua_get_desktop_state or cua_get_browser_state before an action. Old references must not be replayed after interruption or daemon restart.".into()));
         }
         let session = entry.session.clone();
         // Require a fresh observation after every input. This is an evidence
@@ -386,13 +385,11 @@ impl Worker {
                 entry.control.invalidate();
             }
         }
-        if matches!(
-            name,
-            "get_window_state" | "get_desktop_state" | "get_browser_state"
-        ) {
+        let capture = pioneer_tools::handlers::computer_use::is_capture(name, &arguments);
+        if capture {
             self.sessions.get(owner).unwrap().control.invalidate();
         }
-        if let Err(error) = ensure_cursor_visible(&session).await {
+        if let Err(error) = ensure_cursor_ready(&session).await {
             self.retire_generation().await;
             return Err(error);
         }
@@ -428,11 +425,7 @@ impl Worker {
             "generation": self.generation.as_ref().unwrap().id,
             "session": self.sessions.get(owner).unwrap().public_session,
         });
-        if matches!(
-            name,
-            "get_window_state" | "get_desktop_state" | "get_browser_state"
-        ) && !result.is_error
-        {
+        if capture && !result.is_error {
             let generation = self.generation.as_ref().unwrap().id.clone();
             let nonce = uuid::Uuid::new_v4().to_string();
             let mut state = self
@@ -490,16 +483,14 @@ impl Worker {
             permission_mode: Some(EmbeddedPermissionMode::Standard),
             capability_manifest_path: None,
             approve_capability_manifest: false,
-            session_policy_path: None,
-            approve_session_policy: false,
             dangerously_bypass_approvals: false,
             inherit_stderr: false,
+            capture_stderr: false,
             no_overlay: false,
             environment: vec![
                 environment("CUA_DRIVER_RS_HOME", &data_home.to_string_lossy()),
                 environment("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false"),
                 environment("CUA_TELEMETRY_ENABLED", "false"),
-                environment("CUA_DRIVER_RS_UPDATE_CHECK", "false"),
             ],
         })
         .map_err(|_| unavailable("invalid trusted CUA launch configuration"))?;
@@ -930,7 +921,19 @@ fn process_is_live(pid: u32) -> bool {
     }
 }
 
-async fn ensure_cursor_visible(session: &Arc<CuaDriverSession>) -> Result<(), ToolError> {
+fn cursor_has_position(state: &Value) -> Result<bool, ToolError> {
+    let cursor = &state["structuredContent"];
+    if cursor["enabled"] != true {
+        return Err(unavailable("CUA agent cursor is disabled"));
+    }
+    match cursor.get("position") {
+        Some(Value::Null) => Ok(false),
+        Some(point) if point["x"].is_number() && point["y"].is_number() => Ok(true),
+        _ => Err(unavailable("invalid CUA cursor position")),
+    }
+}
+
+async fn ensure_cursor_ready(session: &Arc<CuaDriverSession>) -> Result<(), ToolError> {
     async fn call(
         session: &Arc<CuaDriverSession>,
         name: &str,
@@ -950,20 +953,13 @@ async fn ensure_cursor_visible(session: &Arc<CuaDriverSession>) -> Result<(), To
         serde_json::from_str(&result.raw_json)
             .map_err(|_| unavailable("invalid CUA cursor readiness response"))
     }
-    call(session, "set_agent_cursor_enabled", json!({"enabled":true})).await?;
+    call(session, "set_agent_cursor", json!({"enabled":true})).await?;
     let state = call(session, "get_agent_cursor_state", json!({})).await?;
-    if state["structuredContent"]["enabled"] != true {
-        return Err(unavailable("CUA agent cursor is disabled"));
-    }
-    let visible = call(session, "get_session", json!({})).await?;
-    if visible["structuredContent"]["cursor_visible"] == true {
+    if !cursor_has_position(&state)? {
+        // The overlay is ready but has no position until the first targeted
+        // action. A synthetic hover would deliver real input to the application.
         return Ok(());
     }
-    // Upstream window scope, without any target, moves ONLY its rendered agent
-    // overlay on all three platforms. It neither moves the real pointer nor
-    // sends application hover/input. No screenshot coordinate conversion.
-    let position = &state["structuredContent"]["position"];
-    call(session, "move_cursor", json!({"scope":"window", "x":position["x"].as_f64().unwrap_or(32.0), "y":position["y"].as_f64().unwrap_or(32.0)})).await?;
     for _ in 0..20 {
         let visible = call(session, "get_session", json!({})).await?;
         if visible["structuredContent"]["cursor_visible"] == true {
@@ -987,6 +983,16 @@ fn interrupted() -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_readiness_distinguishes_a_new_overlay_from_a_disabled_or_malformed_one() {
+        let state = |enabled, position: Value| json!({"structuredContent": {"enabled": enabled, "position": position}});
+        assert!(!cursor_has_position(&state(true, Value::Null)).unwrap());
+        assert!(cursor_has_position(&state(true, json!({"x": -10, "y": 42}))).unwrap());
+        assert!(cursor_has_position(&state(false, Value::Null)).is_err());
+        assert!(cursor_has_position(&state(true, json!({"x": 1}))).is_err());
+        assert!(cursor_has_position(&json!({"structuredContent":{"enabled":true}})).is_err());
+    }
 
     #[test]
     fn restarting_gateway_waits_for_the_previous_driver_process_to_exit() {

@@ -10,6 +10,7 @@ import stat
 import struct
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -68,6 +69,20 @@ def ready_inputs(root, target):
 
 
 class CuaPayloadTests(unittest.TestCase):
+    def test_native_schemas_sdk_and_daemon_share_one_revision(self):
+        root = Path(__file__).resolve().parents[2]
+        contract = root / "crates/tools/src/handlers/computer_use/native-contract.json"
+        declaration = CUA["release"]()
+        self.assertEqual(json.loads(contract.read_text())["revision"], declaration["revision"])
+        sdk = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["dependencies"]["cua-driver-sdk"]
+        self.assertEqual(sdk["tag"], declaration["tag"])
+        packages = tomllib.loads((root / "Cargo.lock").read_text())["package"]
+        source = f"git+{sdk['git']}?tag={sdk['tag']}#{declaration['revision']}"
+        pinned = [p for p in packages if p.get("source", "").startswith("git+" + sdk["git"] + "?")]
+        self.assertIn("cua-driver-sdk", {p["name"] for p in pinned})
+        self.assertEqual({p["source"] for p in pinned}, {source})
+        self.assertEqual({p["version"] for p in pinned}, {declaration["version"]})
+
     def test_dev_runtime_tracks_current_source_and_revalidates_cached_inputs(self):
         for target in ("x86_64-unknown-linux-gnu", "aarch64-pc-windows-msvc"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:

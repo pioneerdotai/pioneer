@@ -2269,34 +2269,29 @@ mod tests {
             ("threads_history_read", PermissionActionKind::Internal),
             ("threads_search", PermissionActionKind::Internal),
             ("threads_children_list", PermissionActionKind::Internal),
+            ("cua_active_context", PermissionActionKind::ComputerUse),
             ("cua_click", PermissionActionKind::ComputerUse),
             ("cua_clipboard_read", PermissionActionKind::ComputerUse),
             ("cua_clipboard_write", PermissionActionKind::ComputerUse),
             ("cua_drag", PermissionActionKind::ComputerUse),
-            ("cua_get_cursor_position", PermissionActionKind::ComputerUse),
+            (
+                "cua_get_agent_cursor_state",
+                PermissionActionKind::ComputerUse,
+            ),
             ("cua_get_desktop_state", PermissionActionKind::ComputerUse),
-            ("cua_get_screen_size", PermissionActionKind::ComputerUse),
             ("cua_get_window_state", PermissionActionKind::ComputerUse),
-            ("cua_hotkey", PermissionActionKind::ComputerUse),
+            ("cua_hover", PermissionActionKind::ComputerUse),
             ("cua_invoke_menu", PermissionActionKind::ComputerUse),
             ("cua_list_apps", PermissionActionKind::ComputerUse),
             ("cua_list_windows", PermissionActionKind::ComputerUse),
             ("cua_press_key", PermissionActionKind::ComputerUse),
+            ("cua_screen_lock", PermissionActionKind::ComputerUse),
             ("cua_scroll", PermissionActionKind::ComputerUse),
             ("cua_set_window_frame", PermissionActionKind::ComputerUse),
             ("cua_type_text", PermissionActionKind::ComputerUse),
-            ("cua_verify_state", PermissionActionKind::ComputerUse),
             ("cua_get_browser_state", PermissionActionKind::ComputerUse),
             ("cua_browser_prepare", PermissionActionKind::ComputerUse),
-            ("cua_browser_navigate", PermissionActionKind::ComputerUse),
-            ("cua_browser_click", PermissionActionKind::ComputerUse),
-            ("cua_browser_type", PermissionActionKind::ComputerUse),
-            ("cua_browser_select", PermissionActionKind::ComputerUse),
-            ("cua_browser_dialog", PermissionActionKind::ComputerUse),
-            (
-                "cua_browser_set_input_files",
-                PermissionActionKind::ComputerUse,
-            ),
+            ("cua_browser_cdp", PermissionActionKind::ComputerUse),
             ("read_skill", PermissionActionKind::Internal),
             ("threads_start_options", PermissionActionKind::Internal),
             ("task_start_options", PermissionActionKind::Internal),
@@ -3884,6 +3879,38 @@ mod tests {
                     invocation.tool_name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn browser_approval_is_bound_to_the_tab_method_and_parameters() {
+        let intent = |tab: &str, method: &str, url: &str| {
+            extract_permission_intent(&invocation_for_tool(
+                "cua_browser_cdp",
+                ToolPayload::Function {
+                    arguments: serde_json::json!({
+                        "target_id": "browser",
+                        "tab_id": tab,
+                        "method": method,
+                        "params": {"url": url},
+                    }),
+                },
+            ))
+        };
+        let url = "https://example.com/private";
+        let first = intent("one", "Page.navigate", url);
+        assert_eq!(first.action, PermissionActionKind::ComputerUse);
+        assert!(
+            !serde_json::to_string(&first.scope.entries)
+                .unwrap()
+                .contains(url)
+        );
+        for other in [
+            intent("two", "Page.navigate", url),
+            intent("one", "Page.reload", url),
+            intent("one", "Page.navigate", "https://example.com/other"),
+        ] {
+            assert_ne!(first.scope.normalized_hash(), other.scope.normalized_hash());
         }
     }
 

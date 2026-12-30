@@ -1,8 +1,18 @@
 {
   "tools": [
     {
+      "name": "active_context",
+      "description": "Read the frontmost app and window without a tree walk. Protected titles and documents are redacted.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
       "name": "click",
-      "description": "Click coordinates or a snapshot-bound element with an explicit target and delivery mode.",
+      "description": "Click coordinates or a snapshot-bound element with an explicit target and delivery mode. Use count 2 for a double-click or button right for a context menu.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -35,19 +45,18 @@
             "type": "string"
           },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "target": {
             "additionalProperties": true,
-            "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). \"primary\" is the portable desktop target.",
+            "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). Use the same display_id as get_desktop_state, defaulting to \"primary\".",
             "properties": {
               "display_id": {
-                "description": "Display id. Required when kind is desktop; use \"primary\".",
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
-                "description": "window requires pid and window_id; desktop requires display_id.",
                 "enum": [
                   "window",
                   "desktop"
@@ -55,12 +64,10 @@
                 "type": "string"
               },
               "pid": {
-                "description": "Process id. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               },
               "window_id": {
-                "description": "Window id from list_windows. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               }
@@ -96,7 +103,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           }
         },
@@ -119,7 +126,7 @@
             "type": "string"
           },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "text": {
@@ -162,15 +169,8 @@
             },
             "type": "array"
           },
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
-            "enum": [
-              "desktop"
-            ],
-            "type": "string"
-          },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "steps": {
@@ -180,14 +180,13 @@
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
             "properties": {
               "display_id": {
-                "description": "Display id. Required when kind is desktop; use \"primary\".",
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
-                "description": "window requires pid and window_id; desktop requires display_id.",
                 "enum": [
                   "window",
                   "desktop"
@@ -195,12 +194,10 @@
                 "type": "string"
               },
               "pid": {
-                "description": "Process id. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               },
               "window_id": {
-                "description": "Window id from list_windows. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               }
@@ -227,52 +224,101 @@
       }
     },
     {
-      "name": "get_cursor_position",
-      "description": "Return the OS cursor position when the platform can observe it.",
+      "name": "get_agent_cursor_state",
+      "description": "Return the session cursor's position, visibility and badge settings.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "Public label of the session whose cursor to inspect.",
             "type": "string"
           }
         },
-        "required": [],
+        "required": [
+          "session"
+        ],
         "type": "object"
       }
     },
     {
       "name": "get_desktop_state",
-      "description": "Capture the complete primary display at native resolution for a desktop-scope GUI loop.",
+      "description": "Read display geometry or pointer position with metadata_only, or capture the default desktop or a named monitor for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "capture_filter": {
+            "additionalProperties": false,
+            "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+            "properties": {
+              "exclude_bundle_ids": {
+                "description": "Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers.",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "exclude_pids": {
+                "items": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "include_window_ids": {
+                "description": "Only these exact native window IDs may appear.",
+                "items": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "display_id": {
+            "description": "Monitor name from metadata_only=\"display\". Omit or use \"primary\"\nfor the default desktop. Use the same display_id on desktop actions.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "display_only": {
+            "description": "Return pixels for display only: no `capture_id`, and the frame that\ndesktop-scope x/y refer to stays the previous capture's.",
+            "type": "boolean"
+          },
           "max_image_dimension": {
-            "description": "Optional long-edge cap for the returned PNG, in pixels. Omitted or 0\nreturns the full-size capture. When the cap downsizes the image,\ndesktop-scope x/y taken from it are mapped back automatically.",
+            "description": "Optional long-edge cap for the returned image, in pixels. Pass 0 for\nfull-size native capture. When omitted, macOS uses the configured\ndefault (1366 unless changed via config), while Linux and Windows return\nthe full-size capture. When the cap downsizes the image, desktop-scope\nx/y taken from it are mapped back automatically.",
             "minimum": 0,
             "type": "integer"
           },
-          "screenshot_out_file": {
-            "description": "Write the PNG here instead of returning base64.",
+          "metadata_only": {
+            "description": "Read only display geometry or pointer position, without capturing pixels.",
+            "enum": [
+              "display",
+              "pointer"
+            ],
             "type": "string"
           },
-          "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+          "screenshot_format": {
+            "description": "Encoding of the returned screenshot: `png` (default) or `jpeg`. A JPEG\nis smaller, drops alpha and mints no `capture_id`; desktop-scope x/y\ntaken from it still map back to the screen.",
+            "enum": [
+              "png",
+              "jpeg"
+            ],
             "type": "string"
-          }
-        },
-        "required": [],
-        "type": "object"
-      }
-    },
-    {
-      "name": "get_screen_size",
-      "description": "Return the primary display dimensions and scale factor in the platform's desktop coordinate space.",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
+          },
+          "screenshot_out_file": {
+            "description": "Write the screenshot here instead of returning base64.",
+            "type": "string"
+          },
+          "screenshot_quality": {
+            "description": "JPEG quality, 1 to 95, with `screenshot_format: \"jpeg\"` only. Default 85.",
+            "maximum": 95,
+            "minimum": 1,
+            "type": "integer"
+          },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           }
         },
@@ -286,6 +332,37 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "capture_filter": {
+            "additionalProperties": false,
+            "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+            "properties": {
+              "exclude_bundle_ids": {
+                "description": "Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers.",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "exclude_pids": {
+                "items": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "include_window_ids": {
+                "description": "Only these exact native window IDs may appear.",
+                "items": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "full_output": {
             "description": "Restore the previous full response (both representations, all\nmetadata, platform walk limits).",
             "type": "boolean"
@@ -297,10 +374,6 @@
             "type": "boolean"
           },
           "max_depth": {
-            "minimum": 1,
-            "type": "integer"
-          },
-          "max_dimension": {
             "minimum": 1,
             "type": "integer"
           },
@@ -363,39 +436,32 @@
       }
     },
     {
-      "name": "hotkey",
-      "description": "Press a key chord in the foreground desktop application.",
+      "name": "hover",
+      "description": "Move the pointer to x/y without pressing a button. A window target takes window screenshot pixels. A desktop target takes desktop screenshot pixels and moves the real pointer.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
-          "keys": {
-            "items": {
-              "type": "string"
-            },
-            "minItems": 2,
-            "type": "array"
-          },
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
+          "delivery_mode": {
+            "description": "`background` (default for a window) never moves the user's pointer. `foreground` may\nmove the real pointer to the point and leave it there. A desktop target always moves the\nreal pointer, so it refuses `background`.",
             "enum": [
-              "desktop"
+              "background",
+              "foreground"
             ],
             "type": "string"
           },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
             "properties": {
               "display_id": {
-                "description": "Display id. Required when kind is desktop; use \"primary\".",
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
-                "description": "window requires pid and window_id; desktop requires display_id.",
                 "enum": [
                   "window",
                   "desktop"
@@ -403,12 +469,10 @@
                 "type": "string"
               },
               "pid": {
-                "description": "Process id. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               },
               "window_id": {
-                "description": "Window id from list_windows. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               }
@@ -417,21 +481,38 @@
               "kind"
             ],
             "type": "object"
+          },
+          "x": {
+            "description": "Destination X in screenshot pixels: the target window's own screenshot for a window\ntarget, the get_desktop_state screenshot for a desktop target.",
+            "type": "number"
+          },
+          "y": {
+            "description": "Destination Y, in the same screenshot as `x`.",
+            "type": "number"
           }
         },
         "required": [
-          "keys"
+          "x",
+          "y"
         ],
         "type": "object"
       }
     },
     {
       "name": "invoke_menu",
-      "description": "Resolve an exact application-menu path one live native level at a time and invoke its final item through accessibility APIs. Missing, ambiguous, disabled, or structurally mismatched segments fail closed; this tool never falls back to pixels.",
+      "description": "Resolve an exact application-menu path one live native level at a time and normally invoke its final item through accessibility APIs. Missing, ambiguous, structurally mismatched, and other disabled segments fail closed; this tool never falls back to pixels. On macOS, a disabled Save (⌘S) in a background document window with a known document path is saved through the app’s scripting interface using Apple Events instead, without activating the app. This requires per-app Automation consent and may show macOS’s first-use consent prompt; denied permission refuses the save.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "Exact, immediate-child application menu path to resolve and invoke through\nthe operating system's accessibility API. Path labels are matched after\ntrimming surrounding whitespace and otherwise remain case-sensitive. On\nmacOS, three periods in a label also match the ellipsis character that\nnative menu titles use (`Save As...` finds `Save As\u2026`).",
+        "description": "Exact, immediate-child application menu path to resolve and invoke through\nthe operating system's accessibility API. Path labels are matched after\ntrimming surrounding whitespace and otherwise remain case-sensitive. On\nmacOS, three periods in a label also match the ellipsis character that\nnative menu titles use (`Save As...` finds `Save As…`).",
         "properties": {
+          "delivery_mode": {
+            "description": "`background` (default) never takes the user's keyboard or pointer and refuses with\n`background_unavailable` when the item can only be reached by opening a menu. `foreground`\nis the explicit escalation that may activate the window and open menus. Linux honors it;\nmacOS and Windows accept it and keep their existing menu behavior.",
+            "enum": [
+              "background",
+              "foreground"
+            ],
+            "type": "string"
+          },
           "path": {
             "description": "Menu labels from the top-level menu to the item, e.g. `[\"File\", \"Save As...\"]`\n(1 to 16 labels).",
             "items": {
@@ -449,7 +530,7 @@
             "type": "integer"
           },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "window_id": {
@@ -468,10 +549,15 @@
     },
     {
       "name": "list_apps",
-      "description": "Discover installed and running native applications.",
+      "description": "Discover installed and running applications and the user's default or preferred apps.",
       "input_schema": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "defaults_only": {
+            "description": "Return only default_apps, skipping the process and window inventory. The apps and processes arrays will be empty.",
+            "type": "boolean"
+          }
+        },
         "required": [],
         "type": "object"
       }
@@ -510,27 +596,19 @@
             },
             "type": "array"
           },
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
-            "enum": [
-              "desktop"
-            ],
-            "type": "string"
-          },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
             "properties": {
               "display_id": {
-                "description": "Display id. Required when kind is desktop; use \"primary\".",
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
-                "description": "window requires pid and window_id; desktop requires display_id.",
                 "enum": [
                   "window",
                   "desktop"
@@ -538,12 +616,10 @@
                 "type": "string"
               },
               "pid": {
-                "description": "Process id. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               },
               "window_id": {
-                "description": "Window id from list_windows. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               }
@@ -557,6 +633,33 @@
         "required": [
           "key"
         ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "screen_lock",
+      "description": "Read the session lock state, or wait for a change with after and timeout_ms.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "description": "Wait for a state different from this one. Omit for an immediate read.",
+            "enum": [
+              "locked",
+              "unlocked",
+              "unavailable",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Maximum wait in milliseconds, up to 30000. A timeout returns the current state.",
+            "maximum": 30000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -578,6 +681,14 @@
             ],
             "type": "string"
           },
+          "delivery_mode": {
+            "description": "`background` keeps the user's pointer and focus; `foreground` may use the real pointer.\nA desktop target scrolls with the real pointer, so it refuses `background` with\n`background_unavailable`; pass `foreground` there, as for a desktop click.",
+            "enum": [
+              "background",
+              "foreground"
+            ],
+            "type": "string"
+          },
           "direction": {
             "enum": [
               "up",
@@ -587,27 +698,19 @@
             ],
             "type": "string"
           },
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
-            "enum": [
-              "desktop"
-            ],
-            "type": "string"
-          },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
             "properties": {
               "display_id": {
-                "description": "Display id. Required when kind is desktop; use \"primary\".",
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
-                "description": "window requires pid and window_id; desktop requires display_id.",
                 "enum": [
                   "window",
                   "desktop"
@@ -615,12 +718,10 @@
                 "type": "string"
               },
               "pid": {
-                "description": "Process id. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               },
               "window_id": {
-                "description": "Window id from list_windows. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               }
@@ -662,7 +763,7 @@
             "type": "integer"
           },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "width": {
@@ -701,27 +802,19 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
-            "enum": [
-              "desktop"
-            ],
-            "type": "string"
-          },
           "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session.",
+            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
             "properties": {
               "display_id": {
-                "description": "Display id. Required when kind is desktop; use \"primary\".",
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
-                "description": "window requires pid and window_id; desktop requires display_id.",
                 "enum": [
                   "window",
                   "desktop"
@@ -729,12 +822,10 @@
                 "type": "string"
               },
               "pid": {
-                "description": "Process id. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               },
               "window_id": {
-                "description": "Window id from list_windows. Required when kind is window.",
                 "minimum": 0,
                 "type": "integer"
               }
@@ -753,143 +844,9 @@
         ],
         "type": "object"
       }
-    },
-    {
-      "name": "verify_state",
-      "description": "Deterministically verify bounded predicates against one exact window. The driver evaluates structured window/accessibility state and may return the final screenshot as uninterpreted visual evidence for a multimodal caller. Predicate results are satisfied, unsatisfied, or unknown; unknown never implies success. Accessibility projections are conservative: absence remains unknown unless the observed search domain is proven exhaustive.",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "expect": {
-            "description": "One to eight predicates, combined with logical AND.",
-            "items": {
-              "additionalProperties": false,
-              "properties": {
-                "element": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "enabled": {
-                      "type": "boolean"
-                    },
-                    "exists": {
-                      "description": "Assert that at least one trusted element matches the selector.\n\nElement walks are not yet exhaustive on every platform, so absence\ncannot be proven. `false` is rejected instead of returning an\nindefinitely-unknown predicate.",
-                      "type": "boolean"
-                    },
-                    "selected": {
-                      "type": "boolean"
-                    },
-                    "selector": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "label_contains": {
-                          "minLength": 1,
-                          "type": "string"
-                        },
-                        "role": {
-                          "minLength": 1,
-                          "type": "string"
-                        }
-                      },
-                      "required": [],
-                      "type": "object"
-                    },
-                    "value_equals": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "selector"
-                  ],
-                  "type": "object"
-                },
-                "window": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "bounds": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "height": {
-                          "type": "number"
-                        },
-                        "tolerance_px": {
-                          "maximum": 100,
-                          "minimum": 0,
-                          "type": "number"
-                        },
-                        "width": {
-                          "type": "number"
-                        },
-                        "x": {
-                          "type": "number"
-                        },
-                        "y": {
-                          "type": "number"
-                        }
-                      },
-                      "required": [
-                        "x",
-                        "y",
-                        "width",
-                        "height"
-                      ],
-                      "type": "object"
-                    },
-                    "exists": {
-                      "type": "boolean"
-                    }
-                  },
-                  "required": [],
-                  "type": "object"
-                }
-              },
-              "required": [],
-              "type": "object"
-            },
-            "maxItems": 8,
-            "minItems": 1,
-            "type": "array"
-          },
-          "include_screenshot": {
-            "description": "Return the final window screenshot as image content for a multimodal\ncaller. The driver does not interpret that image.",
-            "type": "boolean"
-          },
-          "pid": {
-            "description": "Exact process whose window may be observed.",
-            "minimum": 1,
-            "type": "integer"
-          },
-          "session": {
-            "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. Omit it to use the authenticated transport's implicit lifecycle session. This\nfield never selects capture modality or authorization.",
-            "type": "string"
-          },
-          "stable_samples": {
-            "default": 2,
-            "description": "Consecutive satisfied samples required before returning success.",
-            "maximum": 5,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "timeout_ms": {
-            "default": 5000,
-            "description": "Bounded wait. Zero performs one sample.",
-            "maximum": 10000,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "window_id": {
-            "description": "Exact native window identifier.",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "pid",
-          "window_id",
-          "expect"
-        ],
-        "type": "object"
-      }
     }
   ],
   "license": "MIT",
-  "source": "libs/cua-driver/contract/manifest.json"
+  "source": "libs/cua-driver/contract/manifest.json",
+  "revision": "38f61aec04f5c41823969851db1426286a93a7d3"
 }

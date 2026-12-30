@@ -1,29 +1,29 @@
 {
   "schema_version": 1,
   "repository": "https://github.com/trycua/cua",
-  "tag": "cua-driver-rs-v0.38.0",
-  "version": "0.38.0",
-  "revision": "85e2b1318bd77ccf3cfa88ccdf875a4bb7eaed19",
+  "tag": "cua-driver-rs-v0.90.0",
+  "version": "0.90.0",
+  "revision": "38f61aec04f5c41823969851db1426286a93a7d3",
   "assets": {
     "darwin-universal": {
-      "name": "cua-driver-rs-0.38.0-darwin-universal-binary.tar.gz",
-      "sha256": "2bb8dc4a7e69185ffd04c4a9c0eab590bd2c54b72c2c1be13ab675be4f487732"
+      "name": "cua-driver-rs-0.90.0-darwin-universal-binary.tar.gz",
+      "sha256": "b78d099ba671b884109a62e4a89daece99f8ff27c469f37fbca57d286f82ba6e"
     },
     "linux-arm64": {
-      "name": "cua-driver-rs-0.38.0-linux-arm64-binary.tar.gz",
-      "sha256": "80c9ae66bc7322052dd426c6133c96086b33894bf06c972bca8215384400b33d"
+      "name": "cua-driver-rs-0.90.0-linux-arm64-binary.tar.gz",
+      "sha256": "787045b60f89e09b9d5ae349bcfb4f528af5bfafeaca2d619de412a90a430f11"
     },
     "linux-x86_64": {
-      "name": "cua-driver-rs-0.38.0-linux-x86_64-binary.tar.gz",
-      "sha256": "31ab9709dd91ce73677e49b9f3e75c6f0d3e4d9625c286c9e58262bfbea698dd"
+      "name": "cua-driver-rs-0.90.0-linux-x86_64-binary.tar.gz",
+      "sha256": "d27d08fad8d8ec3b0d75eea0fc4be9d98fe05ef625766474c50d87351b7b2e9c"
     },
     "windows-arm64": {
-      "name": "cua-driver-rs-0.38.0-windows-arm64-binary.zip",
-      "sha256": "d25c8ebfffb34e4c095ea170baf47b87c35dc0d1116f42e46b39df2bcbff8700"
+      "name": "cua-driver-rs-0.90.0-windows-arm64-binary.zip",
+      "sha256": "fe1155c7f3711eee7b3435825c1bf56610ed7e1a99ff3253f165130b0d7b93d1"
     },
     "windows-x86_64": {
-      "name": "cua-driver-rs-0.38.0-windows-x86_64-binary.zip",
-      "sha256": "5edaa74d0afa1b55a9668dbc4f32736507bd2bd4d75b18ca1dc8881bb12402b5"
+      "name": "cua-driver-rs-0.90.0-windows-x86_64-binary.zip",
+      "sha256": "e99657e3ba5112c02114bc100a4fa1b3219ec26665a03e7d4cabcc79b4e93426"
     }
   },
   "resources": {
@@ -33,7 +33,7 @@
     },
     "THIRD_PARTY_NOTICES.md": {
       "path": "libs/cua-driver/rust/THIRD_PARTY_NOTICES.md",
-      "sha256": "82470c85cb48dd084fccbf192d4a9f0b9d0afe614ab9b63e0fceac0eb315f412"
+      "sha256": "3adbec1b8d8216ce217480982e0acbcc7513d232a614baddc747551736782d8a"
     }
   }
 }
