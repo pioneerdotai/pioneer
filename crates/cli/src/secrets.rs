@@ -408,6 +408,7 @@ mod tests {
                 gateway_remote_access_secret: 0,
                 user_secret: 0,
                 kividb_admin: 0,
+                push_sender: 0,
                 task_webhook_secret: 0,
                 desktop_gateway_session: 1,
                 unknown: 0,

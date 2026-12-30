@@ -63,6 +63,49 @@ async fn baseline_install_reset_and_reapply() -> Result<()> {
 }
 
 #[tokio::test]
+async fn push_source_guards_upgrade_and_rollback_preserve_opaque_workflow_records() -> Result<()> {
+    with_empty_database(async |database| {
+        let db = database.connection();
+        let preceding = Migrator::migrations()
+            .iter()
+            .position(|m| m.name() == "m20261230_000032_push_source_guards")
+            .context("push source guard migration")?;
+        let definitions = "SELECT pg_get_functiondef('push_turn_source()'::regprocedure)
+            || pg_get_functiondef('push_workflow_source()'::regprocedure) AS value";
+        Migrator::up(db, Some(u32::try_from(preceding)?)).await?;
+        let before = scalar::<String>(db, definitions, []).await?;
+        db.execute_unprepared(
+            "INSERT INTO workspace(id,name,is_active,is_current) VALUES ('ws','fixture',TRUE,FALSE);
+             INSERT INTO thread(id,workspace_id,preview,mode,model,model_provider,status,origin_kind,access_class,created_at,updated_at)
+             VALUES ('thread','ws','','agent','m','p','active','user','workspace',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+             INSERT INTO workflow_record(id,workspace_id,thread_id,principal_id,kind,workflow_id,version,active,pending_card,body)
+             VALUES ('run','ws','thread','principal','run','wf',1,false,false,'v1')",
+        ).await?;
+        Migrator::up(db, Some(1)).await?;
+        let after = scalar::<String>(db, definitions, []).await?;
+        assert_ne!(before, after);
+        // Exercise both opaque events and a valid terminal event whose run is opaque.
+        // The deferred trigger must let the entire journal batch commit.
+        db.execute_unprepared(
+            r#"INSERT INTO workflow_record(id,workspace_id,thread_id,principal_id,kind,workflow_id,version,active,pending_card,body)
+               VALUES ('opaque','ws','thread','principal','event','run',1,false,false,'v3'),
+                      ('terminal','ws','thread','principal','event','run',2,false,false,
+                       '{"outcome":{"runId":"run","workflowId":"wf","status":"succeeded"}}')"#,
+        ).await?;
+        Migrator::down(db, Some(1)).await?;
+        assert_eq!(scalar::<String>(db, definitions, []).await?, before);
+        Migrator::up(db, None).await?;
+        assert_eq!(scalar::<String>(db, definitions, []).await?, after);
+        assert_eq!(
+            scalar::<i64>(db, "SELECT count(*) AS value FROM workflow_record WHERE workflow_id='run'", []).await?,
+            2
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn exhausted_start_candidate_handles_missing_kind_and_nested_nul() -> Result<()> {
     with_database(async |database| {
         let db = database.connection();

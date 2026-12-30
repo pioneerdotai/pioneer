@@ -99,6 +99,9 @@ pub(crate) struct ProviderSecretWorkspaceMigrationReport {
 }
 
 impl GatewaySecrets {
+    pub(crate) fn push_store(&self) -> Arc<dyn SecretStore> {
+        self.store.clone()
+    }
     pub(crate) fn mcp_oauth_persistence(&self) -> pioneer_mcp_oauth::OAuthPersistence {
         pioneer_mcp_oauth::OAuthPersistence::new(
             self.store.clone(),

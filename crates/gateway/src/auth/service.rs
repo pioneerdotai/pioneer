@@ -809,6 +809,10 @@ impl GatewayAuthService {
         session_id: &AuthSessionId,
         reason: AuthSessionTerminationReason,
     ) {
+        self.database
+            .work_signal("tasks.push")
+            .changing()
+            .completed(true);
         let hooks = self
             .disconnect_hooks
             .read()
@@ -1445,6 +1449,7 @@ impl GatewayAuthService {
             Ok(true)
         }
         .await;
+        let push_change = self.database.work_signal("tasks.push").changing();
         let revoked = match result {
             Ok(revoked) => {
                 transaction
@@ -1458,6 +1463,7 @@ impl GatewayAuthService {
                 return Err(error);
             }
         };
+        push_change.completed(true);
         if revoked {
             tracing::info!(
                 event = "auth_session_revoked",
@@ -5900,6 +5906,97 @@ mod tests {
                     .unwrap()
                     .is_valid()
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_notification_cas_idempotence_and_logout_survive_restart() {
+        use pioneer_crud::{
+            CrudStore,
+            push::{Change, Subject, Work},
+        };
+        pioneer_postgres_test::with_database(async |database| {
+            let (service, _) = fixture(database).await;
+            let grant = service
+                .create_initial_session_with_ids(params("push-phone", ClientKind::Mobile), ids(1))
+                .await
+                .unwrap();
+            let p = authenticate_grant(&service, &grant).await;
+            let who = || Subject {
+                gateway: p.gateway_id.as_str(),
+                principal: p.principal_id.as_str(),
+                device: p.device_id.as_str(),
+                session: p.session_id.as_str(),
+            };
+            let origin = Some("https://push.example");
+            let db = CrudStore::new(database.connection().clone());
+            let first = db
+                .push_transition(who(), origin, Change::Bind("a", 0, "secret-a"))
+                .await
+                .unwrap();
+            assert_eq!(first.revision, 1);
+            let replay = db
+                .push_transition(who(), origin, Change::Bind("a", 0, "discard"))
+                .await
+                .unwrap();
+            assert_eq!(replay.secret.as_deref(), Some("secret-a"));
+            assert!(!db.push_referenced("discard").await.unwrap());
+            let second = db
+                .push_transition(who(), origin, Change::Bind("b", 1, "secret-b"))
+                .await
+                .unwrap();
+            assert_eq!(second.revision, 2);
+            assert_eq!(
+                db.push_transition(who(), origin, Change::Unbind("a", 1))
+                    .await
+                    .unwrap()
+                    .error
+                    .as_deref(),
+                Some("conflict")
+            );
+            assert_eq!(
+                db.push_transition(who(), origin, Change::Status)
+                    .await
+                    .unwrap()
+                    .subscription
+                    .as_deref(),
+                Some("b")
+            );
+            service.logout(&p).await.unwrap();
+            assert_eq!(
+                db.push_transition(who(), origin, Change::Status)
+                    .await
+                    .unwrap()
+                    .error
+                    .as_deref(),
+                Some("policy_denied")
+            );
+            let restarted = CrudStore::new(database.connection().clone()).with_maintenance_access();
+            let n = crate::message::now_timestamp_secs() + 1;
+            let mut revoked = Vec::new();
+            for _ in 0..2 {
+                let job = restarted.push_claim(n, true).await.unwrap().unwrap();
+                assert!(matches!(job.kind, Work::Revoke { .. }));
+                revoked.push(job.subscription_id);
+                assert!(
+                    !restarted
+                        .push_finish("stale", n, 0, "accepted")
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    restarted
+                        .push_finish(&job.claim, n, 0, "accepted")
+                        .await
+                        .unwrap()
+                );
+            }
+            revoked.sort();
+            assert_eq!(revoked, vec!["a", "b"]);
+            assert!(restarted.push_claim(n, true).await.unwrap().is_none());
             Ok(())
         })
         .await

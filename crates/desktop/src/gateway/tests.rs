@@ -302,6 +302,7 @@ fn save_registry_never_serializes_credentials() {
 
 pub(crate) fn test_config() -> AppConfig {
     AppConfig {
+        push: Default::default(),
         home_directory: ".pioneer.test".to_owned(),
         install_state_file_name: "install-state.toml".to_owned(),
         install: InstallConfig {

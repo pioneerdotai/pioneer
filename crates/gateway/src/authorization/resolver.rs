@@ -1670,9 +1670,139 @@ impl AuthorizationResolver {
         workspace_member: bool,
         thread_member: bool,
     ) -> ThreadAccessFacts {
-        let scoped = self
-            .service
-            .runtime_principal_policy(principal.kind, principal.role_key.as_ref())
+        self.subject_thread_facts(
+            &principal.principal_id,
+            principal.kind,
+            principal.role_key.as_ref(),
+            scope,
+            workspace_member,
+            thread_member,
+        )
+    }
+
+    // Offline delivery is not a client request. Resolve the exact principal
+    // and memberships without synthesizing a JWT or a connected session.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn allows_push_source(
+        &self,
+        principal: &PrincipalId,
+        kind: PrincipalKind,
+        role: Option<&pioneer_protocol::RoleKey>,
+        workspace: &str,
+        thread: &str,
+        action: ResourceAction,
+        review: Option<&str>,
+        execution_thread: Option<&str>,
+    ) -> Result<bool> {
+        let scope = self.load_thread_notification_scope(thread).await?;
+        let Some(root) = scope.scope.as_ref() else {
+            return Ok(false);
+        };
+        if !root.workspace_is_active
+            || root.workspace_id != workspace
+            || root.access_class == PersistedThreadAccessClass::Internal
+        {
+            return Ok(false);
+        }
+        let members = self
+            .load_thread_notification_memberships(&scope, std::slice::from_ref(principal))
+            .await?;
+        let facts = self.subject_thread_facts(
+            principal,
+            kind,
+            role,
+            root,
+            members.workspace_members.contains(principal.as_str()),
+            members.thread_members.contains(principal.as_str()),
+        );
+        let allowed = |a, resource| {
+            self.service
+                .authorize_resource(&self.service.authorize_action(kind, role, a), a, resource)
+                .is_allowed()
+        };
+        let access = ResolvedResourceAccess::Thread(facts);
+        if !allowed(ResourceAction::ThreadRead, access) {
+            return Ok(false);
+        }
+        if review.is_some() != (action == ResourceAction::TaskReview) {
+            return Ok(false);
+        }
+        if let Some(task) = review {
+            if !pioneer_crud::task_review_recipient_matches(
+                &self.store.database_connection(),
+                task,
+                workspace,
+                thread,
+                principal,
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+            let resource = ResolvedResourceAccess::Task {
+                workspace: facts.workspace,
+                root_thread: Some(facts),
+                initiating_principal: true,
+            };
+            return Ok(allowed(ResourceAction::TaskRead, resource)
+                && allowed(ResourceAction::TaskReview, resource));
+        }
+        if action == ResourceAction::AgentRequestRespond
+            && !allowed(ResourceAction::AgentRequestObserve, access)
+        {
+            return Ok(false);
+        }
+        if let Some(child) = execution_thread.filter(|id| *id != thread) {
+            if action != ResourceAction::AgentRequestRespond {
+                return Ok(false);
+            }
+            let Some(lineage) = self.store.get_task_thread_lineage(child).await? else {
+                return Ok(false);
+            };
+            if lineage.root_thread_id != thread || lineage.child_thread_id != child {
+                return Ok(false);
+            }
+            let Some(parent) = lineage.created_by_turn_id.as_deref() else {
+                return Ok(false);
+            };
+            if self
+                .store
+                .get_turn_execution_authorization_context(parent)
+                .await?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            let context =
+                super::ExecutionAuthorizationContext::load_for_turn(&self.store, parent).await?;
+            if context.workspace_id() != workspace || context.root_thread_id() != thread {
+                return Ok(false);
+            }
+            for required in [ResourceAction::AgentRequestObserve, action] {
+                let Some(policy) = super::execution_child_policy_action(required) else {
+                    return Ok(false);
+                };
+                let gate = self.service.authorize_action(kind, role, policy);
+                if !(gate.permits_resource_resolution() || gate.is_final_allow())
+                    || !context.grants_action(required)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(allowed(action, access))
+    }
+
+    fn subject_thread_facts(
+        &self,
+        id: &PrincipalId,
+        kind: PrincipalKind,
+        role: Option<&pioneer_protocol::RoleKey>,
+        scope: &pioneer_crud::ThreadAuthorizationScope,
+        workspace_member: bool,
+        thread_member: bool,
+    ) -> ThreadAccessFacts {
+        let scoped = self.service.runtime_principal_policy(kind, role)
             == Some(super::RuntimePrincipalPolicy::ScopedCollaboration);
         ThreadAccessFacts {
             workspace: WorkspaceAccessFacts {
@@ -1687,7 +1817,7 @@ impl AuthorizationResolver {
             resource_class: ThreadResourceClass::Root,
             thread_member: scoped && thread_member,
             is_pioneer: scope.is_pioneer,
-            thread_creator: scope.creator_principal_id.as_ref() == Some(&principal.principal_id),
+            thread_creator: scope.creator_principal_id.as_ref() == Some(id),
         }
     }
 

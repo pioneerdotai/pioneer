@@ -332,6 +332,19 @@ impl CrudStore {
             let html_change = (!html_turns.is_empty())
                 .then(|| self.connection.work_signal("maintenance.html").changing());
             let mut html_changed = false;
+            let publishes_push = delivery_completion
+                .as_ref()
+                .is_some_and(pioneer_crud_tasks::composer_push::may_publish)
+                || events.iter().any(|event| match event {
+                    TurnEventPayload::TurnStarted(started) => !started.turn.mentions.is_empty(),
+                    TurnEventPayload::TurnMessageEdited(edit) => !edit.turn.mentions.is_empty(),
+                    // Direct batch writes project the same terminal status as
+                    // prepared finalization but do not pass its wake guard.
+                    TurnEventPayload::TurnCompleted(_) | TurnEventPayload::TurnFailed(_) => true,
+                    _ => false,
+                });
+            let push_change =
+                publishes_push.then(|| self.connection.work_signal("tasks.push").changing());
             let cleanup_change = terminal_cleanup::Change::events(&self.connection);
             let changes = ["gateway.control", "projection", "compaction"]
                 .map(|domain| self.control_work_change(domain, &control_wakes));
@@ -711,6 +724,9 @@ impl CrudStore {
         result
         }.await;
             if result.is_ok() {
+                if let Some(push) = push_change {
+                    push.completed(changed || matches!(&result, Ok((_, Some(_)))));
+                }
                 cleanup_change
                     .complete(&self.connection, changed, &cleanup_turns)
                     .await;

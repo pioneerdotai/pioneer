@@ -22,6 +22,8 @@ macro_rules! schema_doc {
 
 pub fn client_ffi_schema_documents() -> Vec<SchemaDocument> {
     let mut documents = vec![
+        schema_doc!("push_request.json", pioneer_client::push::PushRequest),
+        schema_doc!("push_reply.json", pioneer_client::push::PushReply),
         schema_doc!(
             "plugin_shell_request.json",
             crate::package_shell::PluginShellRequest

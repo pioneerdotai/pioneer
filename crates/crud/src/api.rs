@@ -27,6 +27,7 @@ pub use workflows::*;
 
 pub use crate::store::connection::CrudStore;
 pub use crate::store::payloads::PAYLOAD_DICTIONARY_WORK;
+pub use crate::store::push;
 pub use pioneer_crud_payloads::{
     dictionary::Dictionaries as PayloadDictionaries, maintenance::Pass as PayloadDictionaryPass,
 };

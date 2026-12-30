@@ -115,6 +115,7 @@ impl CrudStore {
             self.control_work_change("gateway.control", &control_wakes),
             self.control_work_change("gateway.cli", &control_wakes),
         ];
+        let push = self.connection.work_signal("tasks.push").changing();
         let cli_result = async {
             self.retry_write_on_conflict(|| async {
                 let transaction = self
@@ -159,6 +160,7 @@ impl CrudStore {
         }
         .await;
         if cli_result.is_ok() {
+            push.completed(true);
             for cli_change in cli_changes {
                 cli_change.completed(cli_result.is_ok());
             }
@@ -172,13 +174,19 @@ impl CrudStore {
         authorization: CliRuntimeRequestAuthorizationBinding,
         max_pending_requests: usize,
     ) -> Result<CliRuntimePendingRequestRecord> {
-        self.cli_runtime_store()
+        let push = self.connection.work_signal("tasks.push").changing();
+        let result = self
+            .cli_runtime_store()
             .open_native_human_interaction_request_with_authorization(
                 request,
                 authorization,
                 max_pending_requests,
             )
-            .await
+            .await;
+        if result.is_ok() {
+            push.completed(true);
+        }
+        result
     }
 
     pub async fn resolve_native_human_interaction_request(

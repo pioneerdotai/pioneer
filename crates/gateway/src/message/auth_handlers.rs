@@ -375,7 +375,7 @@ impl MessageProcessor {
         }
     }
 
-    async fn send_auth_result<T: Serialize>(
+    pub(super) async fn send_auth_result<T: Serialize>(
         &self,
         context: &RequestContext,
         request_id: RequestId,
@@ -416,7 +416,7 @@ impl MessageProcessor {
     }
 }
 
-fn authorized_session_matches(
+pub(super) fn authorized_session_matches(
     context: &RequestContext,
     authorization: &AuthorizedSession,
     action: ResourceAction,

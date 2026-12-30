@@ -16114,8 +16114,16 @@ fn detached_composer_publishes_committed_message_before_task_with_delayed_outbox
     );
 }
 
-async fn detached_composer_live_ordering_impl() {
-    let (tx, mut rx) = crate::session::test_support::outbound_channel(128);
+struct DetachedComposerHarness {
+    processor: Arc<MessageProcessor>,
+    provider: Arc<MainCaptureProvider>,
+    connection: ConnectionId,
+    rx: crate::session::test_support::OutboundTestReceiver,
+    workspace: String,
+}
+
+async fn setup_detached_composer() -> DetachedComposerHarness {
+    let (tx, rx) = crate::session::test_support::outbound_channel(128);
     let sessions = Arc::new(SessionManager::new());
     let connection = register_authenticated_test_connection(sessions.as_ref(), tx).await;
     let threads = Arc::new(ThreadManager::new("test-model", "openai"));
@@ -16152,15 +16160,29 @@ async fn detached_composer_live_ordering_impl() {
         .await;
     processor.bind_task_bridge().await;
     processor.start_task_event_listener().await;
-    let parent = "detached-live-parent";
-    let turn_id = "detached-live-admission";
-    let started = threads
+    DetachedComposerHarness {
+        processor,
+        provider,
+        connection,
+        rx,
+        workspace,
+    }
+}
+
+async fn seed_collaborative_composer(
+    processor: &MessageProcessor,
+    connection: ConnectionId,
+    workspace: &str,
+    parent: &str,
+) {
+    let started = processor
+        .thread_manager
         .thread_start_seeded(
             connection,
-            workspace.clone(),
+            workspace.to_owned(),
             ThreadStartParams {
                 thread_id: parent.into(),
-                workspace_id: workspace.clone(),
+                workspace_id: workspace.to_owned(),
                 name: Some("Live ordering".into()),
                 model: Some("test-model".into()),
                 model_provider: Some("openai".into()),
@@ -16177,10 +16199,156 @@ async fn detached_composer_live_ordering_impl() {
         )
         .await
         .unwrap();
-    store
+    processor
+        .crud_store
         .upsert_thread_model(&started.response.thread, PersistedActorRef::System)
         .await
         .unwrap();
+}
+
+#[test]
+fn push_notification_detached_composer_delivers_only_the_visible_answer() {
+    run_standard_stack_message_test("Detached Composer completion push", async {
+        for kind in [ThreadOriginKind::Pioneer, ThreadOriginKind::Collaborative] {
+            assert_detached_composer_push(kind).await;
+        }
+    });
+}
+
+async fn assert_detached_composer_push(kind: ThreadOriginKind) {
+    use super::task_delivery::push_tests;
+    let DetachedComposerHarness {
+        processor,
+        connection,
+        mut rx,
+        workspace,
+        ..
+    } = setup_detached_composer().await;
+    let store = processor.crud_store.clone();
+    let principal = authenticated_test_superuser();
+    let parent = match kind {
+        ThreadOriginKind::Pioneer => {
+            store
+                .ensure_pioneer_threads(
+                    std::slice::from_ref(&workspace),
+                    &principal.principal_id,
+                    None,
+                    ("test-model", "openai"),
+                )
+                .await
+                .unwrap();
+            let personal = store
+                .list_threads_for_workspace(&workspace, 20)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|t| t.origin_kind == ThreadOriginKind::Pioneer)
+                .unwrap();
+            subscribe_test_connection_to_materialized_thread(
+                &processor,
+                connection,
+                &workspace,
+                &personal.id,
+            )
+            .await;
+            personal.id
+        }
+        ThreadOriginKind::Collaborative => {
+            let id = "push-collaborative";
+            seed_collaborative_composer(&processor, connection, &workspace, id).await;
+            id.to_owned()
+        }
+        _ => unreachable!(),
+    };
+    push_tests::bind_phone(&store, principal.principal_id.as_str()).await;
+    // Let the same RPC as both clients choose the execution path. Neither the
+    // work owner nor the Task policy may be manufactured by this test.
+    let turn = "push-launch";
+    let id = generate_test_request_id("composer", "push");
+    let request = json!({"jsonrpc":"2.0","id":id,"method":"turn/start","params":{
+        "thread_id":parent,"turn_id":turn,"input":[{"type":"text","text":"Run the agent"}],
+        "model":"test-model","model_provider":"openai","mode":"Agent"
+    }})
+    .to_string();
+    processor
+        .process_request_for_connection(connection, &request)
+        .await;
+    let reply: serde_json::Value =
+        serde_json::from_str(&recv_jsonrpc_payload_by_id(&mut rx, &id).await).unwrap();
+    assert!(reply.get("error").is_none(), "{reply}");
+    let tasks = processor
+        .task_runtime
+        .service()
+        .list_tasks(TaskListParams {
+            workspace_id: workspace.clone(),
+            owner_kind: Some(TaskOwnerKind::Thread),
+            owner_id: Some(parent.clone()),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .tasks;
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.created_by_turn_id.as_deref(), Some(turn));
+    assert_eq!(
+        wait_for_task_status(store.clone(), &task.id, TaskStatus::Completed).await,
+        TaskStatus::Completed
+    );
+    // No worker is running in this fixture. Neither admission nor completion
+    // of the hidden child alone should publish the visible answer.
+    push_tests::assert_no_launch_push(&store).await;
+    let saved = store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(saved.runs.len(), 1);
+    let run = &saved.runs[0].id;
+    for offset in [1, 2] {
+        processor
+            .process_due_task_deliveries(super::now_timestamp_secs() + offset, 10)
+            .await
+            .unwrap();
+    }
+    let messages = store
+        .list_turn_items_by_type(run, "agent_message")
+        .await
+        .unwrap();
+    assert!(messages.iter().any(
+        |item| matches!(item, TurnItem::AgentMessage { text, phase, .. }
+        if phase.is_final_answer() && text.contains("detached result"))
+    ));
+    push_tests::assert_composer_answer(
+        &processor,
+        principal.principal_id.as_str(),
+        &parent,
+        turn,
+        run,
+    )
+    .await;
+    let child = wait_for_child_lineage_for_run(store.clone(), run).await;
+    push_tests::assert_child_workflow(
+        &processor,
+        principal.principal_id.as_str(),
+        &workspace,
+        &parent,
+        run,
+        &child.child_thread_id,
+        &child.child_turn_id,
+    )
+    .await;
+}
+
+async fn detached_composer_live_ordering_impl() {
+    let DetachedComposerHarness {
+        processor,
+        provider,
+        connection,
+        mut rx,
+        workspace,
+    } = setup_detached_composer().await;
+    let store = processor.crud_store.clone();
+    let parent = "detached-live-parent";
+    let turn_id = "detached-live-admission";
+    seed_collaborative_composer(&processor, connection, &workspace, parent).await;
 
     // Both requests fit the Turn envelope. The latter is small in raw UTF-8
     // but exceeds the Task budget after JSON escaping. Neither may be accepted.

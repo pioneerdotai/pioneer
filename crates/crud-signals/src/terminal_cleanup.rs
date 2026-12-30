@@ -12,6 +12,7 @@ impl Change {
             [
                 "maintenance.native",
                 "maintenance.receipts",
+                "tasks.push",
                 "maintenance.zstd",
                 "maintenance.portable",
             ]

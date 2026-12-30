@@ -822,6 +822,40 @@ struct TaskScopeRow {
     owner_id: Option<String>,
 }
 
+/// A review belongs to the principal who admitted this exact task. The root
+/// task may be owned by a thread, so its owner alone cannot identify a recipient.
+pub async fn task_review_recipient_matches<C: ConnectionTrait>(
+    db: &C,
+    task_id: &str,
+    workspace_id: &str,
+    root_thread_id: &str,
+    principal: &PrincipalId,
+) -> Result<bool> {
+    use TaskScopeAlias as S;
+    use pioneer_entity::task_execution_admission::Column as Admission;
+    use sea_orm::sea_query::{Expr, ExprTrait, Query};
+
+    // Reuse the canonical TaskRead joins, including the link exclusion and
+    // the admission-to-root check. No authorization envelope is loaded.
+    let mut query = task_scope_query(Query::select().from_as(task::Entity, S::Task).to_owned());
+    query
+        .column((S::Task, task::Column::Id))
+        .and_where(Expr::col((S::Task, task::Column::Id)).eq(task_id))
+        .and_where(Expr::col((S::Task, task::Column::WorkspaceId)).eq(workspace_id))
+        .and_where(Expr::col((S::Workspace, workspace::Column::IsActive)).eq(true))
+        .and_where(Expr::col((S::Thread, thread::Column::Id)).eq(root_thread_id))
+        .and_where(Expr::col((S::Admission, Admission::WorkspaceId)).eq(workspace_id))
+        .and_where(
+            Expr::col((S::Admission, Admission::InitiatingPrincipalId)).eq(principal.as_str()),
+        )
+        .cond_where(
+            Condition::any()
+                .add(Expr::col((S::Root, task::Column::OwnerKind)).ne("user"))
+                .add(Expr::col((S::Root, task::Column::OwnerId)).eq(principal.as_str())),
+        );
+    Ok(db.query_one(&query).await?.is_some())
+}
+
 pub async fn resolve_task_authorization_scope<C: ConnectionTrait>(
     db: &C,
     task_id: &str,

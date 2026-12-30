@@ -83,6 +83,7 @@ mod task_artifacts;
 mod task_completion_inbox;
 mod task_delivery;
 mod task_handlers;
+mod task_push;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -810,6 +811,8 @@ pub struct MessageProcessor {
     native_lifecycle_readiness: Arc<native_health::NativeLifecycleReadinessState>,
     resilience_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     hook_recovery_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    push_service: Option<Arc<task_push::PushService>>,
+    push_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     task_event_listener_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     skills_watcher_worker: Arc<Mutex<Option<skills::watcher::SkillsWatcherWorker>>>,
     tool_loop_config: ToolLoopConfig,
@@ -1517,6 +1520,8 @@ impl MessageProcessor {
             ),
             resilience_worker: Arc::new(Mutex::new(None)),
             hook_recovery_worker: Arc::new(Mutex::new(None)),
+            push_service: None,
+            push_worker: Arc::new(Mutex::new(None)),
             task_event_listener_worker: Arc::new(Mutex::new(None)),
             skills_watcher_worker: Arc::new(Mutex::new(None)),
             tool_loop_config: normalized_tool_loop_config,
@@ -4168,6 +4173,7 @@ impl MessageProcessor {
         for worker in [
             &self.resilience_worker,
             &self.task_event_listener_worker,
+            &self.push_worker,
             &self.hook_recovery_worker,
         ] {
             if let Some(handle) = worker.lock().await.take() {
@@ -4856,6 +4862,7 @@ impl MessageProcessor {
     }
 
     async fn start_task_event_listener(self: &Arc<Self>) {
+        self.start_push_worker().await;
         let mut guard = self.task_event_listener_worker.lock().await;
         if guard.is_some() {
             return;
@@ -6162,6 +6169,8 @@ impl MessageProcessor {
             ),
             resilience_worker: Arc::new(Mutex::new(None)),
             hook_recovery_worker: Arc::new(Mutex::new(None)),
+            push_service: None,
+            push_worker: Arc::new(Mutex::new(None)),
             task_event_listener_worker: Arc::new(Mutex::new(None)),
             skills_watcher_worker: Arc::new(Mutex::new(None)),
             tool_loop_config: normalized_tool_loop_config,

@@ -408,6 +408,11 @@ pub fn protocol_schema_documents() -> Vec<SchemaDocument> {
             "access_changed_notification.json",
             AccessChangedNotification
         ),
+        schema_doc!("push_resolve.json", crate::push::Resolve),
+        schema_doc!("push_target.json", crate::push::Target),
+        schema_doc!("push_status.json", crate::push::Status),
+        schema_doc!("push_bind.json", crate::push::Bind),
+        schema_doc!("push_unbind.json", crate::push::Unbind),
         schema_doc!("authorization_change_kind.json", AuthorizationChangeKind),
         schema_doc!("authorization_change_scope.json", AuthorizationChangeScope),
         schema_doc!(

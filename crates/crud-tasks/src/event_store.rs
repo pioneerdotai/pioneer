@@ -72,6 +72,8 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         event: TaskEventPayload,
         event_timestamp_secs: i64,
     ) -> Result<AppendedTaskEvent> {
+        let push = matches!(&event, TaskEventPayload::TaskRunEnteredReview { .. })
+            .then(|| self.connection.work_signal("tasks.push").changing());
         let change = crate::work_change::TaskWorkChange::for_tasks(
             &self.connection,
             [event.task_id().to_owned()],
@@ -85,6 +87,9 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         .await;
         if let Ok(value) = &result {
             change.completed(value.append_status.is_inserted());
+            if let Some(push) = push {
+                push.completed(value.append_status.is_inserted());
+            }
         }
         result
     }
@@ -94,6 +99,10 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         events: Vec<TaskEventPayload>,
         event_timestamp_secs: i64,
     ) -> Result<Vec<AppendedTaskEvent>> {
+        let push = events
+            .iter()
+            .any(|e| matches!(e, TaskEventPayload::TaskRunEnteredReview { .. }))
+            .then(|| self.connection.work_signal("tasks.push").changing());
         let change = crate::work_change::TaskWorkChange::for_tasks(
             &self.connection,
             events.iter().map(|event| event.task_id().to_owned()),
@@ -106,7 +115,11 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         }
         .await;
         if let Ok(value) = &result {
-            change.completed(crate::work_change::inserted_task_events(value));
+            let inserted = crate::work_change::inserted_task_events(value);
+            change.completed(inserted);
+            if let Some(push) = push {
+                push.completed(inserted);
+            }
         }
         result
     }

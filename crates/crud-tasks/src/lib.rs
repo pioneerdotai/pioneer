@@ -4,6 +4,7 @@ pub mod agent_execution_binding;
 pub mod agent_graph_cancellation;
 pub mod cancellation;
 pub mod completion_inbox;
+pub mod composer_push;
 pub mod conversation_snapshot;
 pub mod delivery;
 pub mod delivery_recovery;
