@@ -166,12 +166,14 @@ fn prepare(
             total += meta.len();
             header.set_size(meta.len());
             header.set_entry_type(tar::EntryType::Regular);
-            let mut reader = delivery::preparation_reader(&mut entry, token).take(meta.len());
-            tar.append_data(&mut header, &key, &mut reader)?;
+            {
+                let mut reader = delivery::preparation_reader(&mut entry, token).take(meta.len());
+                tar.append_data(&mut header, &key, &mut reader)?;
+                ensure!(reader.limit() == 0, "apps.source_unavailable");
+            }
+            let after = entry.metadata()?;
             ensure!(
-                reader.limit() == 0
-                    && entry.metadata()?.modified()? == meta.modified()?
-                    && entry.metadata()?.len() == meta.len(),
+                after.modified()? == meta.modified()? && after.len() == meta.len(),
                 "apps.source_unavailable"
             );
         }

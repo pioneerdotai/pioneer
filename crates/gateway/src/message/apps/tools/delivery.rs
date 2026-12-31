@@ -542,7 +542,6 @@ impl MessageProcessor {
             return Err(Status::CONFLICT);
         }
         let path = PathBuf::from(&row.payload_path);
-        let size = row.compressed_size_bytes;
         let _lock = delivery::prepare(move || {
             AppStorage::check_archive_space(&path, bytes.len() as u64)?;
             append_chunk(&path, &bytes, offset)?;
