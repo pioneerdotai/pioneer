@@ -5472,7 +5472,7 @@ impl MessageProcessor {
             if !apps_manage
                 && matches!(
                     spec.spec.name.as_str(),
-                    "apps_install" | "apps_update" | "apps_start"
+                    "apps_install" | "apps_update" | "apps_update_resume" | "apps_start"
                 )
             {
                 continue;

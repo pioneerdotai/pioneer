@@ -27,11 +27,20 @@ impl CrudStore {
         upload_id: &str,
         owner: &crate::PackageUploadOwner,
         now: i64,
+        deferred_grant: Option<(&str, bool)>,
     ) -> Result<PackageRecord> {
         anyhow::ensure!(matches!(owner, crate::PackageUploadOwner::Agent { .. }));
         self.package_store()
             .begin_owned_package_update(
-                workspace, id, revision, pending, upload_id, owner, now, None,
+                workspace,
+                id,
+                revision,
+                pending,
+                upload_id,
+                owner,
+                now,
+                None,
+                deferred_grant,
             )
             .await
     }

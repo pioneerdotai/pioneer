@@ -3,7 +3,7 @@ name: apps
 slug: apps
 owner: pioneer
 description: "Develop, install, update and open Apps. Inspect releases and recover after failed updates. Discover the current Gateway's targets and limits, identify installations, and consult the manifest, SDK, runtime and release contracts."
-version: "1.4.0"
+version: "1.5.0"
 license: Apache-2.0
 compatibility: Pioneer Gateway with the Apps tools. The reference covers the developer contract shipped with this skill.
 user-invocable: true
@@ -50,9 +50,12 @@ Use the project's own build and test tools. Select only release files. Check `pa
 
 ## Update an installed App
 
-- From an ordinary thread, read `apps_get` and open the active `release.project_id` at `release.revision_id`. Never assume the project head matches the running release. When newer drafts exist, preserve them. Use `preserve_head: true` on `apps_project_save` to save separately from the released base. If the source is unavailable, identify an authorized source before editing.
+- In any ordinary thread, consult `apps_capabilities.selected_apps` for the installation IDs selected for use in this turn. If multiple installations fit, resolve the target with the user. Selecting an installation grants no development access.
+- Read `apps_get` and open the active `release.project_id` at `release.revision_id`. Never assume the project head matches the running release. When newer drafts exist, preserve them. Use `preserve_head: true` on `apps_project_save` to save separately from the released base. If the source is unavailable, identify an authorized source before editing.
 - Prepare the build with its source IDs. Preview against the exact `app_id` and installation `expected_revision`. Check component, authorization and managed resource changes. Set `confirm_changes` only for accepted changes. Respect the turn policy.
-- Call `apps_update` with those same IDs, `package_id` and the preview's `package.fingerprint` as `expected_fingerprint`. If stale, read the installation again and re-evaluate. If busy, preserve the work and report that no update was queued. Retry identical arguments after a lost reply.
+- Call `apps_update` with those same IDs, `package_id` and the preview's `package.fingerprint` as `expected_fingerprint`. If stale, read the installation again and re-evaluate. When the user wants the release applied and `deferred_updates` is available, set `apply_when_idle: true`. Retry identical arguments after a lost reply.
+- If `pending` is true, tell the user the update is waiting, give the `update_id` and finish the turn. Never wait in a turn using the App. Gateway delivers the outcome in the initiating thread. Without handoff, `apps.in_use` leaves the update unscheduled.
+- To follow up, use `apps_updates_list` or `apps_update_get`. Cancel a queued request with `apps_update_cancel`. For `authorization_required`, review the same package, revision, fingerprint and consent before `apps_update_resume` in a newly authorized turn. For a conflict, compare the new release and prepare a fresh package.
 - Check `updated`, `unchanged`, `release.current`, configuration and runtime. Report failed activation, successful restoration or failed recovery accurately. Use `apps_open` as above for a UI.
 - Inspect `apps_releases_list` and `apps_release_get` for earlier releases. Return older functionality by preparing a compatible release against current data. Never restore an old database just to revert code. See the [update guide](references/v1/guides/agent-development.md).
 

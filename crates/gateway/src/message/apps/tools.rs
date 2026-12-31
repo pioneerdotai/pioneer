@@ -55,7 +55,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) const SKILL_ID: &str = "ApPs4mQ8xN3bV7kL9sT2w";
-pub(crate) const SKILL_VERSION: &str = "1.4.0";
+pub(crate) const SKILL_VERSION: &str = "1.5.0";
 const PAGE_SIZE: usize = 20;
 
 pub(crate) fn selected(bindings: &[TurnSkillBinding]) -> bool {
@@ -182,6 +182,10 @@ impl Operation {
                 "apps_preview"
                     | "apps_install"
                     | "apps_update"
+                    | "apps_updates_list"
+                    | "apps_update_get"
+                    | "apps_update_resume"
+                    | "apps_update_cancel"
                     | "apps_start"
                     | "apps_open"
                     | "apps_releases_list"
@@ -232,9 +236,12 @@ struct Access {
 // when a resumed CLI turn has a narrower catalog.
 fn retain_permitted_results(operations: &mut Vec<&'static str>) {
     let details = operations.contains(&"apps_get");
+    let update = operations.contains(&"apps_update");
     let runtime = operations.contains(&"apps_runtime_info");
     operations.retain(|op| match *op {
         "apps_install" | "apps_update" => details && runtime,
+        "apps_update_resume" => update && details && runtime,
+        "apps_update_get" | "apps_updates_list" => details,
         "apps_start" => runtime,
         "apps_open" | "apps_releases_list" | "apps_release_get" => details,
         _ => true,
@@ -242,7 +249,7 @@ fn retain_permitted_results(operations: &mut Vec<&'static str>) {
 }
 
 impl MessageProcessor {
-    async fn apps_access(&self, context: &TurnToolContext) -> Result<Access> {
+    async fn apps_access(&self, context: &TurnToolContext, post_turn: bool) -> Result<Access> {
         let agent_manage = if let Some(binding) = self.agent_action_binding(&context.turn_id).await
         {
             ensure!(agent_allowed(&binding).await, "apps.unavailable");
@@ -250,15 +257,58 @@ impl MessageProcessor {
         } else {
             true
         };
-        let auth = self
-            .revalidate_tool_execution_authorization(
+        if post_turn {
+            // A finished native or CLI turn may have dropped its live adapter.
+            // Check its immutable launch ceiling against today's role registry.
+            let db = self.crud_store.database_connection();
+            if let Some(response) =
+                pioneer_crud::load_agent_turn_response(&db, &context.turn_id).await?
+            {
+                let grant = pioneer_crud::load_agent_execution_grant(&db, &response.execution_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("apps.unavailable"))?;
+                let grant: Value = serde_json::from_str(&grant.grant_json)?;
+                let role = grant["role_key"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("apps.unavailable"))?;
+                let registry = crate::authorization::RoleDefinitionRegistry::new();
+                for action in [
+                    ResourceAction::SkillUse,
+                    ResourceAction::SkillDiscover,
+                    ResourceAction::McpDiscover,
+                    ResourceAction::AppInstall,
+                ] {
+                    ensure!(
+                        registry.agent_policy_allows(role, action)
+                            && grant["allowed_actions"]
+                                .as_array()
+                                .is_some_and(|allowed| allowed
+                                    .iter()
+                                    .any(|value| value.as_str() == Some(action.safe_name()))),
+                        "apps.unavailable"
+                    );
+                }
+            }
+        }
+        let auth = if post_turn {
+            self.revalidate_post_turn_execution_authorization(
                 &context.workspace_id,
                 &context.thread_id,
                 &context.turn_id,
                 None,
                 ResourceAction::SkillUse,
             )
-            .await?;
+            .await?
+        } else {
+            self.revalidate_tool_execution_authorization(
+                &context.workspace_id,
+                &context.thread_id,
+                &context.turn_id,
+                None,
+                ResourceAction::SkillUse,
+            )
+            .await?
+        };
         crate::authorization::record_tool_decision(
             ResourceAction::SkillUse,
             "workspace_apps",
@@ -299,7 +349,11 @@ impl MessageProcessor {
             .iter()
             .copied()
             .filter(|name| {
-                manage || !matches!(*name, "apps_install" | "apps_update" | "apps_start")
+                manage
+                    || !matches!(
+                        *name,
+                        "apps_install" | "apps_update" | "apps_update_resume" | "apps_start"
+                    )
             })
             .filter(|name| pioneer_tools::policy_denies_tool_name(policy, name).is_none())
             .collect();
@@ -314,7 +368,7 @@ impl MessageProcessor {
         self: &Arc<Self>,
         context: TurnToolContext,
     ) -> Option<ToolExtensionBundle> {
-        let access = self.apps_access(&context).await.ok()?;
+        let access = self.apps_access(&context, false).await.ok()?;
         self.apps_bundle(context, access.operations)
     }
 
@@ -324,7 +378,7 @@ impl MessageProcessor {
         self: &Arc<Self>,
         context: TurnToolContext,
     ) -> Option<ToolExtensionBundle> {
-        let mut access = self.apps_access(&context).await.ok()?;
+        let mut access = self.apps_access(&context, false).await.ok()?;
         let bindings = self
             .crud_store
             .list_turn_mcp_bindings(&context.turn_id)
@@ -356,6 +410,7 @@ impl MessageProcessor {
             processor: self.clone(),
             context,
             bound: operations,
+            post_turn: false,
         });
         let handlers = specs
             .iter()
@@ -426,6 +481,9 @@ impl MessageProcessor {
             local_package_prepare: access.local
                 && access.operations.contains(&"apps_package_prepare"),
             package_ttl_seconds: delivery.upload_ttl_secs,
+            selected_apps: Vec::new(),
+            deferred_updates: access.operations.contains(&"apps_update")
+                && access.operations.contains(&"apps_update_get"),
             updates: access.operations.contains(&"apps_update"),
             activation_recovery: true,
             release_history: access.operations.contains(&"apps_releases_list")
@@ -547,7 +605,7 @@ fn notice(raw: &str) -> Value {
         "apps.activation_failed" | "apps.activation_interrupted" => {
             "The candidate could not be activated."
         }
-        "apps.recovery_requires_manager" | "apps.rollback_failed" => {
+        "apps.recovery_requires_manager" | "apps.rollback_failed" | "apps.recovery_failed" => {
             "Recovery needs an authorized retry."
         }
         "apps.data_checkpoint_failed" => "The managed data checkpoint is unavailable.",
@@ -615,9 +673,15 @@ pub(in crate::message) struct AppsHandler {
     processor: Arc<MessageProcessor>,
     context: TurnToolContext,
     bound: Vec<&'static str>,
+    post_turn: bool,
 }
 
 impl AppsHandler {
+    pub(in crate::message) fn deferred_grant(&self, confirm_changes: bool) -> Option<(&str, bool)> {
+        self.post_turn
+            .then_some((self.context.turn_id.as_str(), confirm_changes))
+    }
+
     pub(in crate::message) async fn admit_update(
         &self,
         workspace: &str,
@@ -679,6 +743,19 @@ impl AppsHandler {
             value["release"] = releases::project(&current, &parent, &r);
         }
         value["update"] = releases::status(&parent, latest.as_ref());
+        if current.operations.contains(&"apps_updates_list") {
+            let queued = store
+                .app_updates()
+                .list(
+                    workspace,
+                    access.principal.principal_id.as_str(),
+                    Some(app_id),
+                    None,
+                )
+                .await?;
+            value["update"]["pending_updates"]=json!(queued.iter().take(PAGE_SIZE).map(|q|json!({"update_id":q.id,"state":q.state,"expected_revision":q.expected_revision})).collect::<Vec<_>>());
+            value["update"]["has_more"] = json!(queued.len() > PAGE_SIZE);
+        }
         Ok(value)
     }
 
@@ -687,11 +764,12 @@ impl AppsHandler {
         let context = &self.context;
         // Native materialization precedes persistence. Every invocation, including
         // a restored CLI binding, must match the authoritative, current projection.
+        ensure!(!self.post_turn || name == "apps_update", "apps.unavailable");
         let bindings = processor
-            .revalidated_turn_skill_bindings(&context.thread_id, &context.turn_id)
+            .validated_skill_projection(&context.thread_id, &context.turn_id, self.post_turn)
             .await?;
         ensure!(selected(&bindings), "apps.unavailable");
-        let mut access = processor.apps_access(context).await?;
+        let mut access = processor.apps_access(context, self.post_turn).await?;
         access.operations.retain(|op| self.bound.contains(op));
         retain_permitted_results(&mut access.operations);
         ensure!(access.operations.contains(&name), "apps.unavailable");
@@ -709,7 +787,29 @@ impl AppsHandler {
             Operation::Project(request) => {
                 return Box::pin(projects::run(self, name, access, request)).await;
             }
-            Operation::Capabilities { topic } => processor.apps_capabilities(&access, topic).await,
+            Operation::Capabilities { topic } => {
+                let mut caps = processor.apps_capabilities(&access, topic).await;
+                if access.operations.contains(&"apps_get")
+                    && let Some(selection) = processor
+                        .crud_store
+                        .get_plugin_selection(&self.context.turn_id)
+                        .await?
+                        .filter(|s| s.phase == "ready")
+                {
+                    caps["selected_apps"] = json!(
+                        selection
+                            .parents
+                            .into_iter()
+                            .filter(|p| p.kind == PackageKind::App)
+                            .map(|p| pioneer_protocol::SelectedApp {
+                                app_id: p.id,
+                                revision: p.revision
+                            })
+                            .collect::<Vec<_>>()
+                    );
+                }
+                caps
+            }
             Operation::List { after } => {
                 let mut parents = processor
                     .crud_store
@@ -884,6 +984,11 @@ mod tests {
             assert_eq!(spec.spec.parameters["additionalProperties"], false);
             let mut args = match name.as_str() {
                 "apps_capabilities" | "apps_list" => json!({}),
+                "apps_updates_list" => json!({}),
+                "apps_update_get" | "apps_update_cancel" => json!({"update_id":"id"}),
+                "apps_update_resume" => {
+                    json!({"update_id":"id","app_id":"id","expected_revision":1,"expected_fingerprint":"hash"})
+                }
                 "apps_update" => {
                     json!({"app_id":"id","expected_revision":1,"package_id":"pkg","expected_fingerprint":"hash"})
                 }

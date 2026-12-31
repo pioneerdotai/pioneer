@@ -198,7 +198,10 @@ pub struct PackageOwnershipWrite {
     pub child_id: String,
 }
 
-async fn lock_parent(db: &sea_orm::DatabaseTransaction, id: &str) -> Result<Option<PackageRecord>> {
+pub(crate) async fn lock_parent(
+    db: &sea_orm::DatabaseTransaction,
+    id: &str,
+) -> Result<Option<PackageRecord>> {
     let row = package_installation::Entity::find_by_id(id)
         .lock_exclusive()
         .one(db)
@@ -509,6 +512,13 @@ pub async fn begin_mutation(
     }
     if parent.state != "installed" || parent.pending_json.is_some() {
         bail!("plugins.interrupted");
+    }
+    // Serialize the final idle check with publishing a ready selection.
+    if parent.kind == crate::PackageKind::App
+        && state == "updating"
+        && app_has_active_agents(db, workspace, id).await?
+    {
+        bail!("apps.in_use");
     }
     let next = revision
         .checked_add(1)

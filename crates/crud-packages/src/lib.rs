@@ -5,6 +5,7 @@ extern crate self as pioneer_crud_packages;
 
 pub mod agent_skill;
 pub mod app_projects;
+pub mod app_updates;
 pub mod mcp_audit_event;
 pub mod mcp_installation_transactions;
 pub mod mcp_server_catalog_snapshot;

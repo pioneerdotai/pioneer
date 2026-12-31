@@ -609,7 +609,9 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
 
     Some(PermissionIntent {
         action: match tool_name {
-            "apps_install" | "apps_update" => PermissionActionKind::FileWrite,
+            "apps_install" | "apps_update" | "apps_update_resume" => {
+                PermissionActionKind::FileWrite
+            }
             "apps_start" => PermissionActionKind::ShellCommand,
             _ => PermissionActionKind::Internal,
         },
@@ -1862,7 +1864,7 @@ impl ToolPermissionEvaluator for ProfileToolPermissionEvaluator {
         let mut behavior = behavior_for_action(policy, intent.action);
         if matches!(
             invocation.tool_name.as_str(),
-            "apps_install" | "apps_update"
+            "apps_install" | "apps_update" | "apps_update_resume"
         ) {
             behavior = most_restrictive_behavior(
                 behavior,
@@ -2059,11 +2061,13 @@ pub fn policy_denies_tool_name(
     let normalized = name.to_ascii_lowercase();
     if (matches!(
         normalized.as_str(),
-        "apps_install" | "apps_update" | "apps_start"
+        "apps_install" | "apps_update" | "apps_update_resume" | "apps_start"
     ) && policy.shell_command == pioneer_protocol::PermissionBehavior::Deny)
-        || (matches!(normalized.as_str(), "apps_install" | "apps_update")
-            && [policy.file_write, policy.mcp_write_or_unknown]
-                .contains(&pioneer_protocol::PermissionBehavior::Deny))
+        || (matches!(
+            normalized.as_str(),
+            "apps_install" | "apps_update" | "apps_update_resume"
+        ) && [policy.file_write, policy.mcp_write_or_unknown]
+            .contains(&pioneer_protocol::PermissionBehavior::Deny))
     {
         return Some(format!(
             "tool `{tool_name}` requires App execution permissions"
@@ -2359,6 +2363,10 @@ mod tests {
             ("apps_start", PermissionActionKind::ShellCommand),
             ("apps_open", PermissionActionKind::Internal),
             ("apps_update", PermissionActionKind::FileWrite),
+            ("apps_update_resume", PermissionActionKind::FileWrite),
+            ("apps_update_cancel", PermissionActionKind::Internal),
+            ("apps_update_get", PermissionActionKind::Internal),
+            ("apps_updates_list", PermissionActionKind::Internal),
             ("apps_release_get", PermissionActionKind::Internal),
             ("apps_releases_list", PermissionActionKind::Internal),
             ("read_skill", PermissionActionKind::Internal),
@@ -2430,7 +2438,11 @@ mod tests {
                 (
                     pioneer_protocol::TurnPermissionMode::AutoAcceptEdits,
                     match expected_action {
-                        _ if matches!(tool_name, "apps_install" | "apps_update") => {
+                        _ if matches!(
+                            tool_name,
+                            "apps_install" | "apps_update" | "apps_update_resume"
+                        ) =>
+                        {
                             PermissionBehavior::Ask
                         }
                         PermissionActionKind::FileRead
@@ -2443,7 +2455,11 @@ mod tests {
                 (
                     pioneer_protocol::TurnPermissionMode::Supervised,
                     match expected_action {
-                        _ if matches!(tool_name, "apps_install" | "apps_update" | "apps_start") => {
+                        _ if matches!(
+                            tool_name,
+                            "apps_install" | "apps_update" | "apps_update_resume" | "apps_start"
+                        ) =>
+                        {
                             PermissionBehavior::Ask
                         }
                         _ if crate::apps_mutation(tool_name) => PermissionBehavior::Deny,

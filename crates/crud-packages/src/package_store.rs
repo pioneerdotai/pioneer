@@ -158,8 +158,10 @@ impl PackageStore {
                     .one(&db)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("selection thread missing"))?;
-                for selected in &snapshot.parents {
-                    let parent = plugins::find(&db, &selected.id)
+                let mut ordered = snapshot.parents.iter().collect::<Vec<_>>();
+                ordered.sort_by_key(|s| &s.id);
+                for selected in ordered {
+                    let parent = plugins::lock_parent(&db, &selected.id)
                         .await?
                         .ok_or_else(|| anyhow::anyhow!("plugin missing"))?;
                     if parent.kind != selected.kind
@@ -1081,6 +1083,7 @@ impl PackageStore {
             &crate::skill_records::PackageUploadOwner::Connection(connection_id),
             now,
             previous_pending,
+            None,
         )
         .await
     }
@@ -1095,6 +1098,7 @@ impl PackageStore {
         owner: &crate::skill_records::PackageUploadOwner,
         now: i64,
         previous_pending: Option<&str>,
+        deferred_grant: Option<(&str, bool)>,
     ) -> Result<PackageRecord> {
         if pending.len() > 65536 {
             bail!("plugin plan exceeds bound");
@@ -1156,6 +1160,40 @@ impl PackageStore {
                         && plan["source_upload_id"] == upload_id,
                     "invalid agent update"
                 );
+                // The publication CAS, release receipt and consumption must
+                // all refer to the same still-authorized handoff. Hold the
+                // destination through this commit to serialize its deletion.
+                if let Some((turn, confirmed)) = deferred_grant {
+                    use pioneer_entity::{app_update as q, thread};
+                    use sea_orm::QuerySelect;
+                    let request = q::Entity::find()
+                        .filter(q::Column::Id.eq(upload_id))
+                        .lock_shared()
+                        .one(&db)
+                        .await?
+                        .context("apps.request_unavailable")?;
+                    anyhow::ensure!(
+                        request.pending
+                            && request.state == "applying"
+                            && request.workspace_id == workspace
+                            && request.authorization_turn_id == turn
+                            && request.principal_id == *principal_id
+                            && request.confirm_changes == confirmed
+                            && request.app_id == id
+                            && request.expected_revision == revision
+                            && request.sha256 == upload.sha256
+                            && request.project_id == *project_id
+                            && request.revision_id == *revision_id
+                            && plan["target_fingerprint"] == request.fingerprint,
+                        "apps.request_conflict"
+                    );
+                    thread::Entity::find_by_id(request.thread_id)
+                        .filter(thread::Column::WorkspaceId.eq(workspace))
+                        .lock_shared()
+                        .one(&db)
+                        .await?
+                        .context("apps.thread_removed")?;
+                }
                 let previous = Entity::find_by_id(package.source_upload_id.clone())
                     .filter(Column::AppId.eq(id))
                     .filter(Column::State.eq("installed"))

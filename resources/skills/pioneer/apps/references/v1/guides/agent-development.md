@@ -1,6 +1,6 @@
 # Develop and inspect Apps with an agent
 
-This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.4.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
+This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.5.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
 
 ## Discover a target
 
@@ -129,7 +129,9 @@ To look up installations from a project, call `apps_project_get` with `project_i
 
 ## Update an installed App
 
-Select **Apps** in an ordinary thread. Check `apps_capabilities.operations` for the tools available to this turn. The `updates` and `release_history` flags reflect access. `activation_recovery` describes the Gateway's recovery support. A registry installation keeps its original update channel. Use the Dev Apps workflow for a development installation.
+Select **Apps** in an ordinary thread. Check `apps_capabilities.operations` for the tools available to this turn. The `updates`, `deferred_updates` and `release_history` flags reflect access. `activation_recovery` describes the Gateway's recovery support. A registry installation keeps its original update channel. Use the Dev Apps workflow for a development installation.
+
+If the user refers to an App selected in this turn, `apps_capabilities.selected_apps` gives its `app_id` and selected `revision`. Several Apps can be selected at once. Ask which one the user means if the target is ambiguous. The same installation can be used in many threads. Selecting it for use grants no permission to update it.
 
 1. Find the installation with `apps_list`. Read `apps_get` and keep its `id` and numeric `revision`. The installation revision changes when someone modifies the installation. It is separate from the version string in the manifest.
 2. Use `release.project_id` and `release.revision_id` to open the released sources with `apps_project_open`. The project head may contain unrelated work. If the release has no accessible source reference, locate an authorized checkout or ask the user where to find the source. A package fingerprint alone cannot identify a source revision.
@@ -145,11 +147,27 @@ For example, if the installation revision was 7, the agent can call `apps_update
   "expected_revision": 7,
   "package_id": "<staged package id>",
   "expected_fingerprint": "<package.fingerprint from preview>",
-  "confirm_changes": false
+  "confirm_changes": false,
+  "apply_when_idle": true
 }
 ```
 
-A stale revision requires a fresh comparison. If another agent is using the App, `apps.in_use` leaves the installation alone. Retry when it is idle. Check the package expiry before retrying a request that never started. No update is queued.
+If the App is free, the Gateway applies the update immediately. With `apply_when_idle` omitted or false, a busy App returns `apps.in_use` and nothing is scheduled. A stale revision always requires a fresh comparison.
+
+### Hand off a busy App
+
+Set `apply_when_idle` to true when the user wants the reviewed update installed as soon as the App is free. If the response has `pending: true`, report the `update_id` and finish the turn. The requesting agent can itself be keeping the App busy. The Gateway waits for active work, including attached tasks and child executions. The client can disconnect. The prepared archive stays on the Gateway while the request is pending.
+
+The Gateway processes requests in order for each installation. It checks the initiating user's current rights, the selected skill, the archive digest, the preview fingerprint and the installation revision. If one update wins, another request based on the old revision ends in `conflict`. Start with the current release and prepare a new package. Unpublished source copies remain available.
+
+| Operation | Arguments and result |
+| --- | --- |
+| `apps_updates_list` | List your pending requests in this workspace. Filter by `app_id` and pass `next_after` as `after` for another page. |
+| `apps_update_get` | Pass `update_id` for state, history, diagnostics, delivery status and permitted release details. |
+| `apps_update_cancel` | Pass `update_id` to cancel a queued request. Once activation starts, inspect its outcome before making further changes. |
+| `apps_update_resume` | For `authorization_required`, select Apps in an authorized turn. Review the original preview and pass `update_id`, `app_id`, `expected_revision`, `expected_fingerprint` and the same `confirm_changes` value. |
+
+A request may wait for another update (`blocked`) or active work (`waiting_for_idle`). `applying` and `recovering` mean the installation is changing. The Gateway posts the final result in the original thread if it still exists and access allows delivery. A successful update with a UI includes an Open button. An old Open button still targets the same installation. If delivery is unavailable, look up the request from another authorized turn.
 
 After a lost reply, repeat the original arguments. The Gateway uses the package ID to find the saved outcome or resume the exact pending update. If `unchanged` is true, the verified package already matches the installation. The original source reference stays in place. If `updated` is true, the release passed activation. Check `release.current` before describing a replay as the active release. Check `runtime` and `app.configuration_required` separately. Call `apps_open` with the same installation ID for an App with a UI.
 

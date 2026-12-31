@@ -3358,6 +3358,7 @@ impl MessageProcessor {
             drop(owner);
             let _isolated_workers = IsolatedWorkerGuard(vec![
                 tokio::spawn(workflows.run()),
+                tokio::spawn(Self::run_app_updates(processor.clone())),
                 tokio::spawn(Self::run_turn_execution_owner_heartbeat_worker(
                     processor.clone(),
                 )),

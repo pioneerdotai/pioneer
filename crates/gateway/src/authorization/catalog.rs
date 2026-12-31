@@ -611,6 +611,10 @@ fn internal_tool_records() -> impl Iterator<Item = AuthorizationCatalogRecord> {
                             | "apps_start"
                             | "apps_open"
                             | "apps_update"
+                            | "apps_updates_list"
+                            | "apps_update_get"
+                            | "apps_update_resume"
+                            | "apps_update_cancel"
                             | "apps_releases_list"
                             | "apps_release_get"
                     )

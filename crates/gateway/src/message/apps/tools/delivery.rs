@@ -19,6 +19,7 @@ use pioneer_protocol::{SkillArchiveFormat, SkillUploadPurpose, app_packages as a
 use std::path::{Path, PathBuf};
 
 mod archive;
+mod deferred;
 
 operations! {
     Prepare, "apps_package_prepare", "Stage a finished App directory or tar.gz from an absolute Gateway path. Requires local_package_prepare. Use a fresh request_id per build. Optional project_id and revision_id must be supplied together.";
@@ -30,7 +31,11 @@ operations! {
     Install, "apps_install", "Install and start the exact package checked by apps_preview. Supply package.fingerprint. Retry with the identical pair after a lost response. Check installed and runtime separately.";
     Start, "apps_start", "Start or retry an enabled installed App by installation ID. Check runtime.state and diagnostics.";
     Open, "apps_open", "Get an Open button for an App with a UI. Append message_action verbatim after a blank line at the end of your reply. The user opens it on their device.";
-    Update, "apps_update", "Apply the exact previewed package_id and expected_fingerprint to app_id at expected_revision. Review confirm_changes_required before accepting changes to components, authorizations or resources. Retry the same arguments after interruption.";
+    Update, "apps_update", "Apply the exact previewed package_id and expected_fingerprint to app_id at expected_revision. Review confirm_changes_required before accepting changes to components, authorizations or resources. Set apply_when_idle to hand off a busy App to the Gateway and finish this turn. Retry identical arguments after interruption.";
+    UpdatesList, "apps_updates_list", "List your pending updates in this workspace, optionally for app_id. Continue with next_after.";
+    UpdateGet, "apps_update_get", "Read the current state, release and delivery outcome of your update_id.";
+    UpdateCancel, "apps_update_cancel", "Cancel your queued update before activation begins.";
+    UpdateResume, "apps_update_resume", "Authorize your paused update from a new turn. Supply the exact installation, revision, fingerprint and confirmation from the original preview.";
     ReleasesList, "apps_releases_list", "List App releases newest first, including failed activation attempts. Pass next_before_revision as before_revision for the next page.";
     ReleaseGet, "apps_release_get", "Read a release and its source revision when permitted. Only current=true identifies the active release.";
 }
@@ -66,6 +71,19 @@ fn owned(row: &Upload, workspace: &str, principal: &str) -> Result<()> {
     );
     Ok(())
 }
+async fn verify_archive(row: &Upload) -> Result<()> {
+    let path = PathBuf::from(&row.payload_path);
+    let size = row.compressed_size_bytes;
+    let hash = delivery::prepare_cancellable(move |token| {
+        let info = std::fs::symlink_metadata(&path).context("apps.package_unavailable")?;
+        ensure!(info.is_file() && info.len() == size, "apps.package_digest");
+        sha256_file_cancellable(&path, token).context("apps.package_unavailable")
+    })
+    .await?;
+    ensure!(hash == row.sha256, "apps.package_digest");
+    Ok(())
+}
+
 fn active(row: &Upload) -> Result<()> {
     ensure!(
         row.expires_at_unix > now()
@@ -94,12 +112,17 @@ fn diagnostic(code: &str) -> Option<Value> {
         "apps.not_startable" => {
             "The App is disabled, in development or has an unfinished operation. Inspect apps_get."
         }
+        "apps.package_reserved" => "Cancel the pending update before discarding this package.",
+        "apps.update_applying" => {
+            "Activation has started. Check the release before taking further action."
+        }
         "apps.in_use" => {
-            "An agent is using this app. Retry from a separate thread once it is idle."
+            "An agent is using this app. Retry with apply_when_idle=true and finish your turn."
         }
         "plugins.confirm_changes" => {
             "Review component, authorization and resource changes in apps_preview before confirming."
         }
+        "apps.request_unavailable" => "Check the update ID, workspace and initiating user.",
         "apps.update_unavailable" => {
             "Use the original installation channel. Development and registry apps require their own update path."
         }
@@ -139,7 +162,7 @@ fn diagnostic(code: &str) -> Option<Value> {
             "Size or SHA-256 mismatch. Discard this package and upload a fresh build."
         }
         "apps.request_conflict" => {
-            "This request_id already identifies another build. Choose a new request_id."
+            "The saved request differs. Retry the original arguments or prepare a new package."
         }
         "apps.revision_unavailable" => {
             "Supply an accessible project_id and revision_id together or omit both."
@@ -176,6 +199,10 @@ fn diagnostic(code: &str) -> Option<Value> {
     Some(json!({"ok":false,"code":code,"message":message}))
 }
 
+fn app_marker(workspace: &str, id: &str) -> String {
+    format!("[[pioneer-app:{workspace}:{id}]]")
+}
+
 fn open_action(workspace: &str, id: &str, app: &Value) -> Result<Value> {
     if app["metadata"]["app"]["has_ui"] != true {
         return Ok(json!({"ok":false,"code":"apps.no_ui","app_id":id}));
@@ -184,9 +211,7 @@ fn open_action(workspace: &str, id: &str, app: &Value) -> Result<Value> {
         app["enabled"] == true && app["state"] == "installed",
         "apps.not_startable"
     );
-    Ok(
-        json!({"ok":true,"app_id":id,"message_action":format!("[[pioneer-app:{}:{}]]",workspace,id)}),
-    )
+    Ok(json!({"ok":true,"app_id":id,"message_action":app_marker(workspace,id)}))
 }
 
 #[test]
@@ -443,6 +468,10 @@ impl Session<'_> {
     async fn execute(&self, request: Request) -> Result<Value> {
         let processor = &self.handler.processor;
         let id = match &request {
+            Request::UpdatesList(a) => return self.updates(a).await,
+            Request::UpdateGet(a) => return self.inspect(&a.update_id).await,
+            Request::UpdateCancel(a) => return self.control(&a.update_id, None).await,
+            Request::UpdateResume(a) => return self.control(&a.update_id, Some(a)).await,
             Request::Prepare(a) => {
                 ensure!(
                     self.access.local && Path::new(&a.source_path).is_absolute(),
@@ -497,6 +526,27 @@ impl Session<'_> {
         ensure!(is_lower_hex_sha256(id), "apps.package_unavailable");
         let _guard = processor.acquire_skill_upload_lock(id).await;
         let store = &processor.crud_store;
+        if let Some(q) = store
+            .app_updates()
+            .get(self.workspace(), self.principal(), id)
+            .await?
+        {
+            if let Request::Update(a) = &request {
+                ensure!(deferred::matches_request(&q, a), "apps.request_conflict");
+                // A failed rollback ends this handoff. Let the same authorized
+                // request use the ordinary Continue path for the recorded release.
+                // Never stage the package again or enqueue another operation.
+                if q.state == "recovery_failed"
+                    && store.app_release(self.workspace(), id).await?.is_some()
+                {
+                    return Box::pin(self.update(a, None)).await;
+                }
+                return Ok(deferred::describe_update(&q));
+            }
+            if q.pending && matches!(&request, Request::Discard(_) | Request::Install(_)) {
+                bail!("apps.package_reserved");
+            }
+        }
         if let Request::Update(a) = &request
             && store.app_release(self.workspace(), id).await?.is_some()
         {
@@ -569,15 +619,7 @@ impl Session<'_> {
             row.received_bytes == row.compressed_size_bytes,
             "apps.package_incomplete"
         );
-        let path = PathBuf::from(&row.payload_path);
-        let size = row.compressed_size_bytes;
-        let hash = delivery::prepare_cancellable(move |token| {
-            let info = std::fs::symlink_metadata(&path).context("apps.package_unavailable")?;
-            ensure!(info.is_file() && info.len() == size, "apps.package_digest");
-            sha256_file_cancellable(&path, token).context("apps.package_unavailable")
-        })
-        .await?;
-        ensure!(hash == row.sha256, "apps.package_digest");
+        verify_archive(&row).await?;
         active(&row)?;
         self.recheck().await?;
         if matches!(request, Request::UploadFinish(_)) {
@@ -605,6 +647,9 @@ impl Session<'_> {
             "apps.package_incomplete"
         );
         if let Request::Update(a) = &request {
+            if a.apply_when_idle {
+                return Box::pin(self.enqueue(a, &row)).await;
+            }
             return Box::pin(self.update(a, Some(&row))).await;
         }
         if let Request::Install(a) = &request {
@@ -824,6 +869,7 @@ impl MessageProcessor {
             processor: self.clone(),
             context: grant.context,
             bound: vec![START],
+            post_turn: false,
         };
         let session = Session {
             handler: &handler,

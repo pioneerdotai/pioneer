@@ -1704,6 +1704,7 @@ impl MessageProcessor {
                                 &upload_id,
                                 &upload.owner,
                                 now_timestamp_secs(),
+                                handler.deferred_grant(confirm_changes),
                             )
                             .await
                     }
@@ -1721,7 +1722,7 @@ impl MessageProcessor {
                             })
                             .await;
                     }
-                    Err(_) => {
+                    Err(error) => {
                         // The previous retained or active revision alone
                         // proves nothing until the dispatched writer settles.
                         if let Ok(Some(parent)) =
@@ -1730,7 +1731,13 @@ impl MessageProcessor {
                         {
                             let _ = guard.fs(move |_| cleanup_update_files(&next)).await;
                         }
-                        return Err(plugin_error(request, "plugins.stale_or_upload_unavailable"));
+                        let code = match error.to_string().as_str() {
+                            "apps.in_use" => "apps.in_use",
+                            "apps.thread_removed" => "apps.thread_removed",
+                            "plugins.stale" => "plugins.stale",
+                            _ => "plugins.stale_or_upload_unavailable",
+                        };
+                        return Err(plugin_error(request, code));
                     }
                 }
                 action

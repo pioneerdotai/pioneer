@@ -1260,6 +1260,300 @@ async fn exercise_update(
     )
     .await;
     assert_eq!(exact["text"], "reminders");
+    Box::pin(exercise_deferred_updates(
+        processor, tools, &source, other_turn, &active,
+    ))
+    .await;
+}
+
+async fn exercise_deferred_updates(
+    processor: &Arc<MessageProcessor>,
+    tools: &pioneer_agent::TurnToolMaterialization,
+    source: &std::path::Path,
+    turn: &str,
+    installed: &JsonValue,
+) {
+    use sha2::{Digest, Sha256};
+    use thread_launch_choices::call;
+    let store = &processor.crud_store;
+    let queue = store.app_updates();
+    let app = installed["id"].as_str().unwrap();
+    let revision = installed["revision"].as_i64().unwrap();
+    let (thread, workspace) = store.get_turn_location(turn).await.unwrap().unwrap();
+    let owner = processor
+        .load_turn_execution_authorization_context(turn)
+        .await
+        .unwrap()
+        .initiating_principal_id()
+        .to_string();
+    // The second ordinary CLI turn is both a consumer and the requester.
+    let selection = pioneer_protocol::PluginSelectionSnapshot {
+        phase: "prepared".into(),
+        children: Vec::new(),
+        parents: vec![pioneer_protocol::PluginSelectedParent {
+            kind: PackageKind::App,
+            id: app.into(),
+            revision,
+        }],
+    };
+    store
+        .prepare_plugin_selection(turn, &selection)
+        .await
+        .unwrap();
+    store.ready_plugin_selection(turn, &[]).await.unwrap();
+    let caps = invoke_cli(
+        processor,
+        turn,
+        "selected-context",
+        "apps_capabilities",
+        json!({}),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(
+        caps["selected_apps"],
+        json!([{"app_id":app,"revision":revision}])
+    );
+    assert_eq!(caps["deferred_updates"], true);
+    let mut ids = Vec::new();
+    for (index, name) in ["cancel", "tamper", "deliver", "stale-queued"]
+        .into_iter()
+        .enumerate()
+    {
+        let manifest = source.join("app.json");
+        let mut doc: JsonValue =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        doc["version"] = json!(format!("1.2.{index}"));
+        std::fs::write(&manifest, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let bytes = build_test_directory_archive(source);
+        let proof = format!("{:064x}", index + 1);
+        let start=call(tools,"apps_package_upload_start",&format!("queue-start-{name}"),json!({
+            "request_id":format!("queue-{name}"),"sha256":hex::encode(Sha256::digest(&bytes)),
+            "compressed_size_bytes":bytes.len(),"proof_sha256":hex::encode(Sha256::digest(proof.as_bytes()))
+        })).await;
+        let id = start["package_id"].as_str().unwrap();
+        let mut offset = 0;
+        for chunk in bytes.chunks(start["transfer"]["chunk_bytes"].as_u64().unwrap() as usize) {
+            offset = processor
+                .receive_app_package_chunk(
+                    id,
+                    &proof,
+                    offset,
+                    axum::body::Body::from(chunk.to_vec()),
+                )
+                .await
+                .unwrap();
+        }
+        call(
+            tools,
+            "apps_package_upload_finish",
+            &format!("finish-queue-{name}"),
+            json!({"package_id":id}),
+        )
+        .await;
+        let mut args = json!({"app_id":app,"expected_revision":revision,"package_id":id});
+        let preview = call(
+            tools,
+            "apps_preview",
+            &format!("preview-queue-{name}"),
+            args.clone(),
+        )
+        .await;
+        args["expected_fingerprint"] = preview["package"]["fingerprint"].clone();
+        if index == 0 {
+            assert_eq!(
+                call(tools, "apps_update", "foreground-busy", args.clone()).await["code"],
+                "apps.in_use"
+            );
+        }
+        args["apply_when_idle"] = json!(true);
+        let queued = invoke_cli(
+            processor,
+            turn,
+            &format!("schedule-{name}"),
+            "apps_update",
+            args.clone(),
+        )
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+        assert_eq!(queued["state"], "waiting_for_idle", "{queued}");
+        assert_eq!(queued["update_id"], id);
+        assert_eq!(
+            call(
+                tools,
+                "apps_update",
+                &format!("replay-{name}"),
+                args.clone()
+            )
+            .await["update_id"],
+            id
+        );
+        let q = queue.get(&workspace, &owner, id).await.unwrap().unwrap();
+        assert_eq!(q.thread_id, thread);
+        assert!(queue.get(&workspace, "other", id).await.unwrap().is_none());
+        assert!(queue.get("other", &owner, id).await.unwrap().is_none());
+        let staged = store.find_skill_upload_session(id).await.unwrap().unwrap();
+        assert_eq!(staged.expires_at_unix, i64::MAX);
+        assert_eq!(
+            call(
+                tools,
+                "apps_package_discard",
+                &format!("reserved-{name}"),
+                json!({"package_id":id})
+            )
+            .await["code"],
+            "apps.package_reserved"
+        );
+        if index == 0 {
+            args["confirm_changes"] = json!(true);
+            assert_eq!(
+                call(tools, "apps_update", "changed-confirmation", args).await["code"],
+                "apps.request_conflict"
+            );
+            let cancelled = call(
+                tools,
+                "apps_update_cancel",
+                "cancel-update",
+                json!({"update_id":id}),
+            )
+            .await;
+            assert_eq!(cancelled["ok"], true);
+            assert_eq!(cancelled["state"], "cancelled");
+            processor.advance_update(&q).await.unwrap();
+            assert!(store.app_release(&workspace, id).await.unwrap().is_none());
+            assert_eq!(
+                store
+                    .find_skill_upload_session(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expires_at_unix,
+                q.original_expiry
+            );
+            continue;
+        }
+        if index == 1 {
+            std::fs::write(staged.payload_path, b"changed").unwrap();
+        }
+        if index == 2 {
+            let t = chrono::Utc::now().timestamp();
+            queue
+                .transition(
+                    &q,
+                    "authorization_required",
+                    Some("apps.unavailable"),
+                    t,
+                    Some(t + 60),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut resume = json!({"update_id":id,"app_id":app,"expected_revision":revision,"expected_fingerprint":"wrong"});
+            assert_eq!(
+                call(tools, "apps_update_resume", "wrong-grant", resume.clone()).await["code"],
+                "apps.request_conflict"
+            );
+            resume["expected_fingerprint"] = args["expected_fingerprint"].clone();
+            assert_eq!(
+                call(tools, "apps_update_resume", "renew-grant", resume).await["state"],
+                "pending"
+            );
+        }
+        ids.push(id.to_owned());
+    }
+    let page = call(
+        tools,
+        "apps_updates_list",
+        "my-updates",
+        json!({"app_id":app}),
+    )
+    .await;
+    assert_eq!(page["updates"].as_array().unwrap().len(), 3);
+    let later = queue
+        .get(&workspace, &owner, &ids[2])
+        .await
+        .unwrap()
+        .unwrap();
+    processor.advance_update(&later).await.unwrap();
+    assert!(
+        store
+            .app_release(&workspace, &ids[2])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .update_turn_status(
+            &thread,
+            turn,
+            pioneer_protocol::TurnStatus::Completed,
+            None,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+    if let Some(response) =
+        pioneer_crud::load_agent_turn_response(&store.database_connection(), turn)
+            .await
+            .unwrap()
+    {
+        store
+            .finalize_agent_execution(
+                &response.execution_id,
+                "completed",
+                chrono::Utc::now().fixed_offset(),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(!store.app_has_active_agents(&workspace, app).await.unwrap());
+    for (id, state) in ids.iter().zip(["failed", "completed", "conflict"]) {
+        let q = queue.get(&workspace, &owner, id).await.unwrap().unwrap();
+        processor.advance_update(&q).await.unwrap();
+        let current = call(
+            tools,
+            "apps_update_get",
+            &format!("outcome-{state}"),
+            json!({"update_id":id}),
+        )
+        .await;
+        assert_eq!(current["state"], state, "{current}");
+        assert_eq!(current["pending"], false);
+        if state == "failed" {
+            assert_eq!(current["code"], "apps.package_digest");
+        }
+        if state == "completed" {
+            let result = queue.get(&workspace, &owner, id).await.unwrap().unwrap();
+            processor.advance_update(&result).await.unwrap();
+            let saved = queue.get(&workspace, &owner, id).await.unwrap().unwrap();
+            assert_eq!(saved.delivery.as_deref(), Some("delivered"));
+            let dest = pioneer_crud::canonical_agent_id('T', &format!("app-update-turn\0{id}"));
+            let item = pioneer_crud::canonical_agent_id('I', &format!("app-update-item\0{id}"));
+            let message = store.get_turn_item(&dest, &item).await.unwrap().unwrap();
+            processor
+                .publish_app_update_result(&workspace, &thread, id, "repeat".into())
+                .await
+                .unwrap();
+            assert_eq!(
+                store.get_turn_item(&dest, &item).await.unwrap(),
+                Some(message)
+            );
+            processor.advance_update(&q).await.unwrap();
+        }
+    }
+    assert_eq!(
+        store
+            .find_package_installation(app)
+            .await
+            .unwrap()
+            .unwrap()
+            .source_upload_id,
+        ids[1]
+    );
 }
 
 async fn exercise_delivery(

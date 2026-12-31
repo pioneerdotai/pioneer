@@ -76,6 +76,8 @@ pub struct Update {
     pub expected_fingerprint: String,
     #[serde(default)]
     pub confirm_changes: bool,
+    #[serde(default)]
+    pub apply_when_idle: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -90,4 +92,34 @@ pub struct ReleasesList {
 pub struct ReleaseGet {
     pub app_id: String,
     pub release_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatesList {
+    pub app_id: Option<String>,
+    pub after: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateGet {
+    pub update_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCancel {
+    pub update_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateResume {
+    pub update_id: String,
+    pub app_id: String,
+    pub expected_revision: i64,
+    pub expected_fingerprint: String,
+    #[serde(default)]
+    pub confirm_changes: bool,
 }

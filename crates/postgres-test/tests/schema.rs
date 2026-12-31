@@ -832,3 +832,22 @@ async fn app_release_receipts_do_not_depend_on_temporary_uploads() -> Result<()>
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn app_update_queue_keeps_only_metadata_and_survives_app_removal() -> Result<()> {
+    with_empty_database(async |fixture|{
+        let db=fixture.connection();
+        let before=Migrator::migrations().iter().position(|m|m.name()=="m20261231_000037_app_update").context("app update migration")?;
+        Migrator::up(db,Some(u32::try_from(before)?)).await?;
+        for _ in 0..2 {
+            Migrator::up(db,Some(1)).await?;
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM information_schema.columns WHERE table_name='app_update' AND data_type='bytea'",[]).await?,0);
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_constraint WHERE conrelid='app_update'::regclass AND contype='f'",[]).await?,1);
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_constraint WHERE conrelid='app_update'::regclass AND confrelid='workspace'::regclass AND confdeltype='c'",[]).await?,1);
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_indexes WHERE tablename='app_update' AND indexname IN ('app_update_fifo','app_update_due','app_update_owner','app_update_app_owner')",[]).await?,4);
+            Migrator::down(db,Some(1)).await?;
+        }
+        Migrator::up(db,None).await?;
+        Ok(())
+    }).await
+}

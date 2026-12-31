@@ -1148,6 +1148,77 @@ impl MessageProcessor {
             }
             return Ok((turn_id, None));
         }
+        self.publish_background_result(
+            &delivery.workspace_id,
+            thread_id,
+            turn_id,
+            item,
+            public_failure,
+            agent_action,
+            linked_author,
+            completion,
+        )
+        .await
+    }
+
+    /// A stable destination turn makes retries safe even after the destination
+    /// commit succeeds and the queue acknowledgement is lost.
+    pub(super) async fn publish_app_update_result(
+        &self,
+        workspace: &str,
+        thread_id: &str,
+        update_id: &str,
+        text: String,
+    ) -> Result<()> {
+        let turn_id =
+            pioneer_crud::canonical_agent_id('T', &format!("app-update-turn\0{update_id}"));
+        let id = pioneer_crud::canonical_agent_id('I', &format!("app-update-item\0{update_id}"));
+        self.ensure_thread_loaded(thread_id, workspace).await?;
+        if let Some((actual, turn)) = self.crud_store.get_turn(thread_id, &turn_id).await? {
+            anyhow::ensure!(
+                actual == workspace
+                    && turn.status == pioneer_protocol::TurnStatus::Completed
+                    && matches!(
+                        self.crud_store.get_turn_item(&turn_id, &id).await?,
+                        Some(TurnItem::AgentMessage { .. })
+                    ),
+                "conflicting update result"
+            );
+            return Ok(());
+        }
+        let item = TurnItem::AgentMessage {
+            id,
+            phase: Default::default(),
+            markdown: Some(super::markdown::parse_markdown_document(&text)),
+            markdown_version: Some(MARKDOWN_AST_VERSION),
+            text,
+        };
+        self.publish_background_result(
+            workspace,
+            thread_id,
+            turn_id,
+            Some(item),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_background_result(
+        &self,
+        workspace: &str,
+        thread_id: &str,
+        turn_id: String,
+        item: Option<TurnItem>,
+        public_failure: Option<String>,
+        agent_action: Option<PreparedTaskDeliveryAgentAction>,
+        linked_author: Option<pioneer_protocol::TurnAuthorSnapshot>,
+        completion: Option<pioneer_protocol::TaskEventPayload>,
+    ) -> Result<(String, Option<pioneer_crud::AppendedTaskEvent>)> {
         let turn_params = TurnStartParams {
             service_mode: None,
             context_authority: None,
@@ -1175,7 +1246,7 @@ impl MessageProcessor {
         let permission_profile = pioneer_protocol::system_turn_permission_profile_snapshot(
             pioneer_protocol::TurnPermissionMode::FullAccess,
         );
-        let visibly_agent_authored = agent_action.is_some() && delivery.error_snapshot.is_none();
+        let visibly_agent_authored = agent_action.is_some() && public_failure.is_none();
         let turn_outcome = match agent_action.as_ref().filter(|_| visibly_agent_authored) {
             Some(prepared) => {
                 self.thread_manager
@@ -1257,13 +1328,13 @@ impl MessageProcessor {
         match item {
             Some(item) => {
                 let item_started = pioneer_protocol::ItemStartedNotification {
-                    workspace_id: delivery.workspace_id.clone(),
+                    workspace_id: workspace.to_owned(),
                     thread_id: thread_id.to_owned(),
                     turn_id: turn_id.clone(),
                     item: item.clone(),
                 };
                 let item_completed = pioneer_protocol::ItemCompletedNotification {
-                    workspace_id: delivery.workspace_id.clone(),
+                    workspace_id: workspace.to_owned(),
                     thread_id: thread_id.to_owned(),
                     turn_id: turn_id.clone(),
                     item,
@@ -1304,14 +1375,7 @@ impl MessageProcessor {
                     }
                 };
                 if sidebar_visible {
-                    self.dirty_push(
-                        &delivery.workspace_id,
-                        Some(thread_id),
-                        None,
-                        None,
-                        false,
-                        None,
-                    );
+                    self.dirty_push(workspace, Some(thread_id), None, None, false, None);
                 }
                 self.send_notification_to_authorized_thread_connections(
                     thread_id,
@@ -1390,14 +1454,7 @@ impl MessageProcessor {
                     }
                 };
                 if sidebar_visible {
-                    self.dirty_push(
-                        &delivery.workspace_id,
-                        Some(thread_id),
-                        None,
-                        None,
-                        false,
-                        None,
-                    );
+                    self.dirty_push(workspace, Some(thread_id), None, None, false, None);
                 }
                 self.send_notification_to_authorized_thread_connections(
                     thread_id,
@@ -1421,8 +1478,7 @@ impl MessageProcessor {
             }
         }
         if sidebar_visible {
-            self.notify_thread_unread_legacy(&delivery.workspace_id, thread_id)
-                .await;
+            self.notify_thread_unread_legacy(workspace, thread_id).await;
         }
         Ok((turn_id, appended))
     }

@@ -2718,7 +2718,7 @@ impl MessageProcessor {
             .load_turn_execution_authorization_context(turn_id)
             .await
             .context("failed to load execution authorization for skill projection")?;
-        self.revalidate_execution_skill_bindings(&context, thread_id, turn_id, bindings)
+        self.revalidate_execution_skill_bindings(&context, thread_id, turn_id, bindings, false)
             .await?;
         let workspace_id = context.workspace_id().to_owned();
         context
@@ -2759,6 +2759,7 @@ impl MessageProcessor {
         thread_id: &str,
         turn_id: &str,
         bindings: &[pioneer_protocol::TurnSkillBinding],
+        post_turn: bool,
     ) -> Result<()> {
         use crate::authorization::{
             AuthorizationService, ExecutionResourceBoundary, ResourceAction,
@@ -2770,21 +2771,31 @@ impl MessageProcessor {
         } else {
             ResourceAction::SkillUse
         };
-        let proof = self
-            .execution_leases
-            .revalidate_for_turn(
-                self.crud_store.as_ref(),
-                context,
+        let proof = if post_turn {
+            self.revalidate_post_turn_execution_authorization(
                 workspace_id,
                 thread_id,
                 turn_id,
+                None,
                 action,
-                self.current_authorization_revision()
-                    .await
-                    .context("agent continuation policy generation is unavailable")?,
             )
-            .await
-            .context("current execution authorization no longer permits skill projection")?;
+            .await?
+        } else {
+            self.execution_leases
+                .revalidate_for_turn(
+                    self.crud_store.as_ref(),
+                    context,
+                    workspace_id,
+                    thread_id,
+                    turn_id,
+                    action,
+                    self.current_authorization_revision()
+                        .await
+                        .context("agent continuation policy generation is unavailable")?,
+                )
+                .await
+                .context("current execution authorization no longer permits skill projection")?
+        };
         if bindings.is_empty() {
             return Ok(());
         }
@@ -2983,6 +2994,16 @@ impl MessageProcessor {
         thread_id: &str,
         turn_id: &str,
     ) -> Result<Vec<pioneer_protocol::TurnSkillBinding>> {
+        self.validated_skill_projection(thread_id, turn_id, false)
+            .await
+    }
+
+    pub(super) async fn validated_skill_projection(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        post_turn: bool,
+    ) -> Result<Vec<pioneer_protocol::TurnSkillBinding>> {
         let context = self
             .load_turn_execution_authorization_context(turn_id)
             .await
@@ -3006,8 +3027,22 @@ impl MessageProcessor {
         context
             .verify_skill_projection(context.workspace_id(), bindings.as_slice())
             .context("persisted turn skill projection is stale or unbound")?;
-        self.revalidate_execution_skill_bindings(&context, thread_id, turn_id, bindings.as_slice())
-            .await?;
+        // Authenticate the complete original snapshot first. A handed-off
+        // update uses only Apps. Activating the new release can itself change
+        // the fingerprints of other skills used by the original turn.
+        let mut bindings = bindings;
+        if post_turn {
+            bindings.retain(|binding| binding.skill_id.as_str() == super::apps::tools::SKILL_ID);
+            anyhow::ensure!(super::apps::tools::selected(&bindings), "apps.unavailable");
+        }
+        self.revalidate_execution_skill_bindings(
+            &context,
+            thread_id,
+            turn_id,
+            bindings.as_slice(),
+            post_turn,
+        )
+        .await?;
         Ok(bindings)
     }
 

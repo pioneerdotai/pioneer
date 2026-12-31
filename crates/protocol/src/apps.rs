@@ -18,6 +18,10 @@ pub struct AppsCapabilities {
     #[serde(default)]
     pub updates: bool,
     #[serde(default)]
+    pub deferred_updates: bool,
+    #[serde(default)]
+    pub selected_apps: Vec<SelectedApp>,
+    #[serde(default)]
     pub activation_recovery: bool,
     #[serde(default)]
     pub release_history: bool,
@@ -730,4 +734,10 @@ pub struct AppProjectCapabilities {
     pub storage: String,
     pub max_open_copies: u64,
     pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SelectedApp {
+    pub app_id: String,
+    pub revision: i64,
 }

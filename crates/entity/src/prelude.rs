@@ -35,6 +35,7 @@ pub use super::app_project::Entity as AppProject;
 pub use super::app_project_copy::Entity as AppProjectCopy;
 pub use super::app_project_revision::Entity as AppProjectRevision;
 pub use super::app_release::Entity as AppRelease;
+pub use super::app_update::Entity as AppUpdate;
 pub use super::applied_patch_change_index::Entity as AppliedPatchChangeIndex;
 pub use super::applied_patch_record::Entity as AppliedPatchRecord;
 pub use super::artifact::Entity as Artifact;

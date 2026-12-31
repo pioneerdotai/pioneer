@@ -25,6 +25,10 @@ pub const APPS_DOMAIN_TOOL_NAMES: &[&str] = &[
     "apps_start",
     "apps_open",
     "apps_update",
+    "apps_updates_list",
+    "apps_update_get",
+    "apps_update_cancel",
+    "apps_update_resume",
     "apps_releases_list",
     "apps_release_get",
 ];
@@ -43,6 +47,8 @@ pub fn apps_mutation(name: &str) -> bool {
             | "apps_package_discard"
             | "apps_install"
             | "apps_update"
+            | "apps_update_cancel"
+            | "apps_update_resume"
             | "apps_start"
     )
 }

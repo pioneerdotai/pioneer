@@ -75,10 +75,42 @@ pub async fn find_skill_upload_session<C: ConnectionTrait>(
     db: &C,
     upload_id: &str,
 ) -> Result<Option<skill_upload_session::Model>> {
-    skill_upload_session::Entity::find_by_id(upload_id.to_owned())
+    let mut row = skill_upload_session::Entity::find_by_id(upload_id.to_owned())
         .one(db)
         .await
-        .with_context(|| format!("failed to query skill upload session `{upload_id}`"))
+        .with_context(|| format!("failed to query skill upload session `{upload_id}`"))?;
+    // The original TTL stays on disk. Removing the pending request (including
+    // workspace cascade) automatically returns the archive to normal expiry.
+    if let Some(value) = &mut row
+        && value.status == "finalized"
+        && value.agent_principal_id.is_some()
+        && pioneer_entity::app_update::Entity::find()
+            .filter(pioneer_entity::app_update::Column::Id.eq(upload_id))
+            .filter(pioneer_entity::app_update::Column::Pending.eq(true))
+            .one(db)
+            .await?
+            .is_some()
+    {
+        value.expires_at_unix = i64::MAX;
+    }
+    Ok(row)
+}
+
+fn unreserved() -> sea_orm::sea_query::Expr {
+    use pioneer_entity::app_update as q;
+    use sea_orm::sea_query::{ExprTrait, Query};
+    Expr::exists(
+        Query::select()
+            .expr(Expr::val(1))
+            .from(q::Entity)
+            .and_where(Expr::col((q::Entity, q::Column::Id)).equals((
+                skill_upload_session::Entity,
+                skill_upload_session::Column::UploadId,
+            )))
+            .and_where(q::Column::Pending.eq(true))
+            .to_owned(),
+    )
+    .not()
 }
 
 /// Earliest future expiry after processing the currently eligible uploads.
@@ -87,6 +119,7 @@ pub async fn next_skill_upload_deadline<C: ConnectionTrait>(
     now: i64,
 ) -> Result<Option<i64>> {
     Ok(skill_upload_session::Entity::find()
+        .filter(unreserved())
         .select_only()
         .column(skill_upload_session::Column::ExpiresAtUnix)
         .filter(skill_upload_session::Column::Status.is_in(["receiving", "finalized"]))
@@ -103,6 +136,7 @@ pub async fn list_expired_skill_upload_sessions<C: ConnectionTrait>(
     now_unix: i64,
 ) -> Result<Vec<skill_upload_session::Model>> {
     skill_upload_session::Entity::find()
+        .filter(unreserved())
         .filter(skill_upload_session::Column::ExpiresAtUnix.lte(now_unix))
         .filter(
             skill_upload_session::Column::Status
@@ -119,6 +153,7 @@ pub async fn list_stale_skill_upload_sessions<C: ConnectionTrait>(
     now_unix: i64,
 ) -> Result<Vec<skill_upload_session::Model>> {
     skill_upload_session::Entity::find()
+        .filter(unreserved())
         .filter(
             Condition::any()
                 .add(skill_upload_session::Column::ExpiresAtUnix.lte(now_unix))

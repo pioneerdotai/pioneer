@@ -1,6 +1,6 @@
-# Apps agent integration · Stages 1–5
+# Apps agent integration · Stages 1–6
 
-Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.4.0`.
+Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.5.0`.
 This is a source review and an acceptance plan. The tests, documentation comparison, builds, real providers and deployed Gateways have not been run for this change. No row represents a passing runtime check.
 
 Paths below are relative to the Pioneer repository. The companion documentation lives in the separate `pioneer-docs` repository.
@@ -80,7 +80,7 @@ This matrix maps each requirement to its implementation. Verification by executi
 | 30 | Native agent | Existing explicit skill materialization feeds the same Apps handler used by the project fixtures. |
 | 31 | CLI | The existing Apps family projects schemas and intersects with frozen bindings. `exercise_projects` alternates native and CLI calls. |
 | 32 | Capability discovery | `projects::capabilities` includes authorized operations, source types, access modes and limits. |
-| 33 | Explicit selection | The system ID and host selection policy remain unchanged. The exported skill version is 1.4.0. |
+| 33 | Explicit selection | The system ID and host selection policy remain unchanged. The exported skill version is 1.5.0. |
 | 34 | Authorization, audit and diagnostics | The authorization catalog distinguishes mutations. Logs record operation and outcome. Known failures have bounded explanations. |
 | 35 | Developer guidance | `resources/skills/pioneer/apps` and the companion `develop-apps/agent-development.mdx` cover this contract. |
 | 36 | Regression coverage | Source tree, filesystem, Git, migrated schema, repository concurrency and cancellation, permission matrix, Native and CLI fixtures. |
@@ -160,7 +160,7 @@ This is a source review. The last column names the evidence in this change and t
 | 23 | Retry without duplicates | The per-upload lock, unique receipt, parent and atomic consumption serialize publication. Another thread retries the same request and checks the single installation. |
 | 24 | Interrupted operations | `interrupt_unfinished` and `recover_unpublished_apps` reconcile startup. `resume_agent_install` fences the initial revision, validates disk contents and existing child identities, then rejoins the installer. Interrupt before and after reservation, a native commit, reload and activation. |
 | 25 | Native and CLI | `apps_bundle`, CLI definitions, frozen bindings and the permission broker use the shared schema and handler. The fixture crosses the Native and CLI boundary. |
-| 26 | Skill and docs | Explicit Apps 1.4.0 includes the release procedure, verified guide digest and matching public guide in `pioneer-docs`. |
+| 26 | Skill and docs | Explicit Apps 1.5.0 includes the release procedure, verified guide digest and matching public guide in `pioneer-docs`. |
 | 27 | Existing client and developer installations | Connection-owned reservations, registry metadata, development setup, OAuth and notifications remain on the original paths. Repeat the client installation, removal and development fixtures. |
 
 ### Cumulative source review
@@ -208,15 +208,76 @@ The implementation extends the Apps tools and the package lifecycle. The checks 
 | 28 | Restore earlier functionality with current data | The fixture writes another record after a successful update, stages a compatible earlier package as a fresh release and checks both records. External services and incompatible migrations require application-specific handling. |
 | 29 | Keep earlier Open actions working | The action fixture checks identical workspace and installation markers across two versions. In Desktop and Mobile click a historic message after updating. The shared workflow footer draws a divider and a row of buttons, and the click requests a fresh view. |
 | 30 | Support Native and CLI | Both use the same Apps handler, schemas and output policy. The fixture applies through CLI and replays through Native. |
-| 31 | Update the selected skill and guide | Explicit Apps 1.4.0 includes the update and recovery procedure, reference digest and the matching public guide in pioneer-docs. |
+| 31 | Update the selected skill and guide | Explicit Apps 1.5.0 includes the update and recovery procedure, reference digest and the matching public guide in pioneer-docs. |
 | 32 | Preserve existing installation and update paths | Client ownership checks remain connection-bound. Registry and development installations retain their channels. Review the manual, registry, developer and first-install fixtures alongside the agent update. |
 
 ### Cumulative source review after stage 5
 
 The five matrices contain 130 conditions. The earlier sections describe the scope at each step.
 
-- Stage 1, 1–14. The explicit skill now has 26 operations. Discovery still requires no management permission. Turn filtering and output policy cover all three additions.
+- Stage 1, 1–14. At stage 5 the explicit skill had 26 operations. Discovery still requires no management permission. Turn filtering and output policy cover all three additions.
 - Stage 2, 1–37. Source and draft contents stay in the on-disk gix repository. A normal save retains the existing head conflict check. The separate save keeps the base and copy checks.
 - Stage 3, 1–20. The same local and remote upload paths support preview. Only an admitted mutation can consume the package.
 - Stage 4, 1–27. Initial installation receipts have base revision zero. Runtime status, tool gating, client installation and user-initiated opening retain their original contracts.
 - Stage 5, 1–32. Updates use the existing installation, release journal and managed recovery. Deferred updates, development servers and isolated test environments remain outside this stage.
+
+## Stage 6 acceptance matrix
+
+The implementation references below describe a source review. The new regression scenario is `exercise_deferred_updates` in `message/tests/apps_tools.rs`. Its runtime results are unverified. Here `deferred.rs` refers to `message/apps/tools/delivery/deferred.rs` and the queue repository is `crates/crud-packages/src/app_updates.rs`.
+
+| # | Condition | Implementation and verification scenario |
+| --- | --- | --- |
+| 1 | Develop from an ordinary thread using an App | Select the installation alongside Apps in one turn. Submit an update from the consuming turn. No special conversation type is required. |
+| 2 | Identify the exact installation | `apps_capabilities.selected_apps` reads the ready selection's parent IDs and revisions. Select two Apps with matching names and check the IDs. |
+| 3 | Separate use and development | `apps_access` independently enforces agent grants, workspace management and tool policy. Selecting a package alone grants no development operations. |
+| 4 | Explicit Apps selection | `selected` checks the bundled ID, owner, version, source and explicit resolution reason on both paths. Try an unselected turn. |
+| 5 | Concurrent source work | Stage 2 project operations support separate opens. Prepare two builds before either publishes. |
+| 6 | Isolated drafts | Each open has its own copy ID and generation. Verify the second agent cannot overwrite the first draft by reusing its open key. |
+| 7 | Preserve unpublished work | The worker consumes an immutable upload. It never modifies a copy or source head. Exercise the existing preserve-head scenario. |
+| 8 | Source conflicts | Saving a copy still checks its generation and observed project head. Exercise stale saves and explicit separate saves. |
+| 9 | Installation conflicts | The worker compares expected revision before admission. The package transaction compares it again under lock. |
+| 10 | Protect intervening updates | Queue two releases from the same revision. Confirm that the second records a conflict and cannot replace the installed winner. |
+| 11 | Immediate update | `Session::enqueue` uses the synchronous path when free. Omitting the flag preserves stage 5 behaviour. |
+| 12 | Deferred update | A busy installation with `apply_when_idle` returns a durable update ID. Without it the existing in-use error remains. |
+| 13 | End the initiating turn | Return after queue commit. Finish the CLI turn, drop the connection and let the Gateway handle the request. |
+| 14 | Persist the request | Migration 37 stores the workspace, actor, origin, grant, preview identity, source references and bounded state history. |
+| 15 | Retain the prepared package | Pending uploads are excluded from expiry and cleanup. Test expiry, discard and cancellation. Archive bytes stay on disk. |
+| 16 | Wait automatically | `run_app_updates` subscribes before discovery, uses lifecycle changes and durable deadlines, and sleeps without a timer for an empty queue. |
+| 17 | Related executions | `app_has_active_agents` covers native work graph roots and attached tasks. Let the root finish first and keep one child active. |
+| 18 | Avoid self-deadlock | The agent gets a receipt before it finishes. No upload lock, parent guard or transaction spans the wait for idle. |
+| 19 | Close the idle race | `ready_plugin_selection` locks parents in ID order. `begin_mutation` verifies idle under the same row lock. Race a new consumer with publication. |
+| 20 | Multiple queued releases | `AppUpdates::first` orders pending requests by installation and sequence. An earlier cancellation releases the next request. |
+| 21 | Different installations | Bounded concurrent processing uses separate upload and parent guards. Hold one App busy and update another. |
+| 22 | Duplicate submissions | A unique upload ID, upload guard and `matches_request` reject changed arguments. Replay the identical request after losing the response. |
+| 23 | List pending requests | `apps_updates_list` is owner and workspace scoped, supports an installation filter and a sequence cursor. |
+| 24 | Read one request | `apps_update_get` returns state, history, delivery and permitted source and release details. Check cross-owner denial. |
+| 25 | Cancel | `apps_update_cancel` verifies the observation and excludes activation. Repeat cancellation and run a worker with a stale observation. |
+| 26 | Renew authorization | `apps_update_resume` binds a new authorization turn to the same immutable operation. Changing the fingerprint or confirmation fails. |
+| 27 | Recheck before applying | The post-turn proof revalidates the actor, current role and grants, skill projection, workspace and tool policy. Revoke rights after enqueue. |
+| 28 | Detect package changes | `check_upload` compares provenance, length and archive digest. The lifecycle checks the candidate fingerprint. Replace a waiting archive. |
+| 29 | Restart | Requests and deadlines live in PostgreSQL. Start the worker with an existing backlog and no connected client. |
+| 30 | Interrupted activation | Reconcile the release ID and use the existing Continue path and activation journal. Interrupt after the package transaction. |
+| 31 | Prevent repeated activation | `settled` recognizes installed receipts before considering a retry. Lose the queue acknowledgement after activation and check the installation revision. |
+| 32 | Distinguish failure and restoration | Check rolled-back and recovery-failed outcomes and the lifecycle's separate activation and recovery diagnostics. |
+| 33 | Remove App or workspace | A missing installation cancels pending publication. Workspace deletion cascades the request and unpins the archive. |
+| 34 | Remove origin thread | Cancel before publication. After publication preserve the release and suppress delivery to a missing target. |
+| 35 | Deliver the result | `publish_app_update_result` targets the persisted collaboration root after a current message permission check. Reauthorization never redirects it. |
+| 36 | Deduplicate delivery | Deterministic turn and item IDs plus atomic event materialization let the worker acknowledge a committed result after a restart. |
+| 37 | Old Open buttons | Both actions refer to workspace and installation. Use an earlier button after changing the installed revision. |
+| 38 | Shared message actions | The result uses the same marker as `apps_open`. Verify the existing Desktop and Mobile message footer and the absence of a button for headless Apps. |
+| 39 | Native and CLI parity | Both paths share operation schemas, policy filtering and handlers. The fixture submits via CLI and inspects from native tools. |
+| 40 | Skill and docs | Check the explicit 1.5.0 skill, reference digest, packaged guide and matching public guide. |
+| 41 | Preserve existing channels | Existing user, registry, developer, synchronous agent, first-install and recovery paths stay in the Apps lifecycle. Exercise them alongside the new handoff. |
+
+### Cumulative source review after stage 6
+
+| Stage | Conditions | Scope retained |
+| --- | --- | --- |
+| 1 | 1–14 | Explicit selection and inventory. The shared catalog now has 30 operations. |
+| 2 | 1–37 | On-disk gix history, draft isolation and source conflicts. |
+| 3 | 1–20 | Local preparation, remote transfer, validation and preview. Pending requests extend retention. |
+| 4 | 1–27 | Installation, startup and the existing Open action. |
+| 5 | 1–32 | Revision checks, release history, activation and recovery. |
+| 6 | 1–41 | Durable handoff, current authorization and original-thread results. |
+
+The six matrices cover 171 conditions. Managed development servers and isolated test environments remain outside stage 6.

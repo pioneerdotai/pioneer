@@ -27,6 +27,8 @@ pub struct Model {
     #[sea_orm(has_many)]
     pub app_projects: HasMany<super::app_project::Entity>,
     #[sea_orm(has_many)]
+    pub app_updates: HasMany<super::app_update::Entity>,
+    #[sea_orm(has_many)]
     pub compaction_frozen_histories: HasMany<super::compaction_frozen_history::Entity>,
     #[sea_orm(has_many)]
     pub compaction_task_outputs: HasMany<super::compaction_task_output::Entity>,
