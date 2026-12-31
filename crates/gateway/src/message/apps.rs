@@ -17,12 +17,15 @@ pub(crate) mod runtime;
 #[path = "apps/unsupported.rs"]
 pub(crate) mod runtime;
 pub(super) mod storage;
+pub(crate) mod tools;
 mod ui;
 use super::packages::plugin_error;
 use super::*;
 use pioneer_protocol::constants::methods;
 use pioneer_protocol::*;
 use serde_json::json;
+
+const HOST_CAPABILITIES: &[&str] = &["host.pty", "host.render"];
 
 pub(in crate::message) fn architecture() -> anyhow::Result<&'static str> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

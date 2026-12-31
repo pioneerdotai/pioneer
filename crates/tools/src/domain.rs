@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+pub const APPS_DOMAIN_TOOL_NAMES: &[&str] = &[
+    "apps_capabilities",
+    "apps_list",
+    "apps_get",
+    "apps_runtime_info",
+];
 pub const MEMORY_DOMAIN_TOOL_NAMES: &[&str] = &[
     "memory_search",
     "memory_list",
@@ -120,10 +126,11 @@ pub const REQUEST_TOOLS_DOMAIN_VALUES: &[&str] = &[
     BuiltinToolDomain::Workflow.as_str(),
     BuiltinToolDomain::Artifact.as_str(),
     BuiltinToolDomain::ComputerUse.as_str(),
+    BuiltinToolDomain::Apps.as_str(),
 ];
 
 // Domain membership can overlap; tool registration still uses each name once.
-pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str]); 6] = [
+pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str]); 7] = [
     (BuiltinToolDomain::Threads, THREADS_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Memory, MEMORY_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Task, TASK_DOMAIN_TOOL_NAMES),
@@ -133,6 +140,7 @@ pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str])
         BuiltinToolDomain::ComputerUse,
         COMPUTER_USE_DOMAIN_TOOL_NAMES,
     ),
+    (BuiltinToolDomain::Apps, APPS_DOMAIN_TOOL_NAMES),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -144,16 +152,18 @@ pub enum BuiltinToolDomain {
     Workflow,
     Artifact,
     ComputerUse,
+    Apps,
 }
 
 impl BuiltinToolDomain {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Threads,
         Self::Memory,
         Self::Task,
         Self::Workflow,
         Self::Artifact,
         Self::ComputerUse,
+        Self::Apps,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -164,6 +174,7 @@ impl BuiltinToolDomain {
             Self::Workflow => "workflow",
             Self::Artifact => "artifact",
             Self::ComputerUse => "computer_use",
+            Self::Apps => "apps",
         }
     }
 
@@ -175,6 +186,7 @@ impl BuiltinToolDomain {
             Self::Workflow => WORKFLOW_DISCOVERY,
             Self::Artifact => ARTIFACT_DOMAIN_TOOL_NAMES,
             Self::ComputerUse => COMPUTER_USE_DOMAIN_TOOL_NAMES,
+            Self::Apps => APPS_DOMAIN_TOOL_NAMES,
         }
     }
 
@@ -186,6 +198,7 @@ impl BuiltinToolDomain {
             "workflow" => Some(Self::Workflow),
             "artifact" => Some(Self::Artifact),
             "computer_use" => Some(Self::ComputerUse),
+            "apps" => Some(Self::Apps),
             _ => None,
         }
     }

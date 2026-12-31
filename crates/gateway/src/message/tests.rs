@@ -51,6 +51,9 @@ mod scoped_push_client;
 #[path = "tests/cli_provider_probe_isolation.rs"]
 mod cli_provider_probe_isolation;
 
+#[path = "tests/apps_tools.rs"]
+mod apps_tools;
+
 #[path = "tests/cli_task_tools.rs"]
 mod cli_task_tools;
 
@@ -1583,6 +1586,14 @@ impl CLIAgentRuntimeSessionFactory for StaticCliRuntimeSessionFactory {
                         .as_str()
                         .to_owned(),
                 )),
+                CliMcpSessionLaunch::Acp(launch) => Some((
+                    launch.canonical.turn_id.clone(),
+                    crate::cli_runtime::acp_mcp::ADAPTER_KIND,
+                    launch.canonical.manifest_hash.clone(),
+                    launch.contract.clone(),
+                    launch.isolation.clone(),
+                    launch.facade(limits)?.fingerprint().as_str().to_owned(),
+                )),
                 _ => None,
             };
             if let Some((turn_id, adapter, manifest, contract, isolation, projection)) = facts {
@@ -2911,7 +2922,7 @@ async fn setup_cli_runtime_skill_preflight_harness_with_workspace(
     {
         if matches!(
             entry.slug.as_str(),
-            "tasks" | "subagents" | "html" | "threads" | "workflows" | "secrets"
+            "tasks" | "subagents" | "html" | "threads" | "workflows" | "secrets" | "apps"
         ) {
             let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../resources/skills/pioneer")

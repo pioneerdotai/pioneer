@@ -598,6 +598,17 @@ fn internal_tool_records() -> impl Iterator<Item = AuthorizationCatalogRecord> {
     INTERNAL_TOOL_RECORDS
         .iter()
         .copied()
+        .chain(pioneer_tools::APPS_DOMAIN_TOOL_NAMES.iter().map(|&name| {
+            record(
+                AuthorizationCatalogSurface::InternalTool,
+                name,
+                "skill_use",
+                "workspace_apps",
+                "not_found",
+                "read",
+                true,
+            )
+        }))
         .chain(
             pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES
                 .iter()

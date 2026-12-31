@@ -108,6 +108,18 @@ impl CrudStore {
             .await
     }
 
+    pub async fn list_package_installations_page(
+        &self,
+        workspace: &str,
+        kind: crate::PackageKind,
+        after: Option<&str>,
+        limit: u64,
+    ) -> Result<Vec<PackageRecord>> {
+        self.package_store()
+            .list_package_installations_page(workspace, kind, after, limit)
+            .await
+    }
+
     pub async fn settle_plugin_installation(
         &self,
         id: &str,

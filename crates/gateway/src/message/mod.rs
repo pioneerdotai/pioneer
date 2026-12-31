@@ -2,7 +2,7 @@ mod access_invalidation;
 pub(crate) mod agent_action_tools;
 mod agent_route_handlers;
 mod agent_runtime;
-mod apps;
+pub(crate) mod apps;
 mod ask;
 pub(crate) mod linked_catalog;
 mod linked_composer;

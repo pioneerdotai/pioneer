@@ -2973,6 +2973,16 @@ impl MessageProcessor {
         thread_id: &str,
         turn_id: &str,
     ) -> Result<()> {
+        self.revalidated_turn_skill_bindings(thread_id, turn_id)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn revalidated_turn_skill_bindings(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<Vec<pioneer_protocol::TurnSkillBinding>> {
         let context = self
             .load_turn_execution_authorization_context(turn_id)
             .await
@@ -2998,7 +3008,7 @@ impl MessageProcessor {
             .context("persisted turn skill projection is stale or unbound")?;
         self.revalidate_execution_skill_bindings(&context, thread_id, turn_id, bindings.as_slice())
             .await?;
-        Ok(())
+        Ok(bindings)
     }
 
     pub(crate) async fn authorize_persisted_turn_skill_continuation(

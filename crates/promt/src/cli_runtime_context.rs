@@ -52,6 +52,7 @@ pub struct CliRuntimeSelectedServerInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliRuntimeSelectedCapabilitiesInput {
+    pub native_apps_tools: Vec<String>,
     pub native_workflow_tools: Vec<String>,
     pub native_task_tools: Vec<String>,
     pub native_threads_tools: Vec<String>,
@@ -329,6 +330,15 @@ fn render_selected_capabilities(
                 .map(|name| format!("- {}", safe_context_label(name))),
         );
     }
+    if !input.native_apps_tools.is_empty() {
+        lines.push("Authorized Pioneer Apps reads for the selected Apps skill. Use the matching callables in the current MCP catalog.".to_owned());
+        lines.extend(
+            input
+                .native_apps_tools
+                .iter()
+                .map(|name| format!("- {}", safe_context_label(name))),
+        );
+    }
     if !input.native_workflow_tools.is_empty() {
         lines.push("Authorized Pioneer workflow operations. Use the matching callables in the current MCP catalog.".to_owned());
         lines.extend(
@@ -547,6 +557,7 @@ mod tests {
         input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
             native_computer_use_tools: Vec::new(),
             native_html_tools: Vec::new(),
+            native_apps_tools: Vec::new(),
             native_workflow_tools: Vec::new(),
             native_task_tools: Vec::new(),
             native_threads_tools: Vec::new(),
@@ -634,6 +645,7 @@ mod tests {
             input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
                 native_computer_use_tools: Vec::new(),
                 native_html_tools: Vec::new(),
+                native_apps_tools: Vec::new(),
                 native_workflow_tools: Vec::new(),
                 native_task_tools: vec!["task_get".to_owned(), "task_wait".to_owned()],
                 native_threads_tools: Vec::new(),
@@ -690,6 +702,7 @@ mod tests {
                 skill_names: vec!["mail-helper".to_owned(), "calendar-helper".to_owned()],
             });
             input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
+                native_apps_tools: Vec::new(),
                 native_workflow_tools: vec!["workflow_get".to_owned()],
                 native_task_tools: vec!["task_get".to_owned()],
                 native_threads_tools: vec!["threads_list".to_owned()],
@@ -817,6 +830,7 @@ mod tests {
         let mut input = base_input();
         input.selected_skills = None;
         input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
+            native_apps_tools: Vec::new(),
             native_workflow_tools: Vec::new(),
             native_task_tools: Vec::new(),
             native_computer_use_tools: Vec::new(),
@@ -906,6 +920,7 @@ mod tests {
         input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
             native_computer_use_tools: Vec::new(),
             native_html_tools: Vec::new(),
+            native_apps_tools: Vec::new(),
             native_workflow_tools: Vec::new(),
             native_task_tools: Vec::new(),
             native_threads_tools: Vec::new(),

@@ -553,7 +553,7 @@ fn cli_explicit_model_and_reasoning_reach_native_launch_and_survive_mcp_replay()
     });
 }
 
-async fn wait_for_task_cli_activation(processor: &MessageProcessor, turn_id: &str) {
+pub(super) async fn wait_for_task_cli_activation(processor: &MessageProcessor, turn_id: &str) {
     timeout(Duration::from_secs(10), async {
         loop {
             if processor
@@ -900,7 +900,7 @@ pub(super) async fn wait_for_task_cli_child(
     .expect("Task run must activate its exact CLI child")
 }
 
-fn invoke_task<'a>(
+pub(super) fn invoke_task<'a>(
     processor: &'a MessageProcessor,
     turn_id: &'a str,
     call_id: &'a str,
@@ -2895,6 +2895,9 @@ fn cli_tasks_share_authorization_schemas_skills_and_durable_replay_for_all_provi
                 .list_turn_mcp_bindings(&turn_id)
                 .await
                 .unwrap();
+            assert!(!bindings.iter().any(|binding| {
+                pioneer_tools::APPS_DOMAIN_TOOL_NAMES.contains(&binding.raw_tool_name.as_str())
+            }));
             for definition in crate::turn_mcp::native_tools::NativeToolFamily::Tasks
                 .definitions()
                 .into_iter()

@@ -115,6 +115,12 @@ mod bundled_tests {
         let result = async {
             server.prepare().await?;
             let apps = server.app_databases(4, true);
+            let extensions = apps.available_extensions().await?;
+            assert!(extensions.iter().all(|name| {
+                pioneer_app_contract::resources::supported_postgres_extension(name)
+            }));
+            assert!(extensions.iter().any(|name| name == "unaccent"));
+            assert!(extensions.iter().any(|name| name == "vector"));
             assert_eq!(apps.reserve, 15);
             assert_eq!(server.app_databases(4, false).reserve, 14);
             apps.recover().await?;

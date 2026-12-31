@@ -2158,6 +2158,33 @@ async fn app_slug_is_workspace_scoped_and_failed_reservation_leaves_no_orphan_pa
                 apps.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
                 expected
             );
+            let page = store
+                .list_package_installations_page(
+                    workspace,
+                    pioneer_protocol::PackageKind::App,
+                    None,
+                    1,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                page.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+            if let Some(last) = page.last() {
+                assert!(
+                    store
+                        .list_package_installations_page(
+                            workspace,
+                            pioneer_protocol::PackageKind::App,
+                            Some(&last.id),
+                            1
+                        )
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
         }
         assert!(
             store

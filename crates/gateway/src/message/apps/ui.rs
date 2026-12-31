@@ -355,32 +355,45 @@ impl MessageProcessor {
 }
 
 impl MessageProcessor {
+    pub(super) async fn app_runtime_info_for(
+        &self,
+        workspace_id: &str,
+        app_id: &str,
+        include_logs: bool,
+    ) -> Result<pioneer_protocol::AppRuntimeInfo> {
+        let parent = self
+            .crud_store
+            .find_package_installation(app_id)
+            .await?
+            .filter(|p| {
+                p.workspace_id == workspace_id && p.kind == pioneer_protocol::PackageKind::App
+            })
+            .context("apps.not_found")?;
+        let status = self.app_view_status(&parent.id).await;
+        let logs = if include_logs {
+            self.app_runtime.logs(&parent.id).await
+        } else {
+            Vec::new()
+        };
+        Ok(pioneer_protocol::AppRuntimeInfo {
+            state: status.state,
+            execution_id: status.execution_id,
+            diagnostic: status.failure,
+            logs,
+        })
+    }
+
     pub(super) async fn app_runtime_info(&self, context: &RequestContext, request: JsonRpcRequest) {
         let id = request.id;
         let result: Result<pioneer_protocol::AppRuntimeInfo> = async {
             let params: pioneer_protocol::AppViewParams =
                 serde_json::from_value(request.params.context("apps.invalid_request")?)?;
-            let parent = self
-                .crud_store
-                .find_package_installation(&params.app_id)
-                .await?
-                .filter(|p| {
-                    p.workspace_id == params.workspace_id
-                        && p.kind == pioneer_protocol::PackageKind::App
-                })
-                .context("apps.not_found")?;
-            let status = self.app_view_status(&parent.id).await;
-            let logs = if context.principal().kind == pioneer_protocol::PrincipalKind::Superuser {
-                self.app_runtime.logs(&parent.id).await
-            } else {
-                Vec::new()
-            };
-            Ok(pioneer_protocol::AppRuntimeInfo {
-                state: status.state,
-                execution_id: status.execution_id,
-                diagnostic: status.failure,
-                logs,
-            })
+            self.app_runtime_info_for(
+                &params.workspace_id,
+                &params.app_id,
+                context.principal().kind == pioneer_protocol::PrincipalKind::Superuser,
+            )
+            .await
         }
         .await;
         match result {

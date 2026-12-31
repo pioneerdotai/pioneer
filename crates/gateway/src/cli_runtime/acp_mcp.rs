@@ -116,6 +116,9 @@ impl AcpMcpProjection {
             && self.canonical.tools.iter().all(|tool| {
                 tool.selection_reason == crate::turn_mcp::McpSelectionReason::ImplicitPolicy
                     && tool.capability_id.is_none()
+                    // The native MCP record carries no user server capability.
+                    // Apps was requested through the explicit system skill.
+                    && tool.server_installation_id != crate::turn_mcp::native_tools::NativeToolFamily::Apps.server_id()
             })
     }
 
@@ -616,6 +619,11 @@ mod tests {
         assert!(!launch.is_optional());
         launch.canonical.tools[0].capability_id = None;
         assert!(launch.is_optional());
+        launch.canonical.tools[0].server_installation_id =
+            crate::turn_mcp::native_tools::NativeToolFamily::Apps
+                .server_id()
+                .into();
+        assert!(!launch.is_optional());
     }
 
     #[test]

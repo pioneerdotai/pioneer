@@ -213,20 +213,29 @@ impl MessageProcessor {
         context: &crate::request_context::AuthenticatedRequestContext,
         workspace: &str,
     ) -> anyhow::Result<()> {
+        self.admit_package_discovery(context.principal(), workspace)
+            .await
+    }
+
+    pub(super) async fn admit_package_discovery(
+        &self,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        workspace: &str,
+    ) -> anyhow::Result<()> {
         use crate::authorization::{
             AuthorizationResolver, AuthorizationService, ProofResolution, ResourceAction,
         };
         let resolver = AuthorizationResolver::new((*self.crud_store).clone());
         for action in [ResourceAction::SkillDiscover, ResourceAction::McpDiscover] {
             let gate = AuthorizationService::new().authorize_action(
-                context.principal().kind,
-                context.role_key(),
+                principal.kind,
+                principal.role_key.as_ref(),
                 action,
             );
             anyhow::ensure!(
                 matches!(
                     resolver
-                        .authorize_workspace(context.principal(), &gate, action, workspace)
+                        .authorize_workspace(principal, &gate, action, workspace)
                         .await?,
                     ProofResolution::Authorized(_)
                 ),
@@ -503,6 +512,90 @@ fn publish_package_cancellable(
 }
 
 impl MessageProcessor {
+    pub(super) async fn package_list_for(
+        &self,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        parents: Vec<pioneer_crud::PackageRecord>,
+    ) -> anyhow::Result<PluginsListResponse> {
+        let mut plugins = Vec::with_capacity(parents.len());
+        let ids = parents.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let mut links = std::collections::HashMap::<String, Vec<_>>::new();
+        for link in self.crud_store.plugin_components_inventory(&ids).await? {
+            links.entry(link.package_id.clone()).or_default().push(link);
+        }
+        let mut inventory = PluginNativeInventory {
+            metadata: Some(self.crud_store.plugin_metadata_inventory(&ids).await?),
+            links: Some(links),
+            ..Default::default()
+        };
+        for parent in parents {
+            plugins.push(
+                self.plugin_item_with_inventory(Some(principal), &parent, &mut inventory)
+                    .await?,
+            );
+        }
+        Ok(PluginsListResponse { plugins })
+    }
+
+    pub(super) async fn package_details_for(
+        &self,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        workspace: &str,
+        kind: PackageKind,
+        plugin_id: &str,
+        measure: bool,
+    ) -> anyhow::Result<(PluginItem, &'static str)> {
+        let parent = self
+            .crud_store
+            .find_package_installation(plugin_id)
+            .await?
+            .filter(|p| p.workspace_id == workspace && p.kind == kind)
+            .context("plugins.not_found")?;
+        let mut item = self
+            .plugin_item_with_inventory(
+                Some(principal),
+                &parent,
+                &mut PluginNativeInventory::default(),
+            )
+            .await?;
+        if kind == PackageKind::App
+            && (parent.execution_committed()
+                || item
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "app_update_pending"))
+            && crate::authorization::AuthorizationService::new()
+                .role_disclosure_policy(principal.kind, principal.role_key.as_ref())
+                == Some(crate::authorization::RoleDisclosurePolicy::Administrative)
+        {
+            if measure && item.resource_usage.is_some() {
+                item.resource_usage = self.app_resources.usage(&parent).await;
+            }
+            if self
+                .crud_store
+                .app_has_active_agents(workspace, &parent.id)
+                .await
+                .context("plugins.inventory_failed")?
+            {
+                item.diagnostics.push(PluginDiagnostic {
+                    code: "app_in_use".into(),
+                    path: String::new(),
+                    message: "Agent work is still running".into(),
+                });
+            }
+        }
+        // Derive the origin from this same revision. Upload IDs, registry
+        // records and development paths stay inside the package service.
+        let origin = if super::apps::dev::is_dev(&parent) {
+            "development"
+        } else if parent.app_registry_origin_json.is_some() {
+            "registry"
+        } else {
+            "package"
+        };
+        Ok((item, origin))
+    }
+
     pub(super) async fn plugin_admit(
         &self,
         context: &RequestContext,
@@ -648,35 +741,10 @@ impl MessageProcessor {
                     .list_package_installations(&workspace, kind)
                     .await
                     .map_err(|_| plugin_error(id, "plugins.inventory_failed"))?;
-                let mut plugins = Vec::with_capacity(parents.len());
-                let ids = parents.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
-                let mut links = std::collections::HashMap::<String, Vec<_>>::new();
-                for link in self
-                    .crud_store
-                    .plugin_components_inventory(&ids)
+                self.package_list_for(context.principal(), parents)
                     .await
-                    .map_err(|_| plugin_error(id, "plugins.inventory_failed"))?
-                {
-                    links.entry(link.package_id.clone()).or_default().push(link);
-                }
-                let mut inventory = PluginNativeInventory {
-                    metadata: Some(
-                        self.crud_store
-                            .plugin_metadata_inventory(&ids)
-                            .await
-                            .map_err(|_| plugin_error(id, "plugins.inventory_failed"))?,
-                    ),
-                    links: Some(links),
-                    ..Default::default()
-                };
-                for parent in parents {
-                    plugins.push(
-                        self.plugin_item_with_inventory(Some(context), &parent, &mut inventory)
-                            .await
-                            .map_err(|_| plugin_error(id, "plugins.inventory_failed"))?,
-                    );
-                }
-                Ok(json!(PluginsListResponse { plugins }))
+                    .map(|list| json!(list))
+                    .map_err(|_| plugin_error(id, "plugins.inventory_failed"))
             }
             methods::PLUGINS_DETAILS => {
                 // App-only options were typed by apps_request. Keep the public
@@ -689,45 +757,19 @@ impl MessageProcessor {
                         .is_some_and(|v| v.as_bool() == Some(true));
                 let params: PluginsDetailsParams =
                     serde_json::from_value(params).map_err(|_| invalid())?;
-                let parent = self
-                    .crud_store
-                    .find_package_installation(&params.plugin_id)
-                    .await
-                    .map_err(|_| invalid())?
-                    .filter(|p| p.workspace_id == workspace)
-                    .ok_or_else(invalid)?;
-                let mut item = self
-                    .plugin_item(context, &parent)
-                    .await
-                    .map_err(|_| invalid())?;
-                if kind == PackageKind::App
-                    && (parent.execution_committed()
-                        || item
-                            .diagnostics
-                            .iter()
-                            .any(|d| d.code == "app_update_pending"))
-                    && crate::authorization::AuthorizationService::new().role_disclosure_policy(
-                        context.principal().kind,
-                        context.principal().role_key.as_ref(),
-                    ) == Some(crate::authorization::RoleDisclosurePolicy::Administrative)
-                {
-                    if measure && item.resource_usage.is_some() {
-                        item.resource_usage = self.app_resources.usage(&parent).await;
-                    }
-                    if self
-                        .crud_store
-                        .app_has_active_agents(&workspace, &parent.id)
-                        .await
-                        .map_err(|_| plugin_error(id, "plugins.inventory_failed"))?
-                    {
-                        item.diagnostics.push(PluginDiagnostic {
-                            code: "app_in_use".into(),
-                            path: String::new(),
-                            message: "Agent work is still running".into(),
-                        });
-                    }
-                }
-                Ok(json!(item))
+                self.package_details_for(
+                    context.principal(),
+                    &workspace,
+                    kind,
+                    &params.plugin_id,
+                    measure,
+                )
+                .await
+                .map(|(item, _)| json!(item))
+                .map_err(|error| match error.to_string().as_str() {
+                    "plugins.inventory_failed" => plugin_error(id, "plugins.inventory_failed"),
+                    _ => invalid(),
+                })
             }
             methods::PLUGINS_SET_ENABLED => {
                 let params: PluginsSetEnabledParams =
@@ -1639,7 +1681,7 @@ impl MessageProcessor {
         parent: &pioneer_crud::PackageRecord,
     ) -> anyhow::Result<PluginItem> {
         self.plugin_item_with_inventory(
-            Some(context),
+            Some(context.principal()),
             parent,
             &mut PluginNativeInventory::default(),
         )
@@ -1723,7 +1765,7 @@ impl MessageProcessor {
     }
     async fn plugin_item_with_inventory(
         &self,
-        context: Option<&RequestContext>,
+        principal: Option<&crate::auth::AuthenticatedSessionPrincipal>,
         parent: &pioneer_crud::PackageRecord,
         inventory: &mut PluginNativeInventory,
     ) -> anyhow::Result<PluginItem> {
@@ -1731,11 +1773,10 @@ impl MessageProcessor {
             Some(links) => links.remove(&parent.id).unwrap_or_default(),
             None => self.crud_store.list_plugin_components(&parent.id).await?,
         };
-        let member = context.is_none_or(|context| {
-            crate::authorization::AuthorizationService::new().role_disclosure_policy(
-                context.principal().kind,
-                context.principal().role_key.as_ref(),
-            ) != Some(crate::authorization::RoleDisclosurePolicy::Administrative)
+        let member = principal.is_none_or(|principal| {
+            crate::authorization::AuthorizationService::new()
+                .role_disclosure_policy(principal.kind, principal.role_key.as_ref())
+                != Some(crate::authorization::RoleDisclosurePolicy::Administrative)
         });
         if inventory.skills.is_none() && links.iter().any(|l| l.kind == "skill") {
             let mut skills = std::collections::HashMap::new();
@@ -1770,19 +1811,14 @@ impl MessageProcessor {
                 let installed = installations.iter().any(|i| {
                     i.scope_key == parent.workspace_id && i.skill_id == skill.identity.skill_id
                 });
-                let visible = context.map_or_else(
+                let visible = principal.map_or_else(
                     || {
                         super::skills::member_skill_is_operationally_visible(
                             skill, &policy, installed,
                         )
                     },
-                    |context| {
-                        super::skills::skill_is_disclosed(
-                            context.principal(),
-                            skill,
-                            &policy,
-                            installed,
-                        )
+                    |principal| {
+                        super::skills::skill_is_disclosed(principal, skill, &policy, installed)
                     },
                 );
                 let status = if !skill.is_available() {
@@ -1820,12 +1856,8 @@ impl MessageProcessor {
                 .into_iter()
                 .filter_map(|row| {
                     let id = row.id.as_ref()?;
-                    let visible = context.map_or(row.enabled, |context| {
-                        super::mcp::mcp_installation_is_disclosed(
-                            context.principal(),
-                            id,
-                            row.enabled,
-                        )
+                    let visible = principal.map_or(row.enabled, |principal| {
+                        super::mcp::mcp_installation_is_disclosed(principal, id, row.enabled)
                     });
                     let status = if !row.enabled {
                         Some("disabled".into())

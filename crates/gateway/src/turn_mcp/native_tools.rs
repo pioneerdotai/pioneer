@@ -17,6 +17,7 @@ use pioneer_tools::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeToolFamily {
+    Apps,
     Html,
     ComputerUse,
     Tasks,
@@ -40,6 +41,7 @@ fn launch_catalog_specs(options: &str, models: &str) -> [ConfiguredToolSpec; 2] 
 impl NativeToolFamily {
     pub(crate) fn from_server_id(id: &str) -> Option<Self> {
         match id {
+            "pioneer-app-tools-v1" => Some(Self::Apps),
             pioneer_tools::html::HTML_SERVER_ID => Some(Self::Html),
             #[cfg(feature = "computer-use")]
             "pioneer-cua-688c5fd62a9f-v1" => Some(Self::ComputerUse),
@@ -52,6 +54,7 @@ impl NativeToolFamily {
 
     pub(crate) fn server_id(self) -> &'static str {
         match self {
+            Self::Apps => "pioneer-app-tools-v1",
             Self::Html => pioneer_tools::html::HTML_SERVER_ID,
             Self::ComputerUse => "pioneer-cua-688c5fd62a9f-v1",
             Self::Tasks => "pioneer-task-tools-v1",
@@ -66,6 +69,7 @@ impl NativeToolFamily {
             Self::ComputerUse => "pioneer_cua",
             Self::Tasks => "pioneer_tasks",
             Self::Workflows => "pioneer_workflows",
+            Self::Apps => "pioneer_apps",
             Self::Threads => "pioneer_threads",
         }
     }
@@ -75,6 +79,7 @@ impl NativeToolFamily {
     }
 
     fn catalog(self) -> &'static [ConfiguredToolSpec] {
+        static APPS: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         static HTML: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         #[cfg(feature = "computer-use")]
         static CUA: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
@@ -82,6 +87,7 @@ impl NativeToolFamily {
         static WORKFLOWS: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         static TASKS: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         match self {
+            Self::Apps => APPS.get_or_init(crate::message::apps::tools::specs),
             Self::Html => HTML.get_or_init(pioneer_tools::html::html_tool_specs),
             #[cfg(feature = "computer-use")]
             Self::ComputerUse => CUA.get_or_init(pioneer_tools::computer_use_tool_specs),
@@ -153,6 +159,12 @@ impl NativeToolFamily {
 
     pub(crate) fn action(self, name: &str) -> Result<ResourceAction, pioneer_tools::ToolError> {
         match self {
+            Self::Apps if pioneer_tools::APPS_DOMAIN_TOOL_NAMES.contains(&name) => {
+                Ok(ResourceAction::SkillUse)
+            }
+            Self::Apps => Err(pioneer_tools::ToolError::NotFound(
+                "unknown Apps operation".into(),
+            )),
             Self::Html => Ok(ResourceAction::McpUse),
             Self::ComputerUse if pioneer_tools::is_computer_use_tool(name) => {
                 Ok(ResourceAction::McpUse)
@@ -882,6 +894,7 @@ mod tests {
                 });
             }
             let definitions = [
+                NativeToolFamily::Apps,
                 NativeToolFamily::Html,
                 NativeToolFamily::ComputerUse,
                 NativeToolFamily::Tasks,
@@ -949,6 +962,7 @@ mod tests {
                 external + native_count
             );
             for family in [
+                NativeToolFamily::Apps,
                 NativeToolFamily::Html,
                 NativeToolFamily::ComputerUse,
                 NativeToolFamily::Tasks,

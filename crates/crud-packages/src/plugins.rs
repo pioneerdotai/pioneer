@@ -10,14 +10,40 @@ use sea_orm::{
 
 pub const REGISTRY_RETIRED_COMPONENT: &str = "component_retired_from_registry_release";
 
+fn workspace_packages(
+    workspace: &str,
+    kind: crate::PackageKind,
+) -> sea_orm::Select<package_installation::Entity> {
+    package_installation::Entity::find()
+        .filter(package_installation::Column::WorkspaceId.eq(workspace))
+        .filter(package_installation::Column::Kind.eq(kind.as_str()))
+}
+
+pub(super) async fn list_page<C: ConnectionTrait>(
+    db: &C,
+    workspace: &str,
+    kind: crate::PackageKind,
+    after: Option<&str>,
+    limit: u64,
+) -> Result<Vec<PackageRecord>> {
+    let mut query = workspace_packages(workspace, kind);
+    if let Some(after) = after {
+        query = query.filter(package_installation::Column::Id.gt(after));
+    }
+    let rows = query
+        .order_by_asc(package_installation::Column::Id)
+        .limit(limit)
+        .all(db)
+        .await?;
+    project_rows(db, rows).await
+}
+
 pub async fn list<C: ConnectionTrait>(
     db: &C,
     workspace: &str,
     kind: crate::PackageKind,
 ) -> Result<Vec<PackageRecord>> {
-    let rows = package_installation::Entity::find()
-        .filter(package_installation::Column::WorkspaceId.eq(workspace))
-        .filter(package_installation::Column::Kind.eq(kind.as_str()))
+    let rows = workspace_packages(workspace, kind)
         .order_by_asc(package_installation::Column::CreatedAt)
         .order_by_asc(package_installation::Column::Id)
         .all(db)

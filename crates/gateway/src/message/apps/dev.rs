@@ -487,7 +487,7 @@ impl MessageProcessor {
             "host_api": {
                 "endpoint": endpoint.as_str(),
                 "credential": credentials.host,
-                "capabilities": ["host.pty", "host.render"]
+                "capabilities": super::HOST_CAPABILITIES
             }
         }))
     }

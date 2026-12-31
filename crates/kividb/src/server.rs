@@ -2,7 +2,11 @@ use crate::{client::Admin, config};
 use anyhow::{Context, Result, ensure};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
-use std::{net::Ipv4Addr, path::Path, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     fs,
     io::AsyncWriteExt,
@@ -102,12 +106,34 @@ impl Server {
         Ok(())
     }
     pub async fn start(gateway: &Path, root: &Path, admin_key: &[u8]) -> Result<Self> {
-        let runtime = pioneer_runtime_layout::companion_dir(gateway)?.join("kividb");
-        Self::launch(&runtime, root, admin_key).await
+        Self::launch(&Self::runtime(gateway)?, root, admin_key).await
+    }
+
+    fn runtime(gateway: &Path) -> Result<PathBuf> {
+        Ok(pioneer_runtime_layout::companion_dir(gateway)?.join("kividb"))
+    }
+
+    fn program(runtime: &Path) -> PathBuf {
+        runtime.join(format!("kividb{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    pub(super) async fn check_companion() -> Result<()> {
+        let runtime = Self::runtime(&std::env::current_exe()?)?;
+        let file = fs::metadata(Self::program(&runtime)).await?;
+        ensure!(file.is_file(), "apps.kividb_unavailable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                file.permissions().mode() & 0o111 != 0,
+                "apps.kividb_unavailable"
+            );
+        }
+        Ok(())
     }
 
     pub(super) async fn launch(runtime: &Path, root: &Path, admin_key: &[u8]) -> Result<Self> {
-        let program = runtime.join(format!("kividb{}", std::env::consts::EXE_SUFFIX));
+        let program = Self::program(runtime);
         ensure!(program.is_file(), "apps.kividb_unavailable");
         fs::create_dir_all(root).await?;
         #[cfg(unix)]

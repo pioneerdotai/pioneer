@@ -552,6 +552,7 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
     let operation = match invocation.tool_name.as_str() {
         "request_tools" => Some("request tools"),
         "read_skill" => Some("read skill"),
+        tool_name if crate::APPS_DOMAIN_TOOL_NAMES.contains(&tool_name) => Some(tool_name),
         tool_name if MEMORY_DOMAIN_TOOL_NAMES.contains(&tool_name) => Some("memory bookkeeping"),
         "secrets_list" | "secrets_request" => Some("manage saved secret names"),
         tool_name if ARTIFACT_DOMAIN_TOOL_NAMES.contains(&tool_name) => {
@@ -585,7 +586,9 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
                 .insert("include_hidden".to_owned(), include_hidden.to_string());
         }
     }
-    if MEMORY_DOMAIN_TOOL_NAMES.contains(&tool_name) {
+    if crate::APPS_DOMAIN_TOOL_NAMES.contains(&tool_name) {
+        scope.entries.insert("domain".into(), "apps".into());
+    } else if MEMORY_DOMAIN_TOOL_NAMES.contains(&tool_name) {
         scope
             .entries
             .insert("domain".to_owned(), "memory".to_owned());
@@ -2292,6 +2295,10 @@ mod tests {
             ("cua_get_browser_state", PermissionActionKind::ComputerUse),
             ("cua_browser_prepare", PermissionActionKind::ComputerUse),
             ("cua_browser_cdp", PermissionActionKind::ComputerUse),
+            ("apps_capabilities", PermissionActionKind::Internal),
+            ("apps_list", PermissionActionKind::Internal),
+            ("apps_get", PermissionActionKind::Internal),
+            ("apps_runtime_info", PermissionActionKind::Internal),
             ("read_skill", PermissionActionKind::Internal),
             ("threads_start_options", PermissionActionKind::Internal),
             ("task_start_options", PermissionActionKind::Internal),

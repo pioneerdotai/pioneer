@@ -19,7 +19,7 @@ async fn seed_owned_c2_skill(
     )
     .await
 }
-async fn seed_owned_c2_package(
+pub(super) async fn seed_owned_c2_package(
     store: &CrudStore,
     workspace: &str,
     root: &std::path::Path,
@@ -1780,6 +1780,41 @@ async fn app_update_preserves_native_mcp_secret_override() {
         panic!("expected secret ref");
     };
     assert_ne!(user_ref, bundled_ref);
+    // Agent discovery and the existing RPC read the same installation.
+    // Neither an MCP config nor its native or bundled secret is an App field.
+    for principal in [
+        authenticated_test_superuser(),
+        authenticated_test_member_collaborator(),
+    ] {
+        let (item, origin) = harness
+            .processor
+            .package_details_for(&principal, &workspace, PackageKind::App, &app.id, true)
+            .await
+            .unwrap();
+        let details = crate::message::apps::tools::details(
+            pioneer_protocol::AppItem::from_package(item),
+            origin,
+            true,
+        );
+        let serialized = details.to_string();
+        for private in [
+            "native-user-canary",
+            "must-not-start-disabled-fixture",
+            user_ref.as_str(),
+            bundled_ref.as_str(),
+        ] {
+            assert!(!serialized.contains(private));
+        }
+        let disclosed = details["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "mcp" && c["member_key"] == member.member_key);
+        assert_eq!(
+            disclosed,
+            principal.kind == pioneer_protocol::PrincipalKind::Superuser
+        );
+    }
     assert_eq!(
         harness
             .processor
@@ -1995,6 +2030,25 @@ async fn dev_app_sources_refresh_recover_and_remove_without_touching_release() {
 
     let existing = app_rpc(&mut harness, methods::APPS_DEV_ADD, add.clone()).await;
     let existing_id = existing["id"].as_str().unwrap();
+    let (dev_item, dev_origin) = harness
+        .processor
+        .package_details_for(
+            &authenticated_test_superuser(),
+            &workspace,
+            PackageKind::App,
+            existing_id,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dev_origin, "development");
+    let dev_read = crate::message::apps::tools::details(
+        pioneer_protocol::AppItem::from_package(dev_item),
+        dev_origin,
+        false,
+    )
+    .to_string();
+    assert!(!dev_read.contains(project.to_string_lossy().as_ref()));
     let existing_parent = harness
         .crud_store
         .find_package_installation(existing_id)
@@ -3942,6 +3996,19 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert!(!retired_path.exists());
     assert_eq!(pioneer_skills::read_skills_lock(&skill_lock).unwrap(), lock);
     assert_eq!(updated.revision, committed.revision);
+    let (registry_item, registry_origin) = harness
+        .processor
+        .package_details_for(
+            &authenticated_test_superuser(),
+            &workspace,
+            PackageKind::App,
+            &updated.id,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(registry_origin, "registry");
+    assert_eq!(registry_item.revision, updated.revision);
     assert!(
         !updated
             .diagnostics

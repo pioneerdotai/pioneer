@@ -341,6 +341,21 @@ impl PackageStore {
             .map(PackageRecord::with_error_presentation)
             .collect())
     }
+    pub async fn list_package_installations_page(
+        &self,
+        workspace: &str,
+        kind: crate::PackageKind,
+        after: Option<&str>,
+        limit: u64,
+    ) -> Result<Vec<PackageRecord>> {
+        let db = self.connection.begin_read().await?;
+        let rows = plugins::list_page(&db, workspace, kind, after, limit).await?;
+        db.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(PackageRecord::with_error_presentation)
+            .collect())
+    }
     pub async fn settle_plugin_installation(
         &self,
         id: &str,

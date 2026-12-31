@@ -489,6 +489,7 @@ pub trait TurnToolProvider: Send + Sync {
     async fn materialize_turn_tools(
         &self,
         context: TurnToolContext,
+        skills: &[pioneer_protocol::TurnSkillBinding],
     ) -> Result<TurnToolMaterialization, String>;
 
     /// Late gate for native read_skill and dynamic skill handlers. The Gateway

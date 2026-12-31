@@ -127,6 +127,12 @@ pub(crate) async fn load_skills_catalog_from_store(
         .filter_map(|(owner, parent)| owner.skill_id.clone().map(|id| (id, (owner, parent))))
         .collect::<std::collections::HashMap<_, _>>();
     for skill in &mut catalog.skills {
+        // Even a workspace-wide implicit default must not activate the developer skill.
+        if skill.identity.source_kind == SkillSourceKind::System
+            && skill.identity.skill_id.as_str() == crate::message::apps::tools::SKILL_ID
+        {
+            skill.host_explicit_only = true;
+        }
         if let Some((owner, parent)) = owners.get(skill.identity.skill_id.as_str()) {
             skill.host_explicit_only = true;
             if !parent.as_ref().is_some_and(|p| {

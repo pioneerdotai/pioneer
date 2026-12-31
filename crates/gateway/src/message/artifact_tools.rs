@@ -235,6 +235,7 @@ impl TurnToolProvider for GatewayArtifactToolProvider {
     async fn materialize_turn_tools(
         &self,
         context: TurnToolContext,
+        skills: &[pioneer_protocol::TurnSkillBinding],
     ) -> Result<TurnToolMaterialization, String> {
         let processor = self.processor()?;
         let can_read = processor
@@ -315,6 +316,9 @@ impl TurnToolProvider for GatewayArtifactToolProvider {
             .into_iter()
             .collect::<Vec<_>>();
         bundles.extend(agent_actions.bundles);
+        if super::apps::tools::selected(skills) {
+            bundles.extend(processor.apps_tools(context_for_results.clone()).await);
+        }
         bundles.push(processor.html_tools(context_for_results.clone()));
         bundles.push(
             processor

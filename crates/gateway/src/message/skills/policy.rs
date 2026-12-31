@@ -217,6 +217,23 @@ impl MessageProcessor {
             .await;
             return;
         };
+        if target.identity.source_kind == SkillSourceKind::System
+            && target.identity.skill_id.as_str() == crate::message::apps::tools::SKILL_ID
+            && params.allow_implicit_invocation == Some(true)
+        {
+            self.send_error(
+                connection_id,
+                skills_error(
+                    Some(request_id),
+                    INVALID_REQUEST_CODE,
+                    SKILLS_ERROR_INVALID_REQUEST,
+                    "Apps requires explicit selection for each turn",
+                    json!({"skill_id": params.skill_id, "allow_implicit_invocation": true}),
+                ),
+            )
+            .await;
+            return;
+        }
         // Parent admission precedes the existing native policy write. Policy
         // reset intentionally overrides both fields; a partial edit records only
         // the supplied fields. Native policy remains the sole settings store.

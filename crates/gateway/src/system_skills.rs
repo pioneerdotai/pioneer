@@ -21,6 +21,26 @@ struct BundledSystemSkillRecord {
 
 include!(concat!(env!("OUT_DIR"), "/bundled_system_skills.rs"));
 
+/// Only immutable release Markdown can be read remotely. No user path is
+/// joined to a filesystem root and no installation files are consulted.
+pub(crate) fn apps_reference_pages() -> impl Iterator<Item = (&'static str, &'static str)> {
+    BUNDLED_SYSTEM_SKILLS
+        .iter()
+        .filter(|skill| skill.skill_id == crate::message::apps::tools::SKILL_ID)
+        .flat_map(|skill| skill.files)
+        .filter_map(|file| {
+            let path = file
+                .relative_path
+                .strip_prefix("references/v1/")?
+                .strip_suffix(".md")?;
+            let name = path.strip_prefix("guides/").unwrap_or(path);
+            if name.contains('/') {
+                return None;
+            }
+            Some((name, std::str::from_utf8(file.bytes).ok()?))
+        })
+}
+
 pub(crate) fn bundled_system_skill_catalog_entries(
     materialized_root: &Path,
 ) -> Result<Vec<pioneer_skills::BundledSkillCatalogEntry>> {
@@ -343,6 +363,92 @@ mod tests {
                 .is_file()
         );
         assert!(crate::cli_runtime::skills::ensure_cli_runtime_skills_exportable(&active).is_ok());
+    }
+
+    #[test]
+    fn apps_reference_matches_this_gateway_and_the_reviewed_docs_snapshot() {
+        use super::apps_reference_pages;
+        use crate::message::apps::tools::{SKILL_ID, SKILL_VERSION};
+        use sha2::{Digest, Sha256};
+        use std::path::Path;
+        let skill = BUNDLED_SYSTEM_SKILLS
+            .iter()
+            .find(|s| s.skill_id == SKILL_ID)
+            .unwrap();
+        let lock = skill
+            .files
+            .iter()
+            .find(|f| f.relative_path == "references/v1/contract.json")
+            .unwrap();
+        let spec: serde_json::Value = serde_json::from_slice(lock.bytes).unwrap();
+        assert_eq!(spec["gateway"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(spec["skill"], SKILL_VERSION);
+        let topics: std::collections::BTreeMap<_, _> = apps_reference_pages().collect();
+        assert_eq!(topics.len(), apps_reference_pages().count());
+        let guides = spec["guides"].as_object().unwrap();
+        assert_eq!(topics.len(), guides.len() + 4);
+        for (source, digest) in guides {
+            let topic = Path::new(source).file_stem().unwrap().to_str().unwrap();
+            assert_eq!(
+                digest.as_str().unwrap(),
+                format!("{:x}", Sha256::digest(topics[topic].as_bytes()))
+            );
+            assert!(topics["index"].contains(&format!("guides/{topic}.md")));
+        }
+        assert!(topics["agent-development"].contains(env!("CARGO_PKG_VERSION")));
+        assert!(topics["agent-development"].contains(SKILL_VERSION));
+    }
+
+    #[test]
+    fn apps_is_visible_and_requires_selection_by_default() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = materialize_bundled_system_skill_roots(home.path()).unwrap();
+        let catalog = load_catalog(&SkillCatalogLoadParams {
+            installations: Vec::new(),
+            bundled: bundled_system_skill_catalog_entries(std::path::Path::new(&roots[0])).unwrap(),
+            max_file_bytes: 1024 * 1024,
+        })
+        .unwrap();
+        let apps = catalog
+            .skills
+            .iter()
+            .find(|s| s.identity.slug == "apps")
+            .unwrap();
+        assert_eq!(
+            apps.identity.skill_id.as_str(),
+            crate::message::apps::tools::SKILL_ID
+        );
+        assert!(apps.runtime.user_invocable && !apps.policy_hints.catalog_hidden);
+        assert!(pioneer_skills::skill_implicit_invocation_editable(apps));
+        assert!(!crate::cli_runtime::skills::cli_orchestration_skill(apps));
+        for file in ["index", "package", "integration", "lifecycle"] {
+            assert!(
+                std::path::Path::new(&apps.identity.skill_dir)
+                    .join(format!("references/v1/{file}.md"))
+                    .is_file()
+            );
+        }
+        let resolve = |explicit_refs: &[pioneer_skills::SkillExplicitRef]| {
+            let resolution = pioneer_skills::resolve_skills(pioneer_skills::SkillResolutionInput {
+                explicit_refs,
+                touched_paths: &[],
+                catalog: &catalog,
+                policy_set: &pioneer_skills::SkillPolicySet::default(),
+                validation_policy: pioneer_skills::SkillValidationPolicy::default(),
+                dependency_input: &pioneer_skills::DependencyCheckInput::baseline(),
+            });
+            crate::cli_runtime::skills::cli_runtime_turn_skill_bindings(&resolution.active)
+        };
+        assert!(
+            !resolve(&[])
+                .iter()
+                .any(|binding| binding.skill_id == apps.identity.skill_id)
+        );
+        let selected = resolve(&[pioneer_skills::SkillExplicitRef {
+            skill_id: apps.identity.skill_id.clone(),
+            label: None,
+        }]);
+        assert!(crate::message::apps::tools::selected(&selected));
     }
 
     #[test]
@@ -854,6 +960,7 @@ mod tests {
     #[test]
     fn bundled_manifest_drives_exact_stable_catalog_identity() {
         let expected = [
+            ("ApPs4mQ8xN3bV7kL9sT2w", "pioneer", "apps", "pioneer/apps"),
             (
                 "24ZiAJnkBQ3WtGYx7XGeh",
                 "pioneer",

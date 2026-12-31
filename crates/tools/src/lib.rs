@@ -44,7 +44,7 @@ pub use context::{
     ToolSuggestOutput, WriteStdinArgs, with_model_result_framing,
 };
 pub use domain::{
-    ARTIFACT_DOMAIN_TOOL_NAMES, BUILTIN_TOOL_DOMAIN_MAP, BuiltinToolDomain,
+    APPS_DOMAIN_TOOL_NAMES, ARTIFACT_DOMAIN_TOOL_NAMES, BUILTIN_TOOL_DOMAIN_MAP, BuiltinToolDomain,
     COMPUTER_USE_DOMAIN_TOOL_NAMES, MEMORY_DOMAIN_TOOL_NAMES, REQUEST_TOOLS_DOMAIN_VALUES,
     TASK_DOMAIN_TOOL_NAMES, TASK_IDENTITY_MODELS_LIST_TOOL, TASK_START_OPTIONS_TOOL,
     THREADS_DOMAIN_TOOL_NAMES, WORKFLOW_DOMAIN_TOOL_NAMES, WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
@@ -461,6 +461,19 @@ pub fn build_tools_with_environment_and_security_snapshot(
         if !extension_handler_names.contains(name) {
             return Err(BuildToolsError::MissingHandlerForTool(name.clone()));
         }
+    }
+
+    // Keep the opt-in Apps domain out of the provider schema in ordinary turns.
+    if !APPS_DOMAIN_TOOL_NAMES
+        .iter()
+        .any(|name| extension_tool_names.contains(*name))
+        && let Some(request) = configured_specs
+            .iter_mut()
+            .find(|spec| spec.spec.name == REQUEST_TOOLS_TOOL_NAME)
+        && let Some(domains) =
+            request.spec.parameters["properties"]["domains"]["items"]["enum"].as_array_mut()
+    {
+        domains.retain(|domain| domain != BuiltinToolDomain::Apps.as_str());
     }
 
     let visibility = ToolVisibilitySnapshot::new(

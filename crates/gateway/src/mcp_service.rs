@@ -3983,12 +3983,13 @@ impl TurnMcpValidatedExecution for McpService {
                     .is_launch_catalog(&validated.binding.raw_tool_name);
             let native_workflow = native_family
                 == Some(crate::turn_mcp::native_tools::NativeToolFamily::Workflows);
-            let native_shared = native_tasks || native_workflow
+            let native_apps = native_family == Some(crate::turn_mcp::native_tools::NativeToolFamily::Apps);
+            let native_shared = native_tasks || native_workflow || native_apps
                 || native_family == Some(crate::turn_mcp::native_tools::NativeToolFamily::Threads);
-            let native_stable_call = native_shared
+            let native_stable_call = native_shared && !native_apps
                 && native_family.is_some_and(|family| !family.is_thread_reader(&validated.binding.raw_tool_name));
             let bundles = if native_shared {
-                self.materialize_cli_task_tools(&validated).await?
+                self.materialize_cli_shared_tools(&validated).await?
             } else {
                 let annotations = serde_json::from_str::<pioneer_tools::McpDynamicToolAnnotations>(
                     validated.binding.annotations_json.as_str(),
@@ -4410,7 +4411,7 @@ impl McpService {
         Ok(result)
     }
 
-    async fn materialize_cli_task_tools(
+    async fn materialize_cli_shared_tools(
         &self,
         validated: &ValidatedTurnMcpInvocation,
     ) -> Result<Vec<pioneer_tools::ToolExtensionBundle>, TurnMcpInvocationError> {
@@ -4434,6 +4435,11 @@ impl McpService {
         let bundles = match crate::turn_mcp::native_tools::NativeToolFamily::from_server_id(
             &validated.binding.server_installation_id,
         ) {
+            Some(crate::turn_mcp::native_tools::NativeToolFamily::Apps) => processor
+                .cli_apps_tools(context)
+                .await
+                .into_iter()
+                .collect(),
             Some(family) if family.is_thread_reader(&validated.binding.raw_tool_name) => {
                 crate::turn_mcp::native_tools::materialize_thread_tools(processor, context)
             }
@@ -4461,7 +4467,7 @@ impl McpService {
         }) {
             return Err(TurnMcpInvocationError::new(
                 TurnMcpInvocationErrorCode::PermissionDenied,
-                "task tool is no longer permitted for this execution",
+                "native tool is no longer permitted for this execution",
             ));
         }
         Ok(bundles)

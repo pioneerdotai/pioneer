@@ -134,6 +134,25 @@ pub(crate) struct AppRuntime {
     workflow_jobs: tokio_util::task::TaskTracker,
 }
 impl AppRuntime {
+    /// Inspect the existing backend only. Setup and image pulls belong to
+    /// launch, and the status is unknown before backend initialization.
+    pub(super) async fn runtime_installed(&self) -> Option<bool> {
+        let backend = self.backend.get()?.clone();
+        tokio::task::spawn_blocking(move || provision::ready(&backend))
+            .await
+            .ok()
+    }
+
+    pub(super) async fn recovery_state(&self) -> &'static str {
+        if self.recovered.load(Ordering::Acquire) {
+            "recovered"
+        } else if self.bootstrap_failure.read().await.is_some() {
+            "failed"
+        } else {
+            "pending"
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::message) async fn seed_ready_for_app_test(
         &self,
@@ -1453,7 +1472,7 @@ impl MessageProcessor {
                 let grant = resources::grant(services, package.resources(), &bootstrap_root)
                     .await?;
                 let secret = credential.clone();
-                let host = serde_json::json!({"endpoint":format!("ws://host.microsandbox.internal:{port}/apps/host"),"credential":credential,"capabilities":["host.pty","host.render"]});
+                let host = serde_json::json!({"endpoint":format!("ws://host.microsandbox.internal:{port}/apps/host"),"credential":credential,"capabilities":super::HOST_CAPABILITIES});
                 let proxy_credential =
                     pioneer_protocol::AuthSecretString::new(hex::encode(rand::random::<[u8; 32]>()));
                 let bootstrap = serde_json::json!({"execution_id":execution_id,"host_api":host,"ui_base_path":"/","ui_proxy":{"credential":proxy_credential}});

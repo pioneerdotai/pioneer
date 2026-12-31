@@ -4531,6 +4531,13 @@ impl RuntimeDraftMaterialization {
 }
 
 impl ExecutionAuthorizationAdmission {
+    pub(crate) async fn initiating_principal(
+        &self,
+        store: &CrudStore,
+    ) -> Result<AuthenticatedSessionPrincipal> {
+        super::lease::collaboration_authority_principal(store, &self.initiating_principal_id).await
+    }
+
     pub(crate) fn permission_profile_cap(&self) -> &TurnPermissionProfileCap {
         &self.permission_profile_cap
     }

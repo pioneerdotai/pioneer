@@ -1,0 +1,697 @@
+//! Read-only access to the workspace Apps inventory for the selected system skill.
+//! The turn supplies the actor and workspace. No App MCP selection is involved.
+use super::MessageProcessor;
+use crate::{auth::AuthenticatedSessionPrincipal, authorization::ResourceAction};
+use anyhow::{Result, ensure};
+use async_trait::async_trait;
+use pioneer_agent::TurnToolContext;
+use pioneer_protocol::{AppItem, PackageKind, PrincipalKind, TurnSkillBinding};
+use pioneer_tools::{
+    APPS_DOMAIN_TOOL_NAMES, ConfiguredToolSpec, ExecutionClass, FunctionToolOutput, PayloadKind,
+    ToolError, ToolExtensionBundle, ToolHandler, ToolInvocation, ToolOutput, ToolPayload, ToolSpec,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub(crate) const SKILL_ID: &str = "ApPs4mQ8xN3bV7kL9sT2w";
+pub(crate) const SKILL_VERSION: &str = "1.0.0";
+const PAGE_SIZE: usize = 20;
+
+pub(crate) fn selected(bindings: &[TurnSkillBinding]) -> bool {
+    bindings.iter().any(|b| {
+        b.skill_id.as_str() == SKILL_ID
+            && b.skill_version.as_deref() == Some(SKILL_VERSION)
+            && b.skill_owner.as_deref() == Some("pioneer")
+            && b.skill_slug == "apps"
+            && b.source_kind == pioneer_skills::SkillSourceKind::System.as_db_value()
+            && b.resolved_reason
+                == pioneer_skills::SkillResolvedReason::ExplicitCapability.as_db_value()
+    })
+}
+
+pub(in crate::message) async fn agent_allowed(
+    binding: &crate::message::agent_action_tools::AgentActionRuntimeBinding,
+) -> bool {
+    let facts = binding.adapter.lock().await.persistence_facts();
+    let registry = crate::authorization::RoleDefinitionRegistry::new();
+    [
+        ResourceAction::SkillUse,
+        ResourceAction::SkillDiscover,
+        ResourceAction::McpDiscover,
+    ]
+    .into_iter()
+    .all(|action| {
+        registry.agent_policy_allows(&facts.agent_authorization_role_key, action)
+            && facts
+                .agent_authorization_allowed_actions
+                .iter()
+                .any(|granted| granted == action.safe_name())
+    })
+}
+
+pub(crate) fn specs() -> Vec<ConfiguredToolSpec> {
+    let id = json!({
+        "type": "string", "minLength": 1,
+        "description": "Exact installation id returned by apps_list."
+    });
+    let definitions = [
+        (
+            "apps_capabilities",
+            "Read this Gateway's App package limits, managed runtime targets, resources, Host API and permitted Apps reads. No installation required.",
+            json!({"topic":{"type":"string","description":"Optional bundled reference page to read.",
+                "enum":crate::system_skills::apps_reference_pages().map(|(name,_)|name).collect::<Vec<_>>()}}),
+            vec![],
+        ),
+        (
+            "apps_list",
+            "List Apps in the current workspace by installation id, including disabled Apps. Pass next_after as after until null. Names may repeat.",
+            json!({"after":{"type":"string","minLength":1}}),
+            vec![],
+        ),
+        (
+            "apps_get",
+            "Read one App's revision, visible components and diagnostics. Optional resource measurements require administrative visibility.",
+            json!({"app_id":id,"include_resource_usage":{"type":"boolean","default":false}}),
+            vec!["app_id"],
+        ),
+        (
+            "apps_runtime_info",
+            "Read the current App execution state and diagnostic code without starting it or fetching logs.",
+            json!({"app_id":id}),
+            vec!["app_id"],
+        ),
+    ];
+    definitions.into_iter().map(|(name, description, properties, required)| {
+        let schema = json!({
+            "type":"object", "properties":properties, "required":required, "additionalProperties":false
+        });
+        ConfiguredToolSpec::new(
+            ToolSpec::new(name, description, schema, PayloadKind::Function),
+            ExecutionClass::Shared,
+            pioneer_protocol::ToolOutputPolicySnapshot::for_tool_name(name),
+        )
+    }).collect()
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "tool", content = "arguments", deny_unknown_fields)]
+enum Read {
+    #[serde(rename = "apps_capabilities")]
+    Capabilities { topic: Option<String> },
+    #[serde(rename = "apps_list")]
+    List {
+        #[serde(default)]
+        after: Option<String>,
+    },
+    #[serde(rename = "apps_get")]
+    Get {
+        app_id: String,
+        #[serde(default)]
+        include_resource_usage: bool,
+    },
+    #[serde(rename = "apps_runtime_info")]
+    RuntimeInfo { app_id: String },
+}
+
+impl Read {
+    fn parse(name: &str, arguments: Value) -> Result<Self, ToolError> {
+        let invalid = || {
+            ToolError::invalid_arguments(
+                "Invalid Apps arguments. Use the selected tool's schema and exact installation id.",
+            )
+        };
+        if !arguments.is_object()
+            || arguments.get("after").is_some_and(Value::is_null)
+            || arguments.get("topic").is_some_and(|value| {
+                !crate::system_skills::apps_reference_pages()
+                    .any(|(name, _)| Some(name) == value.as_str())
+            })
+        {
+            return Err(invalid());
+        }
+        let read: Self = serde_json::from_value(json!({"tool":name,"arguments":arguments}))
+            .map_err(|_| invalid())?;
+        let id = match &read {
+            Self::Capabilities { .. } => None,
+            Self::List { after } => after.as_ref(),
+            Self::Get { app_id, .. } | Self::RuntimeInfo { app_id } => Some(app_id),
+        };
+        if id.is_some_and(|id| id.trim().is_empty() || id.trim() != id) {
+            return Err(invalid());
+        }
+        Ok(read)
+    }
+}
+
+struct Access {
+    principal: AuthenticatedSessionPrincipal,
+    operations: Vec<&'static str>,
+}
+
+impl MessageProcessor {
+    async fn apps_access(&self, context: &TurnToolContext) -> Result<Access> {
+        if let Some(binding) = self.agent_action_binding(&context.turn_id).await {
+            ensure!(agent_allowed(&binding).await, "apps.unavailable");
+        }
+        let auth = self
+            .revalidate_tool_execution_authorization(
+                &context.workspace_id,
+                &context.thread_id,
+                &context.turn_id,
+                None,
+                ResourceAction::SkillUse,
+            )
+            .await?;
+        crate::authorization::record_tool_decision(
+            ResourceAction::SkillUse,
+            "workspace_apps",
+            auth.authorization()?.decision(),
+        );
+        let principal = auth.initiating_principal(&self.crud_store).await?;
+        self.admit_package_discovery(&principal, &context.workspace_id)
+            .await?;
+        let policy = &auth.effective_permission_profile().effective_policy;
+        let operations = APPS_DOMAIN_TOOL_NAMES
+            .iter()
+            .copied()
+            .filter(|name| pioneer_tools::policy_denies_tool_name(policy, name).is_none())
+            .collect();
+        Ok(Access {
+            principal,
+            operations,
+        })
+    }
+
+    pub(crate) async fn apps_tools(
+        self: &Arc<Self>,
+        context: TurnToolContext,
+    ) -> Option<ToolExtensionBundle> {
+        let access = self.apps_access(&context).await.ok()?;
+        self.apps_bundle(context, access.operations)
+    }
+
+    /// A resumed external turn may have a narrower frozen tool catalog.
+    /// Report only the intersection with that catalog to the caller.
+    pub(crate) async fn cli_apps_tools(
+        self: &Arc<Self>,
+        context: TurnToolContext,
+    ) -> Option<ToolExtensionBundle> {
+        let mut access = self.apps_access(&context).await.ok()?;
+        let bindings = self
+            .crud_store
+            .list_turn_mcp_bindings(&context.turn_id)
+            .await
+            .ok()?;
+        let family = crate::turn_mcp::native_tools::NativeToolFamily::Apps;
+        access.operations.retain(|name| {
+            bindings.iter().any(|binding| {
+                binding.server_installation_id == family.server_id()
+                    && binding.server_name == family.server_name()
+                    && binding.raw_tool_name == *name
+                    && binding.canonical_callable_name == *name
+            })
+        });
+        self.apps_bundle(context, access.operations)
+    }
+
+    fn apps_bundle(
+        self: &Arc<Self>,
+        context: TurnToolContext,
+        operations: Vec<&'static str>,
+    ) -> Option<ToolExtensionBundle> {
+        let specs = specs()
+            .into_iter()
+            .filter(|spec| operations.contains(&spec.spec.name.as_str()))
+            .collect::<Vec<_>>();
+        let handler: Arc<dyn ToolHandler> = Arc::new(AppsHandler {
+            processor: self.clone(),
+            context,
+            bound: operations,
+        });
+        let handlers = specs
+            .iter()
+            .map(|spec| (spec.spec.name.clone(), handler.clone()))
+            .collect();
+        (!specs.is_empty()).then_some(ToolExtensionBundle { specs, handlers })
+    }
+
+    async fn apps_capabilities(&self, access: &Access, topic: Option<String>) -> Value {
+        let target = super::architecture().ok();
+        let delivery = self
+            .package_delivery_context()
+            .for_package(PackageKind::App);
+        let limits = delivery.limits_for_package(PackageKind::App);
+        let recovery = if target.is_some() {
+            self.app_runtime.recovery_state().await
+        } else {
+            "unsupported"
+        };
+        let endpoint_configured = self
+            .gateway_listen_addr
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some();
+        use pioneer_protocol::{
+            AppsCapabilities, AppsDevelopment, AppsHostApi, AppsManagedRuntime, AppsPackageLimits,
+        };
+        json!(AppsCapabilities {
+            gateway_version: env!("CARGO_PKG_VERSION").into(),
+            skill_version: SKILL_VERSION.into(),
+            reference: "references/v1/index.md".into(),
+            topics: crate::system_skills::apps_reference_pages()
+                .map(|(name, _)| name.to_owned())
+                .collect(),
+            guide: crate::system_skills::apps_reference_pages()
+                .find(|(name, _)| Some(*name) == topic.as_deref())
+                .map(|(name, body)| pioneer_protocol::AppsReferencePage {
+                    topic: name.into(),
+                    markdown: body.into(),
+                }),
+            operations: access.operations.iter().map(|s| (*s).to_owned()).collect(),
+            managed_runtime: AppsManagedRuntime {
+                supported: target.is_some(),
+                installed: if target.is_some() {
+                    self.app_runtime.runtime_installed().await
+                } else {
+                    Some(false)
+                },
+                target: target.map(str::to_owned),
+                recovery: recovery.into(),
+                environments: environments(target)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                diagnostic: target
+                    .is_none()
+                    .then(|| pioneer_protocol::APPS_UNSUPPORTED_HOST_PLATFORM.into()),
+            },
+            resources: self.app_resources.capabilities().await,
+            host_api: AppsHostApi {
+                endpoint_configured,
+                capabilities: super::HOST_CAPABILITIES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            },
+            development: AppsDevelopment {
+                local_dev_app: endpoint_configured
+                    && access.principal.kind == PrincipalKind::Superuser,
+                requires_gateway_loopback: true,
+            },
+            package_limits: AppsPackageLimits {
+                archive_bytes: delivery.max_upload_compressed_bytes,
+                expanded_bytes: limits.expanded_bytes,
+                entry_bytes: limits.entry_bytes,
+                entries: limits.entries,
+                depth: limits.depth,
+                components: limits.components,
+                upload_chunk_bytes: delivery.upload_max_chunk_size_bytes,
+            },
+        })
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn environments(target: Option<&str>) -> Vec<&'static str> {
+    use pioneer_apps::runtime::Environment;
+    [
+        Environment::Node,
+        Environment::Python,
+        Environment::Native,
+        Environment::Wasm,
+    ]
+    .into_iter()
+    .filter(|&env| target.is_some() && super::provision::image(env).is_ok())
+    .map(Environment::name)
+    .collect()
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn environments(_: Option<&str>) -> Vec<&'static str> {
+    Vec::new()
+}
+
+// Project only the inventory already filtered by the package service. Raw
+// component diagnostics, image references, URLs and source metadata stay local.
+fn summary(app: &AppItem) -> Value {
+    json!({"id":app.id,"slug":app.slug,"name":app.name,"version":app.version,
+        "description":app.description,
+        "enabled":app.enabled,"revision":app.revision,"state":app.state,"status":app.status,
+        "runtime_status":app.runtime_status,
+        "components":app.components.iter().map(|c| json!({
+            "kind":c.kind, "member_key":c.member_key, "status":c.status,
+            "runtime_status":c.runtime_status, "skill_id":c.skill_id,
+            "mcp_installation_id":c.mcp_installation_id
+        })).collect::<Vec<_>>()})
+}
+
+pub(in crate::message) fn details(app: AppItem, origin: &str, measure: bool) -> Value {
+    let mut result = summary(&app);
+    let metadata = &app.metadata;
+    result["origin"] = json!(origin);
+    result["metadata"] = json!({
+        "display_name":metadata.display_name, "developer_name":metadata.developer_name,
+        "short_description":metadata.short_description, "description":metadata.description,
+        "long_description":metadata.long_description, "category":metadata.category,
+        "keywords":metadata.keywords, "license":metadata.license,
+        "app":metadata.app.as_ref().map(|a| json!({
+            "has_ui":a.has_ui, "categories":a.categories,
+            "default_locale":a.default_locale, "localizations":a.localizations,
+            "registry_managed":a.registry_managed
+        }))
+    });
+    for (i, component) in app.components.iter().enumerate() {
+        if let Some(code) = &component.diagnostic {
+            result["components"][i]["diagnostic"] = notice(code);
+        }
+    }
+    result["diagnostics"] = json!(
+        app.diagnostics
+            .iter()
+            .map(|d| notice(&d.code))
+            .collect::<Vec<_>>()
+    );
+    result["auto_unload"] = json!(app.auto_unload);
+    result["allow_implicit_invocation"] = json!(app.allow_implicit_invocation);
+    if measure {
+        result["resource_usage"] = json!(app.resource_usage);
+    }
+    result
+}
+
+fn page(apps: Vec<AppItem>, mut more: bool) -> Value {
+    // Leave room for the envelope and the serialized text copy in CLI results.
+    let mut remaining = pioneer_protocol::TOOL_RESPONSE_MAX_BYTES / 3;
+    let mut items = Vec::new();
+    let mut last = None;
+    for app in &apps {
+        let item = summary(app);
+        let bytes = item.to_string().len();
+        if bytes > remaining && !items.is_empty() {
+            more = true;
+            break;
+        }
+        remaining = remaining.saturating_sub(bytes);
+        items.push(item);
+        last = Some(&app.id);
+    }
+    json!({"apps":items, "next_after":last.filter(|_| more)})
+}
+
+// A failure can contain local paths, command lines or backend output.
+// Even for administrators only repeat recognized codes and fixed explanations.
+fn notice(raw: &str) -> Value {
+    let code = raw.split_once(':').map_or(raw, |(code, _)| code);
+    let message = match code {
+        "components_unavailable" => "Some components are unavailable.",
+        "registry_cleanup_pending" => "The release is active. Retired resources await cleanup.",
+        "app_package_unavailable" | "apps.package_changed" | "fresh_package_required" => {
+            "Installed files could not be verified. A fresh package may be required."
+        }
+        "operation_interrupted" | "reapply_native_change" => {
+            "The package operation was interrupted."
+        }
+        "app_rollback_then_remove" => "Rollback is pending before removal.",
+        "app_rollback_pending" => "The previous release has not yet been restored.",
+        "app_update_failure" => "The release update failed.",
+        "app_recovery_failure" => "Recovery of the previous release failed.",
+        "app_previous_version" => "The previous version is recorded in the update history.",
+        "app_target_version" => "The target version is recorded in the update history.",
+        "apps.state_unavailable" => "The Gateway could not read the current App state.",
+        "apps.execution_unavailable" => "No active execution is available.",
+        "apps.invalid_execution_root" | "apps.invalid_path" => "An App runtime path was rejected.",
+        "app_update_pending" => "An update is pending.",
+        "app_in_use" => "Agent work is still running.",
+        "apps.storage_recovering" => "Storage recovery is in progress.",
+        "apps.disk_capacity" => "There is insufficient disk space.",
+        "apps.disk_capacity_unknown" => "Free disk space could not be determined.",
+        "apps.startup_timeout" => "The App did not become ready before the startup deadline.",
+        "apps.execution_failed" => "The App process failed.",
+        "apps.crash_budget_exhausted" => "The App exceeded its restart limit.",
+        "apps.execution_bootstrap_recovery_failed" => "Runtime recovery failed.",
+        "apps.runtime_cleanup_not_confirmed" => "Previous runtime cleanup could not be confirmed.",
+        "apps.waiting_for_memory" => "Waiting for host memory.",
+        "apps.waiting_for_launch" => "Waiting for a runtime launch slot.",
+        "apps.unsupported_host_platform" => "This Gateway host cannot run managed Apps.",
+        "apps.virtualization_unavailable" => "Host virtualization is unavailable.",
+        "apps.runtime_missing" | "apps.runtime_unavailable" | "apps.runtime_probe_failed" => {
+            "The required runtime could not be reached."
+        }
+        "apps.gateway_endpoint_unavailable" => "The App cannot reach the Gateway endpoint.",
+        "apps.dev_component_failed" => "A development component failed.",
+        "apps.dev_watch_failed" => "The development file watcher failed.",
+        "apps.dev_server_unavailable" => "The development server is unavailable.",
+        "apps.bundled_postgres_required" => "The requested database requires bundled PostgreSQL.",
+        "apps.connection_capacity" => "Database connection capacity is exhausted.",
+        "apps.kividb_lua_required" => "The requested operation needs KiviDB Lua support.",
+        "apps.kividb_unavailable" | "apps.kividb_start_failed" => "KiviDB is unavailable.",
+        "apps.resources_unavailable" => "Managed resources are unavailable.",
+        "apps.invalid_manifest" => "The App manifest is invalid.",
+        "apps.cancelled" => "The operation was cancelled.",
+        _ => {
+            return json!({"code":"apps.diagnostic_unavailable","message":"Additional details are unavailable through Apps discovery."});
+        }
+    };
+    json!({"code":code,"message":message})
+}
+
+struct AppsHandler {
+    processor: Arc<MessageProcessor>,
+    context: TurnToolContext,
+    bound: Vec<&'static str>,
+}
+
+impl AppsHandler {
+    async fn read(&self, name: &str, read: Read) -> Result<Value> {
+        let processor = &self.processor;
+        let context = &self.context;
+        let workspace = &context.workspace_id;
+        // Native materialization precedes persistence. Every invocation, including
+        // a restored CLI binding, must match the authoritative, current projection.
+        let bindings = processor
+            .revalidated_turn_skill_bindings(&context.thread_id, &context.turn_id)
+            .await?;
+        ensure!(selected(&bindings), "apps.unavailable");
+        let mut access = processor.apps_access(context).await?;
+        access.operations.retain(|op| self.bound.contains(op));
+        ensure!(access.operations.contains(&name), "apps.unavailable");
+        Ok(match read {
+            Read::Capabilities { topic } => processor.apps_capabilities(&access, topic).await,
+            Read::List { after } => {
+                let mut parents = processor
+                    .crud_store
+                    .list_package_installations_page(
+                        workspace,
+                        PackageKind::App,
+                        after.as_deref(),
+                        (PAGE_SIZE + 1) as u64,
+                    )
+                    .await?;
+                let more = parents.len() > PAGE_SIZE;
+                parents.truncate(PAGE_SIZE);
+                let list = processor
+                    .package_list_for(&access.principal, parents)
+                    .await?;
+                page(
+                    list.plugins
+                        .into_iter()
+                        .map(AppItem::from_package)
+                        .collect(),
+                    more,
+                )
+            }
+            Read::Get {
+                app_id,
+                include_resource_usage,
+            } => {
+                let (item, origin) = processor
+                    .package_details_for(
+                        &access.principal,
+                        workspace,
+                        PackageKind::App,
+                        &app_id,
+                        include_resource_usage,
+                    )
+                    .await?;
+                details(AppItem::from_package(item), origin, include_resource_usage)
+            }
+            Read::RuntimeInfo { app_id } => {
+                let info = processor
+                    .app_runtime_info_for(workspace, &app_id, false)
+                    .await?;
+                json!({"app_id":app_id,"state":info.state,"execution_id":info.execution_id,
+                    "diagnostic":info.diagnostic.as_deref().map(notice)})
+            }
+        })
+    }
+}
+
+#[async_trait]
+impl ToolHandler for AppsHandler {
+    async fn handle(
+        &self,
+        invocation: ToolInvocation,
+        _: pioneer_tools::ToolEventTrace,
+    ) -> Result<Box<dyn ToolOutput>, ToolError> {
+        let name = &invocation.tool_name;
+        let ToolPayload::Function { arguments } = invocation.payload else {
+            return Err(ToolError::invalid_arguments("expected function arguments"));
+        };
+        // Only canonical operation names and bounded outcomes enter the audit.
+        // Never record arguments, returned metadata or internal error chains.
+        let operation = APPS_DOMAIN_TOOL_NAMES
+            .iter()
+            .copied()
+            .find(|op| *op == name.as_str())
+            .ok_or_else(|| ToolError::NotFound("Unknown Apps operation".into()))?;
+        let read = Read::parse(name, arguments).inspect_err(|_| {
+            tracing::info!(target:"pioneer::authorization", operation, outcome="invalid_arguments", "Apps read");
+        })?;
+        let value = self.read(name, read).await.map_err(|error| {
+            tracing::info!(target:"pioneer::authorization", operation, outcome="unavailable", "Apps read");
+            match error.to_string().as_str() {
+                "plugins.inventory_failed" | "packages.stale" => ToolError::execution_failed("App inventory changed or could not be loaded. Refresh the list and retry."),
+                _ => ToolError::NotFound("Apps operation or installation unavailable".into()),
+            }
+        })?;
+        tracing::info!(target:"pioneer::authorization", operation, outcome="success", "Apps read");
+        let text = serde_json::to_string(&value)
+            .map_err(|_| ToolError::execution_failed("Apps response encoding failed"))?;
+        Ok(Box::new(FunctionToolOutput::with_payload(
+            text, true, value,
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_explicit_bundled_skill_selects_apps() {
+        let mut binding = TurnSkillBinding {
+            skill_id: pioneer_protocol::SkillId::new(SKILL_ID).unwrap(),
+            skill_owner: Some("pioneer".into()),
+            skill_slug: "apps".into(),
+            skill_version: Some("1.0.0".into()),
+            fingerprint: "bound".into(),
+            source_kind: "system".into(),
+            resolved_reason: "explicit_composer_capability".into(),
+        };
+        assert!(!selected(&[]));
+        assert!(selected(std::slice::from_ref(&binding)));
+        binding.skill_version = Some("0.9.0".into());
+        assert!(!selected(std::slice::from_ref(&binding)));
+        binding.skill_version = Some(SKILL_VERSION.into());
+        binding.resolved_reason = "implicit".into();
+        assert!(!selected(std::slice::from_ref(&binding)));
+        binding.resolved_reason = "explicit_composer_capability".into();
+        binding.source_kind = "user".into();
+        assert!(!selected(std::slice::from_ref(&binding)));
+        binding.source_kind = "system".into();
+        binding.skill_id = pioneer_protocol::SkillId::new("A".repeat(21)).unwrap();
+        assert!(!selected(&[binding]));
+    }
+
+    #[test]
+    fn apps_have_exactly_four_strict_workspace_bound_reads() {
+        let definitions = specs();
+        assert_eq!(
+            definitions
+                .iter()
+                .map(|d| d.spec.name.as_str())
+                .collect::<Vec<_>>(),
+            APPS_DOMAIN_TOOL_NAMES
+        );
+        for spec in definitions {
+            let name = &spec.spec.name;
+            assert_eq!(spec.spec.parameters["additionalProperties"], false);
+            let mut args = match name.as_str() {
+                "apps_capabilities" | "apps_list" => json!({}),
+                "apps_get" | "apps_runtime_info" => json!({"app_id":"id"}),
+                _ => panic!("unexpected Apps operation"),
+            };
+            assert!(Read::parse(name, args.clone()).is_ok());
+            args["workspace_id"] = json!("foreign");
+            assert!(Read::parse(name, args).is_err());
+        }
+        assert!(Read::parse("apps_capabilities", json!({"topic":"manifest"})).is_ok());
+        for bad in [
+            json!(null),
+            json!("../../config"),
+            json!("SKILL.md"),
+            json!(""),
+        ] {
+            assert!(Read::parse("apps_capabilities", json!({"topic":bad})).is_err());
+        }
+        assert!(Read::parse("apps_install", json!({})).is_err());
+        assert!(Read::parse("apps_runtime_info", json!({"app_id":"id", "logs":true})).is_err());
+        assert!(Read::parse("apps_get", json!({"app_id":" "})).is_err());
+        assert!(
+            Read::parse(
+                "apps_get",
+                json!({"app_id":"id","include_resource_usage":true})
+            )
+            .is_ok()
+        );
+        assert!(Read::parse("apps_list", json!({"after":null})).is_err());
+        assert!(Read::parse("apps_capabilities", json!([])).is_err());
+    }
+
+    #[test]
+    fn inventory_pages_keep_distinct_installations_with_identical_names() {
+        let mut apps = (0..=PAGE_SIZE)
+            .map(|i| AppItem {
+                id: format!("{i:03}"),
+                name: "Example".into(),
+                slug: format!("example-{i}"),
+                version: Some("1.0.0".into()),
+                description: None,
+                metadata: Default::default(),
+                enabled: i != 0,
+                allow_implicit_invocation: false,
+                auto_unload: None,
+                resource_usage: None,
+                state: "installed".into(),
+                revision: 1,
+                status: "installed".into(),
+                runtime_status: None,
+                components: Vec::new(),
+                diagnostics: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let rest = apps.split_off(PAGE_SIZE);
+        let first = page(apps, true);
+        assert_eq!(first["apps"].as_array().unwrap().len(), PAGE_SIZE);
+        assert_eq!(first["apps"][0]["enabled"], false);
+        assert_eq!(first["apps"][0]["id"], "000");
+        assert_eq!(first["next_after"], format!("{:03}", PAGE_SIZE - 1));
+        let second = page(rest, false);
+        assert_eq!(second["apps"][0]["id"], format!("{PAGE_SIZE:03}"));
+        assert!(second["next_after"].is_null());
+        assert_eq!(
+            page(Vec::new(), false),
+            json!({"apps":[],"next_after":null})
+        );
+    }
+
+    #[test]
+    fn unsupported_host_and_private_runtime_errors_are_bounded() {
+        assert!(environments(None).is_empty());
+        assert_eq!(
+            notice("apps.startup_timeout")["code"],
+            "apps.startup_timeout"
+        );
+        let dev = notice("apps.dev_component_failed: /private/credentials");
+        assert_eq!(dev["code"], "apps.dev_component_failed");
+        assert!(!dev.to_string().contains("private"));
+        for private in [
+            "apps.failed: /private/path",
+            "host error",
+            "apps.invalid\ncredential",
+        ] {
+            assert_eq!(notice(private)["code"], "apps.diagnostic_unavailable");
+        }
+    }
+}

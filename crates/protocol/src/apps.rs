@@ -11,6 +11,95 @@ use crate::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Workspace-scoped discovery contract. The caller supplies no host or identity.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsCapabilities {
+    pub gateway_version: String,
+    pub skill_version: String,
+    pub reference: String,
+    pub topics: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide: Option<AppsReferencePage>,
+    pub operations: Vec<String>,
+    pub managed_runtime: AppsManagedRuntime,
+    pub resources: AppsManagedResources,
+    pub host_api: AppsHostApi,
+    pub development: AppsDevelopment,
+    pub package_limits: AppsPackageLimits,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsReferencePage {
+    pub topic: String,
+    pub markdown: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsManagedRuntime {
+    pub supported: bool,
+    pub installed: Option<bool>,
+    pub target: Option<String>,
+    pub recovery: String,
+    pub environments: Vec<String>,
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsHostApi {
+    pub endpoint_configured: bool,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsDevelopment {
+    pub local_dev_app: bool,
+    pub requires_gateway_loopback: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsPackageLimits {
+    pub archive_bytes: usize,
+    pub expanded_bytes: usize,
+    pub entry_bytes: usize,
+    pub entries: usize,
+    pub depth: usize,
+    pub components: usize,
+    pub upload_chunk_bytes: usize,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsManagedResources {
+    pub postgres: AppsPostgres,
+    pub kividb: AppsKiviDb,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsPostgres {
+    pub configured: bool,
+    pub state: AppServiceState,
+    pub extensions: Vec<String>,
+    pub supported_extensions: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsKiviDb {
+    pub configured: bool,
+    pub state: AppServiceState,
+    pub lua_opt_in: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppServiceState {
+    #[default]
+    NotConfigured,
+    Ready,
+    OnDemand,
+    Unavailable,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AppsSourceParams {

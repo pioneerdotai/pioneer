@@ -51,6 +51,7 @@ impl pioneer_agent::TurnToolProvider for TurnTools {
     async fn materialize_turn_tools(
         &self,
         _: pioneer_agent::TurnToolContext,
+        _: &[pioneer_protocol::TurnSkillBinding],
     ) -> Result<pioneer_agent::TurnToolMaterialization, String> {
         let mut policy = pioneer_tools::dynamic_unknown_output_policy();
         policy.llm = pioneer_protocol::LlmOutputPolicy::Full { max_bytes: 2_048 };
