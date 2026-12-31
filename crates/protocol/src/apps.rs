@@ -26,6 +26,7 @@ pub struct AppsCapabilities {
     pub resources: AppsManagedResources,
     pub host_api: AppsHostApi,
     pub development: AppsDevelopment,
+    pub projects: AppProjectCapabilities,
     pub package_limits: AppsPackageLimits,
 }
 
@@ -707,4 +708,16 @@ pub struct AppResourceUsage {
     pub postgres_bytes: Option<i64>,
     pub postgres_connections: Option<i64>,
     pub kividb_bytes: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppProjectCapabilities {
+    pub operations: Vec<String>,
+    pub access_modes: Vec<String>,
+    pub sources: Vec<String>,
+    pub max_files: usize,
+    pub max_file_bytes: usize,
+    pub storage: String,
+    pub max_open_copies: u64,
+    pub diagnostic: Option<String>,
 }

@@ -1,5 +1,7 @@
-//! Read-only access to the workspace Apps inventory for the selected system skill.
+//! Workspace Apps inventory and source projects for the explicitly selected skill.
 //! The turn supplies the actor and workspace. No App MCP selection is involved.
+mod projects;
+mod sources;
 use super::MessageProcessor;
 use crate::{auth::AuthenticatedSessionPrincipal, authorization::ResourceAction};
 use anyhow::{Result, ensure};
@@ -15,7 +17,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) const SKILL_ID: &str = "ApPs4mQ8xN3bV7kL9sT2w";
-pub(crate) const SKILL_VERSION: &str = "1.0.0";
+pub(crate) const SKILL_VERSION: &str = "1.1.0";
 const PAGE_SIZE: usize = 20;
 
 pub(crate) fn selected(bindings: &[TurnSkillBinding]) -> bool {
@@ -58,7 +60,7 @@ pub(crate) fn specs() -> Vec<ConfiguredToolSpec> {
     let definitions = [
         (
             "apps_capabilities",
-            "Read this Gateway's App package limits, managed runtime targets, resources, Host API and permitted Apps reads. No installation required.",
+            "Read this Gateway's App package limits, managed runtime targets, resources, Host API, project access and permitted operations. No installation required.",
             json!({"topic":{"type":"string","description":"Optional bundled reference page to read.",
                 "enum":crate::system_skills::apps_reference_pages().map(|(name,_)|name).collect::<Vec<_>>()}}),
             vec![],
@@ -91,12 +93,14 @@ pub(crate) fn specs() -> Vec<ConfiguredToolSpec> {
             ExecutionClass::Shared,
             pioneer_protocol::ToolOutputPolicySnapshot::for_tool_name(name),
         )
-    }).collect()
+    }).chain(projects::specs()).collect()
 }
 
 #[derive(Deserialize, Debug)]
 #[serde(tag = "tool", content = "arguments", deny_unknown_fields)]
-enum Read {
+enum Operation {
+    #[serde(skip)]
+    Project(projects::Request),
     #[serde(rename = "apps_capabilities")]
     Capabilities { topic: Option<String> },
     #[serde(rename = "apps_list")]
@@ -114,8 +118,11 @@ enum Read {
     RuntimeInfo { app_id: String },
 }
 
-impl Read {
+impl Operation {
     fn parse(name: &str, arguments: Value) -> Result<Self, ToolError> {
+        if name.starts_with("apps_project") {
+            return projects::Request::parse(name, arguments).map(Self::Project);
+        }
         let invalid = || {
             ToolError::invalid_arguments(
                 "Invalid Apps arguments. Use the selected tool's schema and exact installation id.",
@@ -133,7 +140,7 @@ impl Read {
         let read: Self = serde_json::from_value(json!({"tool":name,"arguments":arguments}))
             .map_err(|_| invalid())?;
         let id = match &read {
-            Self::Capabilities { .. } => None,
+            Self::Capabilities { .. } | Self::Project(_) => None,
             Self::List { after } => after.as_ref(),
             Self::Get { app_id, .. } | Self::RuntimeInfo { app_id } => Some(app_id),
         };
@@ -145,6 +152,7 @@ impl Read {
 }
 
 struct Access {
+    local: bool,
     principal: AuthenticatedSessionPrincipal,
     operations: Vec<&'static str>,
 }
@@ -172,12 +180,34 @@ impl MessageProcessor {
         self.admit_package_discovery(&principal, &context.workspace_id)
             .await?;
         let policy = &auth.effective_permission_profile().effective_policy;
+        let local = cfg!(unix)
+            && principal.kind == PrincipalKind::Superuser
+            && auth.principal()?.principal_id == principal.principal_id
+            && auth.effective_permission_profile().mode
+                == pioneer_protocol::TurnPermissionMode::FullAccess
+            && policy.shell_command == pioneer_protocol::PermissionBehavior::Allow
+            && policy.file_write == pioneer_protocol::PermissionBehavior::Allow
+            && policy.file_read == pioneer_protocol::PermissionBehavior::Allow
+            && ["read_file", "apply_patch", "exec_command"]
+                .into_iter()
+                .all(|name| pioneer_tools::policy_denies_tool_name(policy, name).is_none())
+            && !policy.allowed_paths_restricted
+            && policy.allowed_paths.is_empty()
+            && self
+                .crud_store
+                .get_turn_execution_security_snapshot(&context.turn_id)
+                .await?
+                .is_some_and(|r| {
+                    r.snapshot.sandbox.filesystem.kind
+                        == pioneer_protocol::TurnFilesystemSandboxKind::Unrestricted
+                });
         let operations = APPS_DOMAIN_TOOL_NAMES
             .iter()
             .copied()
             .filter(|name| pioneer_tools::policy_denies_tool_name(policy, name).is_none())
             .collect();
         Ok(Access {
+            local,
             principal,
             operations,
         })
@@ -294,6 +324,7 @@ impl MessageProcessor {
                     .map(|s| (*s).to_owned())
                     .collect(),
             },
+            projects: projects::capabilities(access),
             development: AppsDevelopment {
                 local_dev_app: endpoint_configured
                     && access.principal.kind == PrincipalKind::Superuser,
@@ -463,10 +494,9 @@ struct AppsHandler {
 }
 
 impl AppsHandler {
-    async fn read(&self, name: &str, read: Read) -> Result<Value> {
+    async fn authorize(&self, name: &str) -> Result<Access> {
         let processor = &self.processor;
         let context = &self.context;
-        let workspace = &context.workspace_id;
         // Native materialization precedes persistence. Every invocation, including
         // a restored CLI binding, must match the authoritative, current projection.
         let bindings = processor
@@ -476,9 +506,19 @@ impl AppsHandler {
         let mut access = processor.apps_access(context).await?;
         access.operations.retain(|op| self.bound.contains(op));
         ensure!(access.operations.contains(&name), "apps.unavailable");
-        Ok(match read {
-            Read::Capabilities { topic } => processor.apps_capabilities(&access, topic).await,
-            Read::List { after } => {
+        Ok(access)
+    }
+
+    async fn execute(&self, name: &str, request: Operation) -> Result<Value> {
+        let processor = &self.processor;
+        let workspace = &self.context.workspace_id;
+        let access = self.authorize(name).await?;
+        Ok(match request {
+            Operation::Project(request) => {
+                return Box::pin(projects::run(self, name, access, request)).await;
+            }
+            Operation::Capabilities { topic } => processor.apps_capabilities(&access, topic).await,
+            Operation::List { after } => {
                 let mut parents = processor
                     .crud_store
                     .list_package_installations_page(
@@ -501,7 +541,7 @@ impl AppsHandler {
                     more,
                 )
             }
-            Read::Get {
+            Operation::Get {
                 app_id,
                 include_resource_usage,
             } => {
@@ -516,7 +556,7 @@ impl AppsHandler {
                     .await?;
                 details(AppItem::from_package(item), origin, include_resource_usage)
             }
-            Read::RuntimeInfo { app_id } => {
+            Operation::RuntimeInfo { app_id } => {
                 let info = processor
                     .app_runtime_info_for(workspace, &app_id, false)
                     .await?;
@@ -545,17 +585,23 @@ impl ToolHandler for AppsHandler {
             .copied()
             .find(|op| *op == name.as_str())
             .ok_or_else(|| ToolError::NotFound("Unknown Apps operation".into()))?;
-        let read = Read::parse(name, arguments).inspect_err(|_| {
-            tracing::info!(target:"pioneer::authorization", operation, outcome="invalid_arguments", "Apps read");
+        let read = Operation::parse(name, arguments).inspect_err(|_| {
+            tracing::info!(target:"pioneer::authorization", operation, outcome="invalid_arguments", "Apps operation");
         })?;
-        let value = self.read(name, read).await.map_err(|error| {
-            tracing::info!(target:"pioneer::authorization", operation, outcome="unavailable", "Apps read");
+        let value = self.execute(name, read).await.map_err(|error| {
+            tracing::info!(target:"pioneer::authorization", operation, outcome="unavailable", "Apps operation");
             match error.to_string().as_str() {
                 "plugins.inventory_failed" | "packages.stale" => ToolError::execution_failed("App inventory changed or could not be loaded. Refresh the list and retry."),
+                code if projects::diagnostic(code).is_some()=> ToolError::execution_failed(format!("{code}: {}",projects::diagnostic(code).unwrap())),
                 _ => ToolError::NotFound("Apps operation or installation unavailable".into()),
             }
         })?;
-        tracing::info!(target:"pioneer::authorization", operation, outcome="success", "Apps read");
+        let outcome = if value.get("code").and_then(Value::as_str) == Some("apps.head_conflict") {
+            "conflict"
+        } else {
+            "success"
+        };
+        tracing::info!(target:"pioneer::authorization", operation, outcome, "Apps operation");
         let text = serde_json::to_string(&value)
             .map_err(|_| ToolError::execution_failed("Apps response encoding failed"))?;
         Ok(Box::new(FunctionToolOutput::with_payload(
@@ -574,7 +620,7 @@ mod tests {
             skill_id: pioneer_protocol::SkillId::new(SKILL_ID).unwrap(),
             skill_owner: Some("pioneer".into()),
             skill_slug: "apps".into(),
-            skill_version: Some("1.0.0".into()),
+            skill_version: Some(SKILL_VERSION.into()),
             fingerprint: "bound".into(),
             source_kind: "system".into(),
             resolved_reason: "explicit_composer_capability".into(),
@@ -595,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn apps_have_exactly_four_strict_workspace_bound_reads() {
+    fn apps_have_strict_workspace_bound_operations() {
         let definitions = specs();
         assert_eq!(
             definitions
@@ -610,33 +656,35 @@ mod tests {
             let mut args = match name.as_str() {
                 "apps_capabilities" | "apps_list" => json!({}),
                 "apps_get" | "apps_runtime_info" => json!({"app_id":"id"}),
-                _ => panic!("unexpected Apps operation"),
+                _ => projects::sample(name),
             };
-            assert!(Read::parse(name, args.clone()).is_ok());
+            assert!(Operation::parse(name, args.clone()).is_ok());
             args["workspace_id"] = json!("foreign");
-            assert!(Read::parse(name, args).is_err());
+            assert!(Operation::parse(name, args).is_err());
         }
-        assert!(Read::parse("apps_capabilities", json!({"topic":"manifest"})).is_ok());
+        assert!(Operation::parse("apps_capabilities", json!({"topic":"manifest"})).is_ok());
         for bad in [
             json!(null),
             json!("../../config"),
             json!("SKILL.md"),
             json!(""),
         ] {
-            assert!(Read::parse("apps_capabilities", json!({"topic":bad})).is_err());
+            assert!(Operation::parse("apps_capabilities", json!({"topic":bad})).is_err());
         }
-        assert!(Read::parse("apps_install", json!({})).is_err());
-        assert!(Read::parse("apps_runtime_info", json!({"app_id":"id", "logs":true})).is_err());
-        assert!(Read::parse("apps_get", json!({"app_id":" "})).is_err());
+        assert!(Operation::parse("apps_install", json!({})).is_err());
         assert!(
-            Read::parse(
+            Operation::parse("apps_runtime_info", json!({"app_id":"id", "logs":true})).is_err()
+        );
+        assert!(Operation::parse("apps_get", json!({"app_id":" "})).is_err());
+        assert!(
+            Operation::parse(
                 "apps_get",
                 json!({"app_id":"id","include_resource_usage":true})
             )
             .is_ok()
         );
-        assert!(Read::parse("apps_list", json!({"after":null})).is_err());
-        assert!(Read::parse("apps_capabilities", json!([])).is_err());
+        assert!(Operation::parse("apps_list", json!({"after":null})).is_err());
+        assert!(Operation::parse("apps_capabilities", json!([])).is_err());
     }
 
     #[test]

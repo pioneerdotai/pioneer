@@ -331,7 +331,7 @@ fn render_selected_capabilities(
         );
     }
     if !input.native_apps_tools.is_empty() {
-        lines.push("Authorized Pioneer Apps reads for the selected Apps skill. Use the matching callables in the current MCP catalog.".to_owned());
+        lines.push("Authorized Pioneer Apps operations for the selected Apps skill. Use the matching callables in the current MCP catalog.".to_owned());
         lines.extend(
             input
                 .native_apps_tools

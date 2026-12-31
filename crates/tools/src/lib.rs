@@ -48,7 +48,7 @@ pub use domain::{
     COMPUTER_USE_DOMAIN_TOOL_NAMES, MEMORY_DOMAIN_TOOL_NAMES, REQUEST_TOOLS_DOMAIN_VALUES,
     TASK_DOMAIN_TOOL_NAMES, TASK_IDENTITY_MODELS_LIST_TOOL, TASK_START_OPTIONS_TOOL,
     THREADS_DOMAIN_TOOL_NAMES, WORKFLOW_DOMAIN_TOOL_NAMES, WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
-    WORKFLOW_START_OPTIONS_TOOL, builtin_tool_domain_map, builtin_tool_domain_names,
+    WORKFLOW_START_OPTIONS_TOOL, apps_mutation, builtin_tool_domain_map, builtin_tool_domain_names,
     launch_catalog_original, registered_domain_tool_names, task_launch_catalog_alias,
     workflow_launch_catalog_alias,
 };

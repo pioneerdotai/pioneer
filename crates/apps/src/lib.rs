@@ -1,5 +1,6 @@
 //! Strict, offline App format. This module never invokes the Plugin format adapter.
 mod loader;
+pub mod project;
 mod selection;
 mod source;
 pub use pioneer_app_contract::{

@@ -4696,6 +4696,7 @@ pub const CUA_TOOL_NAMES: &[&str] = &[
 impl ToolOutputPolicySnapshot {
     pub fn for_tool_name(tool_name: &str) -> Self {
         match tool_name {
+            name if name.starts_with("apps_project") => model_only_metadata_policy_snapshot(),
             "exec_command" | "write_stdin" => shell_output_policy_snapshot(),
             "web_fetch" => web_fetch_output_policy_snapshot(),
             "web_search" => web_search_output_policy_snapshot(),
@@ -4712,6 +4713,7 @@ impl ToolOutputPolicySnapshot {
 
     pub fn for_external_runtime_tool_name(tool_name: &str) -> Self {
         match tool_name {
+            name if name.starts_with("apps_project") => model_only_metadata_policy_snapshot(),
             "exec_command" | "write_stdin" => shell_output_policy_snapshot(),
             "web_fetch" => web_fetch_output_policy_snapshot(),
             "web_search" => web_search_output_policy_snapshot(),

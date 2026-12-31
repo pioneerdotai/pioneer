@@ -5,7 +5,28 @@ pub const APPS_DOMAIN_TOOL_NAMES: &[&str] = &[
     "apps_list",
     "apps_get",
     "apps_runtime_info",
+    "apps_projects_list",
+    "apps_project_get",
+    "apps_project_create",
+    "apps_project_open",
+    "apps_project_history",
+    "apps_project_read",
+    "apps_project_edit",
+    "apps_project_save",
+    "apps_project_close",
+    "apps_project_detach",
 ];
+pub fn apps_mutation(name: &str) -> bool {
+    matches!(
+        name,
+        "apps_project_create"
+            | "apps_project_open"
+            | "apps_project_edit"
+            | "apps_project_save"
+            | "apps_project_close"
+            | "apps_project_detach"
+    )
+}
 pub const MEMORY_DOMAIN_TOOL_NAMES: &[&str] = &[
     "memory_search",
     "memory_list",

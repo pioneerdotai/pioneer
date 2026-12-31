@@ -35,6 +35,7 @@ mod m20261227_000029_payload_dictionaries;
 mod m20261227_000030_linked_turn_author;
 mod m20261229_000031_task_push;
 mod m20261230_000032_push_source_guards;
+mod m20261231_000033_app_projects;
 
 pub struct Migrator;
 
@@ -77,6 +78,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261227_000030_linked_turn_author::Migration),
             Box::new(m20261229_000031_task_push::Migration),
             Box::new(m20261230_000032_push_source_guards::Migration),
+            Box::new(m20261231_000033_app_projects::Migration),
         ]
     }
 }

@@ -1,19 +1,19 @@
-# Apps agent integration · Stage 1
+# Apps agent integration · Stages 1 and 2
 
-Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.0.0`.
+Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.1.0`.
 This is a source review and an acceptance plan. The tests, documentation comparison, builds, real providers and deployed Gateways have not been run for this change. No row represents a passing runtime check.
 
 Paths below are relative to the Pioneer repository. The companion documentation lives in the separate `pioneer-docs` repository.
 
-## Acceptance matrix
+## Stage 1 acceptance matrix
 
 | # | Agreed condition | Implementation and evidence to inspect | Verification remaining |
 | --- | --- | --- | --- |
-| 1 | Apps system domain | `crates/tools/src/domain.rs` defines the four names. `lib.rs` removes the domain from ordinary request schemas. `permissions/mod.rs` and `crates/gateway/src/authorization/catalog.rs` classify the reads. `message/apps/tools.rs` handles errors and records the operation and outcome without arguments. | Domain, authorization and request_tools tests |
+| 1 | Apps system domain | `crates/tools/src/domain.rs` defines the four inventory operations and project operations. `lib.rs` removes the domain from ordinary request schemas. `permissions/mod.rs` and `crates/gateway/src/authorization/catalog.rs` classify the reads. `message/apps/tools.rs` handles errors and records the operation and outcome without arguments. | Domain, authorization and request_tools tests |
 | 2 | Empty workspace | `message/artifact_tools.rs` and `message/turn_handlers.rs` register by skill and execution policy independently of package inventory. `selected_apps_reads_share_inventory_scope_and_revocation` reads capabilities and an empty list before seeding any App. | Run the empty inventory scenario |
 | 3 | Explicit system skill | `resources/skills/bundled-system-skills.toml` and `pioneer/apps/SKILL.md`. Workspace loading forces explicit selection, policy writes cannot enable implicit use, and invocation checks the system ID, owner, slug, version, explicit reason and current projection. `system_skills.rs` exercises resolution and export. | Verify composer selection, following unselected turn and stale binding |
 | 4 | Release documentation | `references/v1/contract.json` pins versions and 17 guide digests. `apps_reference_matches_this_gateway_and_the_reviewed_docs_snapshot` checks the embedded bundle. `scripts/sync-apps-reference.py` compares approved source pages. `pioneer-docs/develop-apps/agent-development.mdx` documents the tools. | Run comparison and bundle test |
-| 5 | Exactly four reads | `message/apps/tools.rs` exposes capabilities, keyset-paginated list, details and runtime info. Strict inputs reject workspace overrides, log requests and arbitrary paths. `message/packages.rs` and `message/apps/ui.rs` share service reads with the RPCs. | Schema, pagination, inventory and runtime tests |
+| 5 | Four installation discovery reads | `message/apps/tools.rs` exposes capabilities, keyset-paginated list, details and runtime info. Strict inputs reject workspace overrides, log requests and arbitrary paths. `message/packages.rs` and `message/apps/ui.rs` share service reads with the RPCs. | Schema, pagination, inventory and runtime tests |
 | 6 | Native and external agents | `crates/agent/src/chat/mod.rs` passes active skills. `turn_mcp/native_tools.rs`, `cli_runtime/context.rs`, `cli_runtime/acp_mcp.rs` and `mcp_service.rs` connect CLI discovery and execution. `message/tests/apps_tools.rs` covers Codex, Claude, OpenCode and ACP via recording sessions and real Gateway handlers. | Run fixtures and actual supported clients |
 | 7 | Real target capabilities | `crates/protocol/src/apps.rs` defines the response. Gateway reads its own host, runtime installation marker, recovery state, image catalog, developer constraints, Host API and package limits. `apps/resources.rs` bounds read-only probes. PostgreSQL checks the private server catalog, KiviDB checks a live process or an idle companion. No tenant or VM is created. | Compare a supported and unsupported host, idle, missing and running services, timeouts and the extension allowlist |
 | 8 | Current user and execution | `apps_access` checks the agent envelope, execution lease, initiating user, workspace discovery policy and per-tool permissions. `cli_apps_tools` intersects frozen bindings. `revalidated_turn_skill_bindings` checks the persisted projection before every call. | Exercise denial, collaboration and resume |
@@ -40,4 +40,56 @@ Repeat with local and remote Gateways that have distinguishable resource configu
 4. Disable access during an active turn. Retry from the old binding. Change workspace and start a new turn. Confirm the old scope cannot observe the new inventory, no unauthorized metadata is returned, and a fresh unselected turn cannot call Apps.
 5. Use a previously installed App through its own selection. Verify its existing tools still respect their independent grants. Compare installation revisions, data and runtime state before and after discovery.
 
-The scope ends at read-only discovery. Projects, sources, build environments, uploads, preview, opening, installation, updates, rollback, publishing and Dev App management have no new agent operations here.
+The four inventory operations remain read-only. Project operations affect source history and working copies. They leave installed Apps, packages, Dev Apps and the registry alone.
+
+## Stage 2 acceptance matrix
+
+This matrix maps each requirement to its implementation. Verification by execution remains pending. Gateway references below use `crates/gateway/src/message/apps/tools/`. The store is `crates/crud-packages/src/app_projects.rs`.
+
+| # | Requirement | Implementation and review point |
+| --- | --- | --- |
+| 1 | Empty workspace | `projects.rs` creates the project using workspace and initiating user. |
+| 2 | No installation | The project foreign key targets workspace. The Gateway fixture verifies that the installation list stays empty. |
+| 3 | No manifest | `crates/apps/src/project.rs` accepts an empty initial tree and arbitrary source paths. |
+| 4 | Stable ID | Creation keys are scoped to workspace and owner. Display names can repeat. |
+| 5 | Editable copy | `prepare`, `open`, `edit` and `sources.rs` support portable trees and local directories. |
+| 6 | Initial and later saves | `save` inserts a revision, publishes the head and advances the draft generation in one transaction. |
+| 7 | Immutable versions | Revision rows reference immutable Git commits. Edit and discard operate on a locked draft identity. |
+| 8 | History | `history` pages by project clock. Each save advances it under the parent lock. |
+| 9 | Thread lifetime | The source tables have no dependency on a thread or turn. The CLI matrix discovers the project from another thread. |
+| 10 | Gateway lifetime | PostgreSQL metadata and per-project bare Git repositories under the persistent runtime home. The store fixture reconnects through another pool. |
+| 11 | Agent or model change | The initiating user owns the project. No provider or model ID participates in lookup. |
+| 12 | Historical copy | `prepare` accepts an exact revision. Read-only users can use `read` directly with its ID. |
+| 13 | Unfinished changes | `get` with a copy ID compares the portable tree ID or local files against the saved base. |
+| 14 | Preserve existing edits | Checkout uses a separate path. Reopening the same draft retains its bytes. |
+| 15 | Independent concurrent copies | New opens use project, thread and request ID. Explicit resume uses the stored copy ID. |
+| 16 | Concurrent saves | The store rechecks generation and head after obtaining the project lock. A conflict exposes the current head and retains both drafts. |
+| 17 | Existing directory | `source_root` and `capture` import selected files from an authorized Gateway directory. |
+| 18 | Pinned Git source | `check_git` validates the local checkout and subdirectory. `matches_commit` compares selected contents and executable bits. |
+| 19 | Uncommitted changes | Checkout status and saved source association are separate. Changed files get a managed Git commit. |
+| 20 | Inaccessible source | `get` distinguishes changed or unavailable sources from inaccessible Gateway paths. Saved history remains readable. |
+| 21 | Detach safely | Store detach clears the reference. Filesystem cleanup targets only the generated draft path. |
+| 22 | Workspace isolation | Owner and workspace filter every parent query. All child lookups filter by the authorized parent. |
+| 23 | Separate read and edit authority | `crates/tools/src/permissions/mod.rs` checks file policy and per-operation tool grants. Host paths require additional authority. |
+| 24 | Installation access independent | Only the explicitly selected system skill admits Apps operations. No project lookup by installation ID. |
+| 25 | Revocation | `AppsHandler::authorize` reloads the current execution and skill bindings. Project calls recheck before publication and delivery. |
+| 26 | Avoid implicit secrets and data | Explicit file selections, isolated portable edits, regular-file checks and private-file guards in the source tree. Arbitrary content still needs review. |
+| 27 | Interrupted save | Git objects are pinned before SQL publication. The next writer reconciles pending refs against committed metadata. Local checkout uses a temporary directory and recoverable preparation state. |
+| 28 | Lost responses | Stable creation, copy and revision keys, request fingerprints and generation checks prevent duplicate effects. |
+| 29 | Limits and cleanup | File size, count and draft limits, streamed import, Git blob reuse, temporary directory guard and repeatable discard. |
+| 30 | Native agent | Existing explicit skill materialization feeds the same Apps handler used by the project fixtures. |
+| 31 | CLI | The existing Apps family projects schemas and intersects with frozen bindings. `exercise_projects` alternates native and CLI calls. |
+| 32 | Capability discovery | `projects::capabilities` includes authorized operations, source types, access modes and limits. |
+| 33 | Explicit selection | The system ID and host selection policy remain unchanged. The exported skill version is 1.1.0. |
+| 34 | Authorization, audit and diagnostics | The authorization catalog distinguishes mutations. Logs record operation and outcome. Known failures have bounded explanations. |
+| 35 | Developer guidance | `resources/skills/pioneer/apps` and the companion `develop-apps/agent-development.mdx` cover this contract. |
+| 36 | Regression coverage | Source tree, filesystem, Git, migrated schema, repository concurrency and cancellation, permission matrix, Native and CLI fixtures. |
+| 37 | Installation compatibility | Source operations never call package activation, Dev registration, process launch or registry publication. Repeat the stage 1 matrix after upgrade. |
+
+### Cross-thread acceptance
+
+Start in an empty workspace. Create two equally named projects, edit a portable copy and save it. Keep an unfinished edit, close the thread and restart the Gateway. Select Apps in a new thread with another model. Find the project by ID, compare the kept copy with its base and read the previous revision. Open two copies, save from one and attempt to save the other. Confirm the conflict preserves work. Merge the intended edits and save against the observed head.
+
+Inspect the project's private bare repository under the Gateway runtime home's `app-projects` directory. Save the same selection twice, then change one small file. Check that the first two commits share their tree, the third shares every untouched blob and all three are reachable from the branch. Confirm PostgreSQL stores only metadata and object IDs. Interrupt publication before and after the SQL commit. On retry, check that the pending ref is gone, the head matches the database and every retained draft has a ref. Repeat with no Git executable on the Gateway, then with a recording stub named `git` first on its PATH. Expect identical project behavior and no invocations of the stub, including after saves and discards.
+
+Repeat using a shared local filesystem, then a separate CLI filesystem. Attach a Git checkout with a subdirectory. Change one tracked file, select it and compare the saved association with the clean case. Disconnect the checkout, inspect diagnostics, read a saved version and detach. Verify the original files remain untouched. Revoke access during an edit, retry with the old binding and inspect the result from a fresh authorized turn.

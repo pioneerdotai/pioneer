@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apps_only_exposes_registered_and_permitted_reads() {
+    async fn apps_only_exposes_registered_and_permitted_operations() {
         let request = serde_json::json!({"domains":["apps"], "reason":"Inspect installed Apps"});
         let visible = visibility(&["request_tools"]);
         let ordinary = RequestToolsHandler::new(visible.clone(), Vec::<String>::new());
@@ -318,7 +318,11 @@ mod tests {
         let result = selected.resolve(&request).await.unwrap();
         assert_eq!(
             result.added["apps"],
-            ["apps_capabilities", "apps_list", "apps_runtime_info"]
+            crate::APPS_DOMAIN_TOOL_NAMES
+                .iter()
+                .copied()
+                .filter(|n| *n != "apps_get")
+                .collect::<Vec<_>>()
         );
         assert_eq!(result.blocked[0].tools, ["apps_get"]);
     }

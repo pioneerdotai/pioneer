@@ -226,6 +226,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = "0.10"
 tempfile = "3"
 fs4 = "1.1"
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "status"] }
 shell-words = "1.1"
 keepawake = "0.6"
 cpal = "0.18"

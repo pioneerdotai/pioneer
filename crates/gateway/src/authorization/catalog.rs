@@ -603,9 +603,17 @@ fn internal_tool_records() -> impl Iterator<Item = AuthorizationCatalogRecord> {
                 AuthorizationCatalogSurface::InternalTool,
                 name,
                 "skill_use",
-                "workspace_apps",
+                if name.starts_with("apps_project") {
+                    "workspace_app_projects"
+                } else {
+                    "workspace_apps"
+                },
                 "not_found",
-                "read",
+                if pioneer_tools::apps_mutation(name) {
+                    "mutation"
+                } else {
+                    "read"
+                },
                 true,
             )
         }))

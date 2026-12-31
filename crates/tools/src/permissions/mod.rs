@@ -588,6 +588,11 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
     }
     if crate::APPS_DOMAIN_TOOL_NAMES.contains(&tool_name) {
         scope.entries.insert("domain".into(), "apps".into());
+        if crate::apps_mutation(tool_name)
+            && let ToolPayload::Function { arguments } = &invocation.payload
+        {
+            bind_json_payload(&mut scope, arguments);
+        }
     } else if MEMORY_DOMAIN_TOOL_NAMES.contains(&tool_name) {
         scope
             .entries
@@ -2039,6 +2044,14 @@ pub fn policy_denies_tool_name(
 ) -> Option<String> {
     let name = tool_name.trim();
     let normalized = name.to_ascii_lowercase();
+    if normalized.starts_with("apps_project")
+        && crate::APPS_DOMAIN_TOOL_NAMES.contains(&normalized.as_str())
+        && (policy.file_read != pioneer_protocol::PermissionBehavior::Allow
+            || (crate::apps_mutation(&normalized)
+                && policy.file_write != pioneer_protocol::PermissionBehavior::Allow))
+    {
+        return Some(format!("tool `{tool_name}` requires project source access"));
+    }
     // Existing policies on each original catalog apply to both aliases.
     let original = crate::domain::launch_catalog_original(&normalized);
     let matches = |value: &String| {
@@ -2299,6 +2312,16 @@ mod tests {
             ("apps_list", PermissionActionKind::Internal),
             ("apps_get", PermissionActionKind::Internal),
             ("apps_runtime_info", PermissionActionKind::Internal),
+            ("apps_projects_list", PermissionActionKind::Internal),
+            ("apps_project_get", PermissionActionKind::Internal),
+            ("apps_project_create", PermissionActionKind::Internal),
+            ("apps_project_open", PermissionActionKind::Internal),
+            ("apps_project_history", PermissionActionKind::Internal),
+            ("apps_project_read", PermissionActionKind::Internal),
+            ("apps_project_edit", PermissionActionKind::Internal),
+            ("apps_project_save", PermissionActionKind::Internal),
+            ("apps_project_close", PermissionActionKind::Internal),
+            ("apps_project_detach", PermissionActionKind::Internal),
             ("read_skill", PermissionActionKind::Internal),
             ("threads_start_options", PermissionActionKind::Internal),
             ("task_start_options", PermissionActionKind::Internal),
@@ -2378,6 +2401,7 @@ mod tests {
                 (
                     pioneer_protocol::TurnPermissionMode::Supervised,
                     match expected_action {
+                        _ if crate::apps_mutation(tool_name) => PermissionBehavior::Deny,
                         PermissionActionKind::FileRead
                         | PermissionActionKind::McpRead
                         | PermissionActionKind::Internal => PermissionBehavior::Allow,

@@ -768,3 +768,25 @@ async fn pioneer_root_checks_upgrade_and_rollback_preserve_input_priority() -> R
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn app_project_schema_upgrades_and_rolls_back_without_rewriting_workspaces() -> Result<()> {
+    with_empty_database(async |fixture|{
+        let db=fixture.connection();
+        let before=Migrator::migrations().iter().position(|m|m.name()=="m20261231_000033_app_projects").context("app project migration")?;
+        Migrator::up(db,Some(u32::try_from(before)?)).await?;
+        db.execute_unprepared("INSERT INTO workspace(id,name,is_active,is_current) VALUES ('app-project-fixture','Before',TRUE,FALSE)").await?;
+        let tables="SELECT count(*) AS value FROM information_schema.tables WHERE table_schema='public' AND (table_name='app_project' OR table_name LIKE 'app_project_%')";
+        for _ in 0..2 {
+            assert_eq!(scalar::<i64>(db,tables,[]).await?,0);
+            Migrator::up(db,Some(1)).await?;
+            assert_eq!(scalar::<i64>(db,tables,[]).await?,3);
+            let binary="SELECT count(*) AS value FROM information_schema.columns WHERE table_schema='public' AND table_name LIKE 'app_project%' AND data_type='bytea'";
+            assert_eq!(scalar::<i64>(db,binary,[]).await?,0);
+            Migrator::down(db,Some(1)).await?;
+            assert_eq!(scalar::<String>(db,"SELECT name AS value FROM workspace WHERE id='app-project-fixture'",[]).await?,"Before");
+        }
+        Migrator::up(db,None).await?;
+        Ok(())
+    }).await
+}

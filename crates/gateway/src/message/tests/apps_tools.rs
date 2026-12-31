@@ -170,6 +170,62 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
             );
         }
     }
+    Box::pin(exercise_projects(&processor, turn, &tools)).await;
+    // A different thread can discover the unreleased project without the
+    // first transcript. Even an identical open key must allocate its own copy.
+    let next_thread = "apps_other_thread";
+    let next_turn = "apps_other_turn";
+    seed_cli_runtime_skill_preflight_thread(&harness, next_thread).await;
+    let next_request = cli_runtime_turn_start_request_with_capabilities(
+        &generate_test_request_id("apps", "other"),
+        next_thread,
+        next_turn,
+        &harness.runtime_id,
+        kind,
+        vec![json!(apps_selection())],
+    );
+    processor
+        .process_request_for_connection(harness.connection_id, &next_request)
+        .await;
+    wait_for_task_cli_activation(&processor, next_turn).await;
+    let list = invoke_cli(
+        &processor,
+        next_turn,
+        "find-project",
+        "apps_projects_list",
+        json!({}),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    let project = &list["projects"][0];
+    assert_eq!(project["name"], "Contacts");
+    let another = invoke_cli(
+        &processor,
+        next_turn,
+        "another-copy",
+        "apps_project_open",
+        json!({"project_id":project["project_id"],"request_id":"first"}),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(another["generation"], 0);
+    assert_eq!(another["base_revision_id"], project["head_revision_id"]);
+    let file = invoke_cli(
+        &processor,
+        next_turn,
+        "another-read",
+        "apps_project_read",
+        json!({"project_id":project["project_id"],"copy_id":another["copy_id"],"path":"main"}),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(file["text"], "two");
     let guide = invoke_cli(
         &processor,
         turn,
@@ -355,6 +411,15 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         .await
         .is_err()
     );
+    let blocked = invoke_cli(
+        &processor,
+        turn,
+        "projects-revoked",
+        "apps_project_create",
+        json!({"request_id":"blocked","name":"blocked"}),
+    )
+    .await;
+    assert!(blocked.is_err() || blocked.unwrap().is_error);
     let denied = invoke_cli(&processor, turn, "revoked", "apps_list", json!({})).await;
     assert!(denied.is_err() || denied.unwrap().is_error);
 }
@@ -524,4 +589,128 @@ fn selected_apps_in_a_user_thread_over_websocket() {
         let _ = stop.send(true);
         server.abort();
     });
+}
+
+async fn exercise_projects(
+    processor: &Arc<MessageProcessor>,
+    turn: &str,
+    tools: &pioneer_agent::TurnToolMaterialization,
+) {
+    use thread_launch_choices::call;
+    let args = json!({"name":"Contacts","request_id":"create"});
+    let p = call(tools, "apps_project_create", "create-p", args.clone()).await;
+    let retry = invoke_cli(processor, turn, "retry-p", "apps_project_create", args)
+        .await
+        .unwrap();
+    assert_cli_matches(retry.structured_content.unwrap(), &p);
+    let id = &p["project_id"];
+    assert!(id.is_string());
+    let copy = call(
+        tools,
+        "apps_project_open",
+        "open-p",
+        json!({"project_id":id,"request_id":"first"}),
+    )
+    .await;
+    let key = &copy["copy_id"];
+    let edit = json!({"project_id":id,"copy_id":key,"generation":0,"request_id":"write","path":"main","text":"one"});
+    let edited = invoke_cli(processor, turn, "edit-p", "apps_project_edit", edit.clone())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(edited["generation"], 1);
+    assert_eq!(
+        call(tools, "apps_project_edit", "retry-edit", edit).await["generation"],
+        1
+    );
+    let revision=call(tools,"apps_project_save","save-p",json!({"project_id":id,"copy_id":key,"generation":1,"request_id":"save","message":"Initial sources"})).await;
+    let base = &revision["revision_id"];
+    assert!(base.is_string());
+    assert!(revision["commit_oid"].is_string());
+    assert!(revision["tree_oid"].is_string());
+    assert_eq!(revision["tree_oid"], edited["tree_oid"]);
+    assert!(revision["git_commit"].is_null());
+    let other = call(
+        tools,
+        "apps_project_open",
+        "open-other",
+        json!({"project_id":id,"request_id":"other","revision_id":base}),
+    )
+    .await;
+    assert_ne!(&other["copy_id"], key);
+    let read = invoke_cli(
+        processor,
+        turn,
+        "read-p",
+        "apps_project_read",
+        json!({"project_id":id,"revision_id":base,"path":"main"}),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(read["text"], "one");
+    call(tools,"apps_project_edit","edit-second",json!({"project_id":id,"copy_id":key,"generation":2,"request_id":"write-two","path":"main","text":"two"})).await;
+    let status = call(
+        tools,
+        "apps_project_get",
+        "check-dirty",
+        json!({"project_id":id,"copy_id":key}),
+    )
+    .await;
+    assert_eq!(status["comparison"]["dirty"], true);
+    let second=call(tools,"apps_project_save","second-p",json!({"project_id":id,"copy_id":key,"generation":3,"request_id":"save-two","message":"Change"})).await;
+    assert_eq!(&second["parent_id"], base);
+    assert_ne!(revision["tree_oid"], second["tree_oid"]);
+    assert_ne!(revision["commit_oid"], second["commit_oid"]);
+    let status = call(
+        tools,
+        "apps_project_get",
+        "check-clean",
+        json!({"project_id":id,"copy_id":key}),
+    )
+    .await;
+    assert_eq!(status["comparison"]["dirty"], false);
+    let conflict=call(tools,"apps_project_save","conflict-p",json!({"project_id":id,"copy_id":other["copy_id"],"generation":0,"request_id":"conflict","message":"Parallel"})).await;
+    assert_eq!(conflict["code"], "apps.head_conflict");
+    assert_eq!(conflict["head_revision_id"], second["revision_id"]);
+    let kept = call(
+        tools,
+        "apps_project_close",
+        "keep-p",
+        json!({"project_id":id,"copy_id":other["copy_id"],"generation":0,"discard":false}),
+    )
+    .await;
+    assert_eq!(kept["state"], "kept");
+    let resumed = call(
+        tools,
+        "apps_project_open",
+        "resume-p",
+        json!({"project_id":id,"copy_id":other["copy_id"],"request_id":"resume"}),
+    )
+    .await;
+    assert_eq!(resumed["generation"], 2);
+    assert_eq!(
+        call(
+            tools,
+            "apps_project_read",
+            "copy-read",
+            json!({"project_id":id,"copy_id":other["copy_id"],"path":"main"})
+        )
+        .await["text"],
+        "one"
+    );
+    let history = call(
+        tools,
+        "apps_project_history",
+        "history-p",
+        json!({"project_id":id}),
+    )
+    .await;
+    assert_eq!(history["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        call(tools, "apps_list", "no-install", json!({})).await["apps"],
+        json!([])
+    );
 }
