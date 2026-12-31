@@ -1,4 +1,4 @@
-use crate::skill_records::SkillUploadSessionRecord;
+use crate::skill_records::{PackageUploadOwner, SkillUploadSessionRecord};
 use anyhow::{Context, Result};
 use pioneer_entity::skill_upload_session;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
@@ -14,10 +14,35 @@ pub async fn insert_skill_upload_session<C: ConnectionTrait>(
     created_at: DateTimeWithTimeZone,
     updated_at: DateTimeWithTimeZone,
 ) -> Result<()> {
+    let (
+        connection_id,
+        agent_principal_id,
+        agent_request_hash,
+        source_project_id,
+        source_revision_id,
+    ) = match &record.owner {
+        PackageUploadOwner::Connection(id) => (Some(i64::try_from(*id)?), None, None, None, None),
+        PackageUploadOwner::Agent {
+            principal_id,
+            request_hash,
+            project_id,
+            revision_id,
+        } => (
+            None,
+            Some(principal_id.clone()),
+            Some(request_hash.clone()),
+            project_id.clone(),
+            revision_id.clone(),
+        ),
+    };
     skill_upload_session::Entity::insert(skill_upload_session::ActiveModel {
         upload_id: Set(record.upload_id.clone()),
         workspace_id: Set(record.workspace_id.clone()),
-        connection_id: Set(i64::try_from(record.connection_id).unwrap_or(i64::MAX)),
+        connection_id: Set(connection_id),
+        agent_principal_id: Set(agent_principal_id),
+        agent_request_hash: Set(agent_request_hash),
+        source_project_id: Set(source_project_id),
+        source_revision_id: Set(source_revision_id),
         status: Set(record.status.clone()),
         purpose: Set(record.purpose.clone()),
         file_name: Set(record.file_name.clone()),
@@ -196,7 +221,15 @@ pub fn skill_upload_session_record_from_model(
         purpose: model.purpose,
         upload_id: model.upload_id,
         workspace_id: model.workspace_id,
-        connection_id: u64::try_from(model.connection_id).unwrap_or_default(),
+        owner: match model.connection_id {
+            Some(id) => PackageUploadOwner::Connection(id as u64),
+            None => PackageUploadOwner::Agent {
+                principal_id: model.agent_principal_id.unwrap_or_default(),
+                request_hash: model.agent_request_hash.unwrap_or_default(),
+                project_id: model.source_project_id,
+                revision_id: model.source_revision_id,
+            },
+        },
         status: model.status,
         file_name: model.file_name,
         archive_format: model.archive_format,

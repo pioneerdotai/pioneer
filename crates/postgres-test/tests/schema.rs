@@ -790,3 +790,25 @@ async fn app_project_schema_upgrades_and_rolls_back_without_rewriting_workspaces
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn app_delivery_preserves_client_ownership_across_schema_changes() -> Result<()> {
+    with_empty_database(async |fixture|{
+        let db=fixture.connection();
+        let before=Migrator::migrations().iter().position(|m|m.name()=="m20261231_000034_app_package_delivery").context("app package delivery migration")?;
+        Migrator::up(db,Some(u32::try_from(before)?)).await?;
+        db.execute_unprepared("INSERT INTO skill_upload_session(upload_id,workspace_id,connection_id,status,file_name,archive_format,compressed_size_bytes,sha256,payload_path,created_at_unix,expires_at_unix,purpose) VALUES ('client','w',7,'receiving','a','tar_gz',1,'sha','path',1,2,'app')").await?;
+        for _ in 0..2 {
+            Migrator::up(db,Some(1)).await?;
+            assert!(db.execute_unprepared("UPDATE skill_upload_session SET agent_principal_id='actor' WHERE upload_id='client'").await.is_err());
+            db.execute_unprepared("INSERT INTO skill_upload_session(upload_id,workspace_id,agent_principal_id,agent_request_hash,status,file_name,archive_format,compressed_size_bytes,sha256,payload_path,created_at_unix,expires_at_unix,purpose) VALUES ('agent','w','actor','request','receiving','a','tar_gz',1,'sha','path',1,2,'app')").await?;
+            assert!(db.execute_unprepared("UPDATE skill_upload_session SET purpose='skill' WHERE upload_id='agent'").await.is_err());
+            assert!(db.execute_unprepared("UPDATE skill_upload_session SET source_project_id='project' WHERE upload_id='agent'").await.is_err());
+            Migrator::down(db,Some(1)).await?;
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM skill_upload_session",[]).await?,1);
+            assert_eq!(scalar::<i64>(db,"SELECT connection_id AS value FROM skill_upload_session WHERE upload_id='client'",[]).await?,7);
+        }
+        Migrator::up(db,None).await?;
+        Ok(())
+    }).await
+}

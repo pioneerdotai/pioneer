@@ -27,6 +27,10 @@ pub struct AppsCapabilities {
     pub host_api: AppsHostApi,
     pub development: AppsDevelopment,
     pub projects: AppProjectCapabilities,
+    #[serde(default)]
+    pub local_package_prepare: bool,
+    #[serde(default)]
+    pub package_ttl_seconds: u64,
     pub package_limits: AppsPackageLimits,
 }
 

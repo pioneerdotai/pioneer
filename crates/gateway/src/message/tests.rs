@@ -78443,7 +78443,7 @@ async fn upload_expiry_waits_for_the_shared_lifecycle_guard() {
                 purpose: "skill".to_owned(),
                 upload_id: upload_id.to_owned(),
                 workspace_id,
-                connection_id,
+                owner: pioneer_crud::PackageUploadOwner::Connection(connection_id),
                 status: "finalized".to_owned(),
                 file_name: "expired-upload.tar.gz".to_owned(),
                 archive_format: "tar_gz".to_owned(),

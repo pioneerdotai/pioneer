@@ -1,5 +1,42 @@
-//! Workspace Apps inventory and source projects for the explicitly selected skill.
+//! Workspace Apps inventory, source projects and package delivery for the explicitly selected skill.
 //! The turn supplies the actor and workspace. No App MCP selection is involved.
+macro_rules! operations {
+    ($($variant:ident, $name:literal, $help:literal;)*)=>{
+        #[derive(Debug)]
+        pub(super) enum Request { $($variant(args::$variant),)* }
+        impl Request {
+            pub(super) fn parse(name:&str,value:Value)->Result<Self,ToolError>{
+                if value.is_object() && !value.as_object().unwrap().values().any(Value::is_null) {
+                    match name {
+                        $($name=> if let Ok(args)=serde_json::from_value(value) {return Ok(Self::$variant(args));},)*
+                        _=>{}
+                    }
+                }
+                Err(ToolError::invalid_arguments("Use the Apps operation schema. Omit unused fields."))
+            }
+        }
+
+        pub(super) fn specs()->Vec<ConfiguredToolSpec>{
+            vec![$({
+                let mut schema=json!(schemars::schema_for!(args::$variant));
+                let obj=schema.as_object_mut().unwrap();
+                obj.remove("$schema");
+                obj.remove("title");
+                for property in obj.get_mut("properties").unwrap().as_object_mut().unwrap().values_mut() {
+                    if let Some(types)=property["type"].as_array() && types.len()==2 && types[1]=="null" {
+                        property["type"]=types[0].clone();
+                    }
+                }
+                ConfiguredToolSpec::new(ToolSpec::new($name,$help,schema,PayloadKind::Function),
+                    if pioneer_tools::apps_mutation($name){ExecutionClass::Exclusive}else{ExecutionClass::Shared},
+                    pioneer_protocol::ToolOutputPolicySnapshot::for_tool_name($name))
+            }),*]
+        }
+    }
+}
+
+mod delivery;
+pub(in crate::message) use delivery::UploadGrant;
 mod projects;
 mod sources;
 use super::MessageProcessor;
@@ -17,7 +54,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) const SKILL_ID: &str = "ApPs4mQ8xN3bV7kL9sT2w";
-pub(crate) const SKILL_VERSION: &str = "1.1.0";
+pub(crate) const SKILL_VERSION: &str = "1.2.0";
 const PAGE_SIZE: usize = 20;
 
 pub(crate) fn selected(bindings: &[TurnSkillBinding]) -> bool {
@@ -93,7 +130,7 @@ pub(crate) fn specs() -> Vec<ConfiguredToolSpec> {
             ExecutionClass::Shared,
             pioneer_protocol::ToolOutputPolicySnapshot::for_tool_name(name),
         )
-    }).chain(projects::specs()).collect()
+    }).chain(projects::specs()).chain(delivery::specs()).collect()
 }
 
 #[derive(Deserialize, Debug)]
@@ -101,6 +138,8 @@ pub(crate) fn specs() -> Vec<ConfiguredToolSpec> {
 enum Operation {
     #[serde(skip)]
     Project(projects::Request),
+    #[serde(skip)]
+    Delivery(delivery::Request),
     #[serde(rename = "apps_capabilities")]
     Capabilities { topic: Option<String> },
     #[serde(rename = "apps_list")]
@@ -120,6 +159,9 @@ enum Operation {
 
 impl Operation {
     fn parse(name: &str, arguments: Value) -> Result<Self, ToolError> {
+        if name.starts_with("apps_package_") || name == "apps_preview" {
+            return delivery::Request::parse(name, arguments).map(Self::Delivery);
+        }
         if name.starts_with("apps_project") {
             return projects::Request::parse(name, arguments).map(Self::Project);
         }
@@ -140,7 +182,7 @@ impl Operation {
         let read: Self = serde_json::from_value(json!({"tool":name,"arguments":arguments}))
             .map_err(|_| invalid())?;
         let id = match &read {
-            Self::Capabilities { .. } | Self::Project(_) => None,
+            Self::Capabilities { .. } | Self::Project(_) | Self::Delivery(_) => None,
             Self::List { after } => after.as_ref(),
             Self::Get { app_id, .. } | Self::RuntimeInfo { app_id } => Some(app_id),
         };
@@ -325,6 +367,9 @@ impl MessageProcessor {
                     .collect(),
             },
             projects: projects::capabilities(access),
+            local_package_prepare: access.local
+                && access.operations.contains(&"apps_package_prepare"),
+            package_ttl_seconds: delivery.upload_ttl_secs,
             development: AppsDevelopment {
                 local_dev_app: endpoint_configured
                     && access.principal.kind == PrincipalKind::Superuser,
@@ -514,6 +559,9 @@ impl AppsHandler {
         let workspace = &self.context.workspace_id;
         let access = self.authorize(name).await?;
         Ok(match request {
+            Operation::Delivery(request) => {
+                return Box::pin(delivery::run(self, name, access, request)).await;
+            }
             Operation::Project(request) => {
                 return Box::pin(projects::run(self, name, access, request)).await;
             }
@@ -596,7 +644,9 @@ impl ToolHandler for AppsHandler {
                 _ => ToolError::NotFound("Apps operation or installation unavailable".into()),
             }
         })?;
-        let outcome = if value.get("code").and_then(Value::as_str) == Some("apps.head_conflict") {
+        let outcome = if value.get("ok") == Some(&Value::Bool(false)) {
+            "rejected"
+        } else if value.get("code").and_then(Value::as_str) == Some("apps.head_conflict") {
             "conflict"
         } else {
             "success"
@@ -656,6 +706,14 @@ mod tests {
             let mut args = match name.as_str() {
                 "apps_capabilities" | "apps_list" => json!({}),
                 "apps_get" | "apps_runtime_info" => json!({"app_id":"id"}),
+                "apps_package_prepare" => json!({"request_id":"r","source_path":"/path"}),
+                "apps_package_upload_start" => {
+                    json!({"request_id":"r","compressed_size_bytes":1,"sha256":"a".repeat(64),"proof_sha256":"b".repeat(64)})
+                }
+                "apps_preview"
+                | "apps_package_get"
+                | "apps_package_discard"
+                | "apps_package_upload_finish" => json!({"package_id":"id"}),
                 _ => projects::sample(name),
             };
             assert!(Operation::parse(name, args.clone()).is_ok());

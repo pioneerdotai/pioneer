@@ -762,6 +762,20 @@ impl MessageProcessor {
         Ok(())
     }
 
+    pub(in crate::message) fn check_update_preview(
+        request: &RequestId,
+        guard: &PluginMutationGuard,
+    ) -> Result<(), JsonRpcErrorResponse> {
+        if guard.parent.app_registry_origin_json.is_some() {
+            return Err(plugin_error(request, "apps.registry_update_required"));
+        }
+        let retained = retained_app(&guard.parent);
+        if (guard.parent.pending_json.is_some() && !retained) || guard.parent.state == "removing" {
+            return Err(plugin_error(request, "plugins.use_continue_or_remove"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn preview_plugin_update(
         &self,
         context: &RequestContext,
@@ -776,13 +790,7 @@ impl MessageProcessor {
             )
             .await
             .map_err(|error| plugin_error(request, native_plugin_error_code(&error)))?;
-        if guard.parent.app_registry_origin_json.is_some() {
-            return Err(plugin_error(request, "apps.registry_update_required"));
-        }
-        let retained = retained_app(&guard.parent);
-        if (guard.parent.pending_json.is_some() && !retained) || guard.parent.state == "removing" {
-            return Err(plugin_error(request, "plugins.use_continue_or_remove"));
-        }
+        Self::check_update_preview(request, &guard)?;
         let owner = AuthenticatedTransferOwner::from_request_context(context);
         {
             let _upload_lock = self.acquire_skill_upload_lock(&params.upload_id).await;
@@ -815,7 +823,30 @@ impl MessageProcessor {
         )
         .await
         .map_err(|error| package_parse_error(request, error))?;
-        if retained {
+        let preview = self
+            .compare_package_update(context.principal(), request, &guard, candidate, plan)
+            .await?;
+        let _upload_lock = self.acquire_skill_upload_lock(&params.upload_id).await;
+        self.revalidate_package_upload(
+            &owner,
+            &params.workspace_id,
+            &params.upload_id,
+            request,
+            guard.parent.kind,
+        )
+        .await?;
+        Ok(preview)
+    }
+
+    pub(in crate::message) async fn compare_package_update(
+        &self,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        request: &RequestId,
+        guard: &PluginMutationGuard,
+        candidate: Snapshot,
+        plan: PackagePlan,
+    ) -> Result<PluginsUpdatePreviewResponse, JsonRpcErrorResponse> {
+        if retained_app(&guard.parent) {
             if plan.tree_digest != guard.parent.package_fingerprint {
                 return Err(plugin_error(request, "plugins.fingerprint_changed"));
             }
@@ -830,11 +861,15 @@ impl MessageProcessor {
             });
         }
         let (mut removed, mut authorization_changes, current_content) = self
-            .plugin_update_changes(&guard, &plan)
+            .plugin_update_changes(guard, &plan)
             .await
             .map_err(|_| plugin_error(request, "plugins.inventory_failed"))?;
         let disclosed = self
-            .plugin_item(context, &guard.parent)
+            .plugin_item_with_inventory(
+                Some(principal),
+                &guard.parent,
+                &mut PluginNativeInventory::default(),
+            )
             .await
             .map_err(|_| plugin_error(request, "plugins.inventory_failed"))?;
         removed.retain(|key| {
@@ -894,11 +929,9 @@ impl MessageProcessor {
             removed,
             authorization_changes,
         };
-        let administrative =
-            crate::authorization::AuthorizationService::new().role_disclosure_policy(
-                context.principal().kind,
-                context.principal().role_key.as_ref(),
-            ) == Some(crate::authorization::RoleDisclosurePolicy::Administrative);
+        let administrative = crate::authorization::AuthorizationService::new()
+            .role_disclosure_policy(principal.kind, principal.role_key.as_ref())
+            == Some(crate::authorization::RoleDisclosurePolicy::Administrative);
         let existing = existing
             .iter()
             .map(|link| PluginComponentKey {
@@ -915,15 +948,6 @@ impl MessageProcessor {
             })
             .collect::<Vec<_>>();
         disclose_update_preview(&mut preview, &existing, &visible, administrative);
-        let _upload_lock = self.acquire_skill_upload_lock(&params.upload_id).await;
-        self.revalidate_package_upload(
-            &owner,
-            &params.workspace_id,
-            &params.upload_id,
-            request,
-            guard.parent.kind,
-        )
-        .await?;
         Ok(preview)
     }
     async fn plugin_update_changes(

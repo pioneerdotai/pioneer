@@ -1,0 +1,616 @@
+//! A delivery is an ordinary App upload with a durable initiating owner.
+//! Only a short-lived, turn-bound proof authorizes the HTTP byte stream.
+use super::*;
+use crate::message::{
+    apps::storage::AppStorage,
+    now_timestamp_secs as now,
+    package_delivery::{
+        self as delivery,
+        upload::{
+            UPLOAD_STATUS_ABORTED, UPLOAD_STATUS_FINALIZED, UPLOAD_STATUS_RECEIVING, append_chunk,
+            is_lower_hex_sha256, sha256_file_cancellable,
+        },
+    },
+    skills::sanitize_workspace_id_component,
+};
+use anyhow::{Context, bail};
+use pioneer_crud::{PackageUploadOwner, SkillUploadSessionRecord as Upload};
+use pioneer_protocol::{SkillArchiveFormat, SkillUploadPurpose, app_packages as args};
+use std::path::{Path, PathBuf};
+
+mod archive;
+
+operations! {
+    Prepare, "apps_package_prepare", "Stage a finished App directory or tar.gz from an absolute Gateway path. Requires local_package_prepare. Use a fresh request_id per build. Optional project_id and revision_id must be supplied together.";
+    UploadStart, "apps_package_upload_start", "Start or resume a remote tar.gz. Supply byte length, lowercase SHA-256 and proof_sha256 of a fresh sender secret. Send bytes directly with HTTP PUT. See agent-development. Never send secrets or bytes here.";
+    UploadFinish, "apps_package_upload_finish", "Verify the complete upload and freeze the package for preview.";
+    Get, "apps_package_get", "Check your package status, accepted byte offset, digest and expiry.";
+    Discard, "apps_package_discard", "Abort a transfer or remove a staged package without changing any installation.";
+    Preview, "apps_preview", "Validate a finalized package. Omit both target fields for a new App. For an update pass app_id and expected_revision from apps_get. Does not install or run code.";
+}
+
+const START: &str = "apps_package_upload_start";
+#[derive(Clone)]
+pub(in crate::message) struct UploadGrant {
+    context: TurnToolContext,
+    proof_hash: String,
+    principal: String,
+}
+
+fn describe(row: &Upload) -> Value {
+    let PackageUploadOwner::Agent {
+        project_id,
+        revision_id,
+        ..
+    } = &row.owner
+    else {
+        unreachable!("agent ownership checked")
+    };
+    json!({"package_id":row.upload_id,"status":row.status,"received_bytes":row.received_bytes,
+        "compressed_size_bytes":row.compressed_size_bytes,"sha256":row.sha256,
+        "expires_at_unix":row.expires_at_unix,"project_id":project_id,"revision_id":revision_id})
+}
+
+fn owned(row: &Upload, workspace: &str, principal: &str) -> Result<()> {
+    ensure!(
+        row.workspace_id == workspace
+            && row.purpose == "app"
+            && matches!(&row.owner,PackageUploadOwner::Agent{principal_id,..} if principal_id==principal),
+        "apps.package_unavailable"
+    );
+    Ok(())
+}
+fn active(row: &Upload) -> Result<()> {
+    ensure!(
+        row.expires_at_unix > now()
+            && matches!(
+                row.status.as_str(),
+                UPLOAD_STATUS_RECEIVING | UPLOAD_STATUS_FINALIZED
+            ),
+        "apps.package_expired"
+    );
+    Ok(())
+}
+
+fn diagnostic(code: &str) -> Option<Value> {
+    let message = match code {
+        "apps.invalid_transfer" => {
+            "Use a new request_id for each build, a positive size within archive_bytes and two lowercase SHA-256 values."
+        }
+        "apps.local_unavailable" => {
+            "Use a remote upload or a full-access local turn with an absolute Gateway path."
+        }
+        "apps.source_unavailable" => {
+            "Check the release path. Use readable regular files and directories without links or private state."
+        }
+        "apps.package_limit" => {
+            "Reduce the archive, entry sizes, entry count or depth to the limits in apps_capabilities."
+        }
+        "apps.invalid_archive" => {
+            "Supply a gzip tar with one App root, regular files and directories. Check paths, modes and package limits."
+        }
+        "apps.package_rejected" | "plugins.package_rejected" => {
+            "Check app.json and the referenced files against the manifest guide. Prepare the corrected release with a new request_id."
+        }
+        "apps.package_expired" => {
+            "This package expired or was discarded. Start again with a new request_id."
+        }
+        "apps.package_incomplete" => {
+            "Resume with the same request_id at received_bytes, then finish."
+        }
+        "apps.package_digest" => {
+            "Size or SHA-256 mismatch. Discard this package and upload a fresh build."
+        }
+        "apps.request_conflict" => {
+            "This request_id already identifies another build. Choose a new request_id."
+        }
+        "apps.revision_unavailable" => {
+            "Supply an accessible project_id and revision_id together or omit both."
+        }
+        "apps.preview_target" => {
+            "Pass app_id and expected_revision together for updates or omit both for a new installation."
+        }
+        "plugins.stale" => "Refresh apps_get and preview against the current revision.",
+        "plugins.busy" | "package_delivery.busy" | "apps.install_busy" => {
+            "The Gateway is busy. Retry the operation."
+        }
+        "plugins.package_changed"
+        | "plugins.fingerprint_changed"
+        | "plugins.use_continue_or_remove" => {
+            "Resolve the pending installation or restore the original package before previewing."
+        }
+        "apps.slug_immutable" => {
+            "Choose an installation with this package slug or preview a fresh install."
+        }
+        "plugins.inventory_failed" => {
+            "Refresh the installed App and verify the existing files before retrying."
+        }
+        "apps.registry_update_required" => "Use the registry to update this installation.",
+        "apps.disk_capacity" | "apps.disk_capacity_unavailable" => {
+            "Check free space and permissions on Gateway storage before retrying."
+        }
+        "apps.package_root_too_long" => "Use a shorter Gateway storage path.",
+        "apps.package_unavailable" | "plugins.not_found" => {
+            "Check the package and installation IDs in the current workspace."
+        }
+        _ => return None,
+    };
+    Some(json!({"ok":false,"code":code,"message":message}))
+}
+
+pub(super) async fn run(
+    handler: &AppsHandler,
+    name: &str,
+    access: Access,
+    request: Request,
+) -> Result<Value> {
+    let session = Session {
+        handler,
+        name,
+        access,
+    };
+    let update = matches!(&request, Request::Preview(a) if a.app_id.is_some());
+    if update {
+        handler.authorize("apps_get").await?;
+    }
+    let result = session.execute(request).await;
+    if update {
+        handler.authorize("apps_get").await?;
+    }
+    session.recheck().await?;
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let code = e.to_string();
+            let diagnostic = match AppStorage::disk_error(&e) {
+                Some(disk) => diagnostic(disk),
+                None => diagnostic(&code),
+            };
+            diagnostic.ok_or(e)
+        }
+    }
+}
+
+struct Session<'a> {
+    handler: &'a AppsHandler,
+    name: &'a str,
+    access: Access,
+}
+impl Session<'_> {
+    fn principal(&self) -> &str {
+        self.access.principal.principal_id.as_str()
+    }
+    fn workspace(&self) -> &str {
+        &self.handler.context.workspace_id
+    }
+    async fn recheck(&self) -> Result<()> {
+        let access = self.handler.authorize(self.name).await?;
+        ensure!(
+            access.principal.principal_id == self.access.principal.principal_id,
+            "apps.unavailable"
+        );
+        if self.name == "apps_package_prepare" {
+            ensure!(access.local && self.access.local, "apps.local_unavailable");
+        }
+        Ok(())
+    }
+    async fn execute(&self, request: Request) -> Result<Value> {
+        let processor = &self.handler.processor;
+        let id = match &request {
+            Request::Prepare(a) => {
+                ensure!(
+                    self.access.local && Path::new(&a.source_path).is_absolute(),
+                    "apps.local_unavailable"
+                );
+                return self
+                    .stage(
+                        &a.request_id,
+                        Some(PathBuf::from(&a.source_path)),
+                        None,
+                        &a.project_id,
+                        &a.revision_id,
+                    )
+                    .await;
+            }
+            Request::UploadStart(a) => {
+                ensure!(
+                    is_lower_hex_sha256(&a.proof_sha256)
+                        && is_lower_hex_sha256(&a.sha256)
+                        && a.proof_sha256 != a.sha256
+                        && (1..=pioneer_apps::MAX_UPLOAD_ARCHIVE_BYTES as u64)
+                            .contains(&a.compressed_size_bytes),
+                    "apps.invalid_transfer"
+                );
+                return self
+                    .stage(&a.request_id, None, Some(a), &a.project_id, &a.revision_id)
+                    .await;
+            }
+            Request::Get(a) => &a.package_id,
+            Request::Discard(a) => &a.package_id,
+            Request::UploadFinish(a) => &a.package_id,
+            Request::Preview(a) => &a.package_id,
+        };
+        ensure!(is_lower_hex_sha256(id), "apps.package_unavailable");
+        let _guard = processor.acquire_skill_upload_lock(id).await;
+        let store = &processor.crud_store;
+        let row = store
+            .find_skill_upload_session(id)
+            .await?
+            .context("apps.package_unavailable")?;
+        owned(&row, self.workspace(), self.principal())?;
+        self.recheck().await?;
+        if matches!(request, Request::Discard(_)) {
+            if row.status != UPLOAD_STATUS_ABORTED {
+                let t = now();
+                store
+                    .transition_skill_upload_status(
+                        id,
+                        &[UPLOAD_STATUS_RECEIVING, UPLOAD_STATUS_FINALIZED],
+                        UPLOAD_STATUS_ABORTED,
+                        None,
+                        None,
+                        Some(t),
+                        t,
+                    )
+                    .await?
+                    .context("apps.package_expired")?;
+            }
+            processor.cleanup_upload_artifacts(&row).await?;
+            return Ok(json!({"package_id":id,"status":"aborted"}));
+        }
+        active(&row)?;
+        if matches!(request, Request::Get(_)) {
+            return Ok(describe(&row));
+        }
+        ensure!(
+            row.received_bytes == row.compressed_size_bytes,
+            "apps.package_incomplete"
+        );
+        let path = PathBuf::from(&row.payload_path);
+        let size = row.compressed_size_bytes;
+        let hash = delivery::prepare_cancellable(move |token| {
+            let info = std::fs::symlink_metadata(&path).context("apps.package_unavailable")?;
+            ensure!(info.is_file() && info.len() == size, "apps.package_digest");
+            sha256_file_cancellable(&path, token).context("apps.package_unavailable")
+        })
+        .await?;
+        ensure!(hash == row.sha256, "apps.package_digest");
+        active(&row)?;
+        self.recheck().await?;
+        if matches!(request, Request::UploadFinish(_)) {
+            if row.status == UPLOAD_STATUS_FINALIZED {
+                return Ok(describe(&row));
+            }
+            let t = now();
+            let updated = store
+                .transition_skill_upload_status(
+                    id,
+                    &[UPLOAD_STATUS_RECEIVING],
+                    UPLOAD_STATUS_FINALIZED,
+                    Some(t),
+                    None,
+                    None,
+                    t,
+                )
+                .await?
+                .context("apps.package_expired")?;
+            processor.app_upload_grants.lock().await.remove(id);
+            return Ok(describe(&updated));
+        }
+        let Request::Preview(a) = &request else {
+            unreachable!()
+        };
+        ensure!(
+            row.status == UPLOAD_STATUS_FINALIZED,
+            "apps.package_incomplete"
+        );
+        let target = match (&a.app_id, a.expected_revision) {
+            (None, None) => None,
+            (Some(id), Some(rev)) if !id.trim().is_empty() && rev >= 0 => Some((id.as_str(), rev)),
+            _ => bail!("apps.preview_target"),
+        };
+        let result = processor
+            .preview_agent_package(&self.access.principal, row.clone(), target)
+            .await;
+        active(&row)?;
+        let mut value = match result {
+            Ok(mut preview) => {
+                preview["ok"] = json!(true);
+                preview
+            }
+            Err(e) => {
+                let mut failure = diagnostic(&e.error.message).context("apps.unavailable")?;
+                if e.error.message == "apps.package_rejected" {
+                    failure["diagnostic"] = e.error.data.unwrap_or(Value::Null);
+                }
+                failure
+            }
+        };
+        value["delivery"] = describe(&row);
+        Ok(value)
+    }
+
+    async fn stage(
+        &self,
+        request: &str,
+        source: Option<PathBuf>,
+        remote: Option<&args::UploadStart>,
+        project: &Option<String>,
+        revision: &Option<String>,
+    ) -> Result<Value> {
+        ensure!(
+            !request.trim().is_empty() && request.len() <= 128,
+            "apps.invalid_transfer"
+        );
+        let processor = &self.handler.processor;
+        let store = &processor.crud_store;
+        let workspace = self.workspace();
+        let principal = self.principal();
+        match (project, revision) {
+            (Some(p), Some(r)) => {
+                ensure!(
+                    self.access.operations.contains(&"apps_project_read"),
+                    "apps.unavailable"
+                );
+                store
+                    .app_projects(workspace, principal)
+                    .revision(p, r)
+                    .await?
+                    .context("apps.revision_unavailable")?;
+            }
+            (None, None) => {}
+            _ => bail!("apps.revision_unavailable"),
+        }
+        let id = sources::hash(&serde_json::to_vec(&(
+            "app-upload",
+            workspace,
+            principal,
+            request,
+        ))?);
+        let owner = PackageUploadOwner::Agent {
+            principal_id: principal.into(),
+            project_id: project.clone(),
+            revision_id: revision.clone(),
+            request_hash: sources::hash(&serde_json::to_vec(&(
+                &source,
+                remote.map(|a| (&a.sha256, a.compressed_size_bytes)),
+                project,
+                revision,
+            ))?),
+        };
+        let lock = processor.acquire_skill_upload_lock(&id).await;
+        let runtime = processor
+            .package_delivery_context()
+            .for_package(PackageKind::App);
+        let (_lock, row) = if let Some(row) = store.find_skill_upload_session(&id).await? {
+            owned(&row, workspace, principal)?;
+            ensure!(row.owner == owner, "apps.request_conflict");
+            (lock, row)
+        } else {
+            // A cancelled worker can drop its cleanup asynchronously. A unique
+            // subdirectory prevents it from removing a retry under the same id.
+            let directory = runtime
+                .upload_root
+                .join(sanitize_workspace_id_component(workspace))
+                .join(&id)
+                .join(pioneer_protocol::generate_id(21));
+            let payload = directory.join("payload.tar.gz");
+            let expected = remote.map(|a| (a.compressed_size_bytes, a.sha256.clone()));
+            let connection = store.database_connection();
+            let signal = connection.work_signal("gateway.control");
+            let change = signal
+                .changing()
+                .with_keys(&[pioneer_crud::GatewayControlWake::Skills.key()]);
+            let (lock, mut cleanup, (size, hash)) = delivery::prepare_cancellable(move |token| {
+                let (cleanup, meta) = archive::stage(&directory, source, expected, token)?;
+                Ok((lock, cleanup, meta))
+            })
+            .await?;
+            change.completed(true);
+            self.recheck().await?;
+            if project.is_some() {
+                self.handler.authorize("apps_project_read").await?;
+            }
+            let t = now();
+            let frozen = remote.is_none();
+            let row = Upload {
+                upload_id: id.clone(),
+                workspace_id: workspace.into(),
+                owner,
+                purpose: SkillUploadPurpose::App.as_str().into(),
+                file_name: "app.tar.gz".into(),
+                status: if frozen {
+                    UPLOAD_STATUS_FINALIZED
+                } else {
+                    UPLOAD_STATUS_RECEIVING
+                }
+                .into(),
+                archive_format: SkillArchiveFormat::TarGz.as_str().into(),
+                compressed_size_bytes: size,
+                received_bytes: if frozen { size } else { 0 },
+                sha256: hash,
+                payload_path: payload.to_string_lossy().into_owned(),
+                created_at_unix: t,
+                expires_at_unix: t
+                    .saturating_add(runtime.upload_ttl_secs.try_into().unwrap_or(3600)),
+                finalized_at_unix: frozen.then_some(t),
+                consumed_at_unix: None,
+                aborted_at_unix: None,
+            };
+            // The existing control worker reconciles abandoned directories after dispatch.
+            cleanup.preserve();
+            store.insert_skill_upload_session(&row).await?;
+            (lock, row)
+        };
+        active(&row)?;
+        let mut response = describe(&row);
+        if let Some(a) = remote
+            && row.status == UPLOAD_STATUS_RECEIVING
+        {
+            self.recheck().await?;
+            processor.app_upload_grants.lock().await.insert(
+                id.clone(),
+                UploadGrant {
+                    context: self.handler.context.clone(),
+                    principal: principal.into(),
+                    proof_hash: a.proof_sha256.clone(),
+                },
+            );
+            response["transfer"] = json!({"path":format!("/storage/app-packages/{id}"),
+                "loopback_port":processor.app_view_local_port(),"chunk_bytes":runtime.upload_max_chunk_size_bytes});
+        }
+        Ok(response)
+    }
+}
+
+impl MessageProcessor {
+    /// A token authorizes only appending to one receiving payload, never inspection,
+    /// finalization or installation. A fresh start rotates it under the same lock.
+    pub(crate) async fn receive_app_package_chunk(
+        self: &Arc<Self>,
+        id: &str,
+        secret: &str,
+        offset: u64,
+        body: axum::body::Body,
+    ) -> Result<u64, axum::http::StatusCode> {
+        use axum::http::StatusCode as Status;
+        let denied = Status::NOT_FOUND;
+        if !is_lower_hex_sha256(id) || !is_lower_hex_sha256(secret) {
+            return Err(denied);
+        }
+        let hash = sources::hash(secret.as_bytes());
+        let grant = self
+            .app_upload_grants
+            .lock()
+            .await
+            .get(id)
+            .filter(|g| g.proof_hash == hash)
+            .cloned()
+            .ok_or(denied)?;
+        let handler = AppsHandler {
+            processor: self.clone(),
+            context: grant.context,
+            bound: vec![START],
+        };
+        let session = Session {
+            handler: &handler,
+            name: START,
+            access: handler.authorize(START).await.map_err(|_| denied)?,
+        };
+        if session.principal() != grant.principal {
+            return Err(denied);
+        }
+        let limit = self.package_delivery_context().upload_max_chunk_size_bytes;
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            axum::body::to_bytes(body, limit),
+        )
+        .await
+        .map_err(|_| Status::REQUEST_TIMEOUT)?
+        .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
+        if bytes.is_empty() {
+            return Err(Status::BAD_REQUEST);
+        }
+        let lock = self.acquire_skill_upload_lock(id).await;
+        if !self
+            .app_upload_grants
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|g| g.proof_hash == hash && g.context.turn_id == handler.context.turn_id)
+        {
+            return Err(denied);
+        }
+        let unavailable = Status::SERVICE_UNAVAILABLE;
+        let row = self
+            .crud_store
+            .find_skill_upload_session(id)
+            .await
+            .map_err(|_| unavailable)?
+            .ok_or(denied)?;
+        owned(&row, session.workspace(), session.principal()).map_err(|_| denied)?;
+        active(&row).map_err(|_| denied)?;
+        if row.status != UPLOAD_STATUS_RECEIVING {
+            return Err(denied);
+        }
+        session.recheck().await.map_err(|_| denied)?;
+        let next = offset
+            .checked_add(bytes.len() as u64)
+            .filter(|n| *n <= row.compressed_size_bytes)
+            .ok_or(Status::RANGE_NOT_SATISFIABLE)?;
+        if offset != row.received_bytes {
+            return Err(Status::CONFLICT);
+        }
+        let path = PathBuf::from(&row.payload_path);
+        let size = row.compressed_size_bytes;
+        let _lock = delivery::prepare(move || {
+            AppStorage::check_archive_space(&path, bytes.len() as u64)?;
+            append_chunk(&path, &bytes, offset)?;
+            Ok::<_, anyhow::Error>(lock)
+        })
+        .await
+        .map_err(|_| unavailable)?
+        .map_err(|e| {
+            if AppStorage::disk_error(&e).is_some() {
+                Status::INSUFFICIENT_STORAGE
+            } else {
+                unavailable
+            }
+        })?;
+        // If the turn ended during I/O, the next authorized write truncates
+        // the unacknowledged tail at the durable offset.
+        session.recheck().await.map_err(|_| denied)?;
+        active(&row).map_err(|_| denied)?;
+        self.crud_store
+            .update_skill_upload_received_bytes(id, next, now())
+            .await
+            .map_err(|_| unavailable)?
+            .ok_or(denied)?;
+        Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn package_handles_require_the_initiating_owner_workspace_and_app_purpose() {
+        let mut row = Upload {
+            purpose: "app".into(),
+            upload_id: "a".repeat(64),
+            workspace_id: "workspace".into(),
+            owner: PackageUploadOwner::Agent {
+                principal_id: "actor".into(),
+                request_hash: "private".into(),
+                project_id: Some("project".into()),
+                revision_id: Some("revision".into()),
+            },
+            status: UPLOAD_STATUS_FINALIZED.into(),
+            file_name: "app.tar.gz".into(),
+            archive_format: "tar_gz".into(),
+            compressed_size_bytes: 10,
+            received_bytes: 10,
+            sha256: "b".repeat(64),
+            payload_path: "private-path".into(),
+            created_at_unix: 1,
+            expires_at_unix: now() + 3600,
+            finalized_at_unix: Some(2),
+            consumed_at_unix: None,
+            aborted_at_unix: None,
+        };
+        assert!(owned(&row, "workspace", "actor").is_ok());
+        assert!(owned(&row, "workspace", "other").is_err());
+        assert!(owned(&row, "other", "actor").is_err());
+        let public = describe(&row);
+        assert_eq!(public["revision_id"], "revision");
+        assert!(!public.to_string().contains("private"));
+        assert!(active(&row).is_ok());
+        row.expires_at_unix = now();
+        assert!(active(&row).is_err());
+        row.purpose = "plugin".into();
+        assert!(owned(&row, "workspace", "actor").is_err());
+        row.purpose = "app".into();
+        row.owner = PackageUploadOwner::Connection(1);
+        assert!(owned(&row, "workspace", "actor").is_err());
+    }
+}

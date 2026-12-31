@@ -299,7 +299,7 @@ impl PackageStore {
                 // Preparation read the immutable finalized payload. Recheck its
                 // owner, expiry and purpose before atomically reserving the parent.
                 if upload.workspace_id != parent.workspace_id
-                    || upload.connection_id != connection_id as i64
+                    || upload.connection_id != Some(connection_id as i64)
                     || upload.purpose != parent.kind.as_str()
                     || upload.status != "finalized"
                     || upload.expires_at_unix <= now
@@ -963,7 +963,7 @@ impl PackageStore {
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("package missing"))?;
             if upload.workspace_id != workspace
-                || upload.connection_id != connection_id as i64
+                || upload.connection_id != Some(connection_id as i64)
                 || upload.purpose != package.kind.as_str()
                 || upload.status != "finalized"
                 || upload.expires_at_unix <= now

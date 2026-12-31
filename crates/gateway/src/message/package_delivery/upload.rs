@@ -22,10 +22,10 @@ use std::time::UNIX_EPOCH;
 use tar::Archive;
 
 pub(in crate::message) const SKILL_UPLOAD_CHUNK_FRAME_MAGIC: &[u8; 4] = b"PSU1";
-const UPLOAD_STATUS_RECEIVING: &str = "receiving";
-const UPLOAD_STATUS_FINALIZED: &str = "finalized";
+pub(in crate::message) const UPLOAD_STATUS_RECEIVING: &str = "receiving";
+pub(in crate::message) const UPLOAD_STATUS_FINALIZED: &str = "finalized";
 const UPLOAD_STATUS_CONSUMED: &str = "consumed";
-const UPLOAD_STATUS_ABORTED: &str = "aborted";
+pub(in crate::message) const UPLOAD_STATUS_ABORTED: &str = "aborted";
 const UPLOAD_STATUS_EXPIRED: &str = "expired";
 
 type AppPreviewSlot = Arc<tokio::sync::Mutex<Option<crate::message::packages::PreparedAppUpload>>>;
@@ -276,7 +276,7 @@ impl MessageProcessor {
             purpose: params.purpose.as_str().to_owned(),
             upload_id: upload_id.clone(),
             workspace_id: workspace_id.clone(),
-            connection_id,
+            owner: pioneer_crud::PackageUploadOwner::Connection(connection_id),
             status: UPLOAD_STATUS_RECEIVING.to_owned(),
             file_name: sanitize_file_name(params.file_name.as_str()),
             archive_format: params.archive_format.as_str().to_owned(),
@@ -955,6 +955,19 @@ impl MessageProcessor {
             upload
         };
 
+        self.materialize_verified_archive(Some(owner), upload, context, request_id, app_publication)
+            .await
+    }
+
+    pub(in crate::message) async fn materialize_verified_archive(
+        &self,
+        owner: Option<&AuthenticatedTransferOwner>,
+        upload: SkillUploadSessionRecord,
+        context: &crate::message::package_delivery::PackageDeliveryContext,
+        request_id: &RequestId,
+        app_publication: Option<&Path>,
+    ) -> Result<MaterializedSkillSource, JsonRpcErrorResponse> {
+        let purpose = upload.purpose.clone();
         let directory_change = self
             .crud_store
             .database_connection()
@@ -1074,14 +1087,18 @@ impl MessageProcessor {
                     });
                     if let Some(code) = code {
                         if disk.is_some() {
-                            self.abort_invalid_materialized_upload(owner, &source, request_id)
-                                .await;
+                            if let Some(owner) = owner {
+                                self.abort_invalid_materialized_upload(owner, &source, request_id)
+                                    .await;
+                            }
                         }
                         return Err(super::super::packages::plugin_error(request_id, code));
                     }
                 }
-                self.abort_invalid_materialized_upload(owner, &source, request_id)
-                    .await;
+                if let Some(owner) = owner {
+                    self.abort_invalid_materialized_upload(owner, &source, request_id)
+                        .await;
+                }
                 return Err(invalid_materialized_archive_error(request_id, error));
             }
         };
@@ -1227,6 +1244,10 @@ impl MessageProcessor {
         &self,
         upload: &SkillUploadSessionRecord,
     ) -> Result<()> {
+        self.app_upload_grants
+            .lock()
+            .await
+            .remove(&upload.upload_id);
         // Scratch belongs to MaterializedSkillSource, including error/cancel.
         // Consumed payload cleanup is best effort; the existing control owner
         // retries remaining consumed/aborted session payloads after saturation.
@@ -1430,6 +1451,13 @@ impl MessageProcessor {
                     else {
                         continue;
                     };
+                    // Agent retries share an id even before there is a durable row.
+                    // Serialize with publication and keep the lock through the unlink.
+                    let lease = if is_lower_hex_sha256(upload_id) {
+                        Some(self.acquire_skill_upload_lock(upload_id).await)
+                    } else {
+                        None
+                    };
                     let should_remove =
                         match self.crud_store.find_skill_upload_session(upload_id).await {
                             Ok(Some(upload)) => {
@@ -1454,7 +1482,11 @@ impl MessageProcessor {
                             }
                         };
                     if should_remove {
-                        super::prepare(move || fs::remove_dir_all(upload_path)).await??;
+                        super::prepare(move || {
+                            let _lease = lease;
+                            fs::remove_dir_all(upload_path)
+                        })
+                        .await??;
                     }
                 }
             }
@@ -1673,7 +1705,7 @@ fn validate_upload_owner(
 ) -> Result<(), UploadValidationError> {
     validate_upload_workspace(upload, workspace_id)?;
 
-    if upload.connection_id != connection_id {
+    if upload.owner != pioneer_crud::PackageUploadOwner::Connection(connection_id) {
         return Err(UploadValidationError {
             jsonrpc_code: INVALID_PARAMS_CODE,
             code: SKILLS_ERROR_UPLOAD_NOT_FOUND,
@@ -1719,7 +1751,11 @@ fn parse_upload_chunk_frame(frame: &[u8]) -> Result<(SkillsUploadChunkHeader, &[
     Ok((header, chunk))
 }
 
-fn append_chunk(path: &std::path::Path, chunk: &[u8], offset: u64) -> Result<()> {
+pub(in crate::message) fn append_chunk(
+    path: &std::path::Path,
+    chunk: &[u8],
+    offset: u64,
+) -> Result<()> {
     use std::io::{Seek, SeekFrom, Write};
 
     let mut file = measure("upload.open_file", || {
@@ -1758,7 +1794,7 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(digest::digest(&digest::SHA256, bytes).as_ref())
 }
 
-fn sha256_file_cancellable(
+pub(in crate::message) fn sha256_file_cancellable(
     path: &std::path::Path,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<String> {
@@ -1784,7 +1820,7 @@ fn sha256_file_cancellable(
     Ok(hex::encode(hasher.finish().as_ref()))
 }
 
-fn is_lower_hex_sha256(value: &str) -> bool {
+pub(in crate::message) fn is_lower_hex_sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -3509,7 +3545,7 @@ impl MessageProcessor {
             purpose: SkillUploadPurpose::App.as_str().into(),
             upload_id,
             workspace_id: workspace.into(),
-            connection_id: context.connection_id(),
+            owner: pioneer_crud::PackageUploadOwner::Connection(context.connection_id()),
             status: UPLOAD_STATUS_FINALIZED.into(),
             file_name: "registry.tar.gz".into(),
             archive_format: SkillArchiveFormat::TarGz.as_str().into(),

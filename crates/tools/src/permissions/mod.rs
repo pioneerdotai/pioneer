@@ -2044,7 +2044,9 @@ pub fn policy_denies_tool_name(
 ) -> Option<String> {
     let name = tool_name.trim();
     let normalized = name.to_ascii_lowercase();
-    if normalized.starts_with("apps_project")
+    if (normalized.starts_with("apps_project")
+        || normalized.starts_with("apps_package_")
+        || normalized == "apps_preview")
         && crate::APPS_DOMAIN_TOOL_NAMES.contains(&normalized.as_str())
         && (policy.file_read != pioneer_protocol::PermissionBehavior::Allow
             || (crate::apps_mutation(&normalized)
@@ -2322,6 +2324,12 @@ mod tests {
             ("apps_project_save", PermissionActionKind::Internal),
             ("apps_project_close", PermissionActionKind::Internal),
             ("apps_project_detach", PermissionActionKind::Internal),
+            ("apps_package_prepare", PermissionActionKind::Internal),
+            ("apps_package_upload_start", PermissionActionKind::Internal),
+            ("apps_package_upload_finish", PermissionActionKind::Internal),
+            ("apps_package_get", PermissionActionKind::Internal),
+            ("apps_package_discard", PermissionActionKind::Internal),
+            ("apps_preview", PermissionActionKind::Internal),
             ("read_skill", PermissionActionKind::Internal),
             ("threads_start_options", PermissionActionKind::Internal),
             ("task_start_options", PermissionActionKind::Internal),

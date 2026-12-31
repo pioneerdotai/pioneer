@@ -377,7 +377,7 @@ pub(super) fn source_root(p: &Project) -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn open_file(root: &fs::File, name: &str) -> Result<fs::File> {
+pub(super) fn open_file(root: &fs::File, name: &str) -> Result<fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let mut dir = root.try_clone()?;
     let mut parts = name.split('/').peekable();

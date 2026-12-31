@@ -1,6 +1,6 @@
-# Apps agent integration · Stages 1 and 2
+# Apps agent integration · Stages 1–3
 
-Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.1.0`.
+Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.2.0`.
 This is a source review and an acceptance plan. The tests, documentation comparison, builds, real providers and deployed Gateways have not been run for this change. No row represents a passing runtime check.
 
 Paths below are relative to the Pioneer repository. The companion documentation lives in the separate `pioneer-docs` repository.
@@ -9,7 +9,7 @@ Paths below are relative to the Pioneer repository. The companion documentation 
 
 | # | Agreed condition | Implementation and evidence to inspect | Verification remaining |
 | --- | --- | --- | --- |
-| 1 | Apps system domain | `crates/tools/src/domain.rs` defines the four inventory operations and project operations. `lib.rs` removes the domain from ordinary request schemas. `permissions/mod.rs` and `crates/gateway/src/authorization/catalog.rs` classify the reads. `message/apps/tools.rs` handles errors and records the operation and outcome without arguments. | Domain, authorization and request_tools tests |
+| 1 | Apps system domain | `crates/tools/src/domain.rs` defines the four inventory operations, project operations and package delivery. `lib.rs` removes the domain from ordinary request schemas. `permissions/mod.rs` and `crates/gateway/src/authorization/catalog.rs` classify the reads. `message/apps/tools.rs` handles errors and records the operation and outcome without arguments. | Domain, authorization and request_tools tests |
 | 2 | Empty workspace | `message/artifact_tools.rs` and `message/turn_handlers.rs` register by skill and execution policy independently of package inventory. `selected_apps_reads_share_inventory_scope_and_revocation` reads capabilities and an empty list before seeding any App. | Run the empty inventory scenario |
 | 3 | Explicit system skill | `resources/skills/bundled-system-skills.toml` and `pioneer/apps/SKILL.md`. Workspace loading forces explicit selection, policy writes cannot enable implicit use, and invocation checks the system ID, owner, slug, version, explicit reason and current projection. `system_skills.rs` exercises resolution and export. | Verify composer selection, following unselected turn and stale binding |
 | 4 | Release documentation | `references/v1/contract.json` pins versions and 17 guide digests. `apps_reference_matches_this_gateway_and_the_reviewed_docs_snapshot` checks the embedded bundle. `scripts/sync-apps-reference.py` compares approved source pages. `pioneer-docs/develop-apps/agent-development.mdx` documents the tools. | Run comparison and bundle test |
@@ -80,7 +80,7 @@ This matrix maps each requirement to its implementation. Verification by executi
 | 30 | Native agent | Existing explicit skill materialization feeds the same Apps handler used by the project fixtures. |
 | 31 | CLI | The existing Apps family projects schemas and intersects with frozen bindings. `exercise_projects` alternates native and CLI calls. |
 | 32 | Capability discovery | `projects::capabilities` includes authorized operations, source types, access modes and limits. |
-| 33 | Explicit selection | The system ID and host selection policy remain unchanged. The exported skill version is 1.1.0. |
+| 33 | Explicit selection | The system ID and host selection policy remain unchanged. The exported skill version is 1.2.0. |
 | 34 | Authorization, audit and diagnostics | The authorization catalog distinguishes mutations. Logs record operation and outcome. Known failures have bounded explanations. |
 | 35 | Developer guidance | `resources/skills/pioneer/apps` and the companion `develop-apps/agent-development.mdx` cover this contract. |
 | 36 | Regression coverage | Source tree, filesystem, Git, migrated schema, repository concurrency and cancellation, permission matrix, Native and CLI fixtures. |
@@ -93,3 +93,38 @@ Start in an empty workspace. Create two equally named projects, edit a portable 
 Inspect the project's private bare repository under the Gateway runtime home's `app-projects` directory. Save the same selection twice, then change one small file. Check that the first two commits share their tree, the third shares every untouched blob and all three are reachable from the branch. Confirm PostgreSQL stores only metadata and object IDs. Interrupt publication before and after the SQL commit. On retry, check that the pending ref is gone, the head matches the database and every retained draft has a ref. Repeat with no Git executable on the Gateway, then with a recording stub named `git` first on its PATH. Expect identical project behavior and no invocations of the stub, including after saves and discards.
 
 Repeat using a shared local filesystem, then a separate CLI filesystem. Attach a Git checkout with a subdirectory. Change one tracked file, select it and compare the saved association with the clean case. Disconnect the checkout, inspect diagnostics, read a saved version and detach. Verify the original files remain untouched. Revoke access during an edit, retry with the old binding and inspect the result from a fresh authorized turn.
+
+## Stage 3 acceptance matrix
+
+Source review covers the twenty agreed cases below. Runtime verification is pending for every row. Paths under `message` and `transport` refer to `crates/gateway/src`.
+
+| # | Condition | Implementation and verification |
+| --- | --- | --- |
+| 1 | Ready archive | `message/apps/tools/delivery/archive.rs` copies a bounded file and hashes the staged bytes. The staging test compares both archives. |
+| 2 | Release directory | The same module streams a wrapped tar.gz. The staging fixture checks executable bits, link rejection and cancellation. |
+| 3 | Separate filesystems | `scripts/send_package.py` in the Apps skill prepares either input on the sender. The Gateway accepts PUT at `/storage/app-packages/{id}`. Verify against a remote HTTPS origin. |
+| 4 | Large transfers | `app_packages.rs` accepts metadata only. The HTTP handler bounds each body and the sender streams chunks. Verify maximum sizes and interrupted network traffic. |
+| 5 | Disk storage | Migration 34 adds ownership and provenance to the existing upload row. `payload.tar.gz` lives under the delivery root. Check disk usage and the row after transfer. |
+| 6 | Immutable candidate | Only receiving sessions accept bytes. Finish checks size and SHA-256. Preview repeats those checks. The fixtures change the original file and corrupt a staged file separately. |
+| 7 | Valid release | `preview_agent_package` uses the shared extraction, architecture selection and package plan. `exercise_delivery` previews a wrapped release in an empty workspace. |
+| 8 | Invalid release | Check `ok`, code and remediation for a broken archive and digest mismatch. A manifest error includes the validator's field and code. |
+| 9 | Corrected build | Change the release, choose a fresh request ID and preview again. Reusing a key with different upload metadata returns a conflict. A local retry returns the original staged bytes. |
+| 10 | New installation preview | Inspect the package identity, description, components, fingerprint, diagnostics and expiry. Check the empty inventory afterward. |
+| 11 | Update preview | `packages/lifecycle.rs` shares comparison and disclosure. `app_update_preserves_native_mcp_secret_override` compares all six change fields and the preview package before applying the client update. |
+| 12 | Target revision | Target fields must be paired. The parent lock checks the current revision. The same update fixture submits a stale revision and checks the stored revision. |
+| 13 | Isolation | `owned` checks initiating principal, workspace, App purpose and owner variant. The ownership fixture changes each independently. Project references use the scoped revision lookup. |
+| 14 | Revocation | `AppsHandler::authorize` checks selection and execution authority. `exercise_cli` revokes a live skill and retries a pending transfer and metadata read. |
+| 15 | Interruptions and restart | `exercise_delivery` drops the in-memory proof, resumes from the persisted offset and repeats finish. Also restart a Gateway with the same storage and database, then resume from a new selected turn. |
+| 16 | Temporary storage | Test discard, repeat discard and run the control worker past expiry. Check cleanup of cancelled staging and extraction. Repeat on a volume with insufficient space. |
+| 17 | Native and CLI | The same fixture starts natively, resumes through frozen MCP bindings and compares both previews. |
+| 18 | Skill and docs | Apps 1.2.0 includes the sender and the release guide. Check the guide against the public page and review the explicit selection rule. |
+| 19 | Client compatibility | The schema fixture preserves connection uploads on upgrade and downgrade. Client admission requires the original transfer owner and connection. Existing installation and update fixtures still use client uploads. |
+| 20 | No application changes | The agent path stops at the plan or comparison. It does not consume a client upload, create an installation, launch code or apply a migration to App data. Compare installation revision, data, enabled state and execution before and after both previews. |
+
+### Stage 1 review after delivery changes
+
+- Items 1–3. The existing Apps domain now lists twenty operations. Registration still requires the selected system skill, including with no installations. The workspace policy prevents implicit activation.
+- Items 4–7. The release metadata and guide changed together. The four discovery reads, common Native and CLI handlers and live Gateway limits remain in place. Capabilities now also report local preparation access and upload lifetime.
+- Items 8–10. Inventory visibility and turn authorization still apply. Delivery adds owner checks, an execution-bound sender proof and authorization before returning a preview. App update previews use the caller's component disclosure policy.
+- Items 11–12. Remote reference access and client installation paths remain available. An agent upload has no connection ID and cannot satisfy client reservation checks.
+- Items 13–14. The existing scripted WebSocket user-thread scenario remains in the suite. Delivery coverage extends the Native and CLI fixtures. Compilation, execution and live acceptance remain pending.

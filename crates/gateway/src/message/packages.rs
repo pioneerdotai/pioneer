@@ -3389,3 +3389,78 @@ impl MessageProcessor {
         }
     }
 }
+
+// The caller holds the delivery lock and has authenticated the persistent owner.
+// Never take a client upload lease or cache a scratch tree for an agent.
+impl MessageProcessor {
+    pub(in crate::message) async fn preview_agent_package(
+        &self,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        upload: pioneer_crud::SkillUploadSessionRecord,
+        target: Option<(&str, i64)>,
+    ) -> Result<serde_json::Value, JsonRpcErrorResponse> {
+        let request =
+            RequestId::new(pioneer_protocol::generate_id(21)).expect("generated request identity");
+        let workspace = &upload.workspace_id;
+        let guard = if let Some((id, revision)) = target {
+            let guard = self
+                .acquire_plugin_mutation(workspace, id, revision)
+                .await
+                .map_err(|e| plugin_error(&request, native_plugin_error_code(&e)))?;
+            if guard.parent.kind != PackageKind::App {
+                return Err(plugin_error(&request, "plugins.not_found"));
+            }
+            Self::check_update_preview(&request, &guard)?;
+            Some(guard)
+        } else {
+            None
+        };
+        let publication = match &guard {
+            Some(guard) => Path::new(&guard.parent.package_path).with_file_name("package-next"),
+            None => self
+                .package_storage_root(workspace, PackageKind::App)
+                .join("0".repeat(21))
+                .join("package"),
+        };
+        let source = self
+            .materialize_verified_archive(
+                None,
+                upload,
+                &self.package_delivery_context(),
+                &request,
+                Some(&publication),
+            )
+            .await
+            .map_err(|e| match e.error.message.as_str() {
+                "apps.disk_capacity"
+                | "apps.disk_capacity_unavailable"
+                | "apps.package_root_too_long"
+                | "package_delivery.busy" => e,
+                _ => plugin_error(&request, "apps.invalid_archive"),
+            })?;
+        let (_source, candidate, plan) =
+            load_uploaded_plugin(PackageKind::App, "preview.verification_work", source, false)
+                .await
+                .map_err(|e| package_parse_error(&request, e))?;
+        if let Some(parent) = &guard
+            && plan.presentation.name != parent.parent.name
+        {
+            return Err(plugin_error(&request, "apps.slug_immutable"));
+        }
+        let slug = plan.presentation.name.clone();
+        let mut result = if let Some(guard) = guard {
+            let preview = self
+                .compare_package_update(principal, &request, &guard, candidate, plan)
+                .await?;
+            let mut result = json!(preview);
+            result["mode"] = json!("update");
+            result["app_id"] = json!(guard.parent.id);
+            result["expected_revision"] = json!(guard.parent.revision);
+            result
+        } else {
+            json!({"mode":"install","package":upload_preview_response(&plan)})
+        };
+        result["slug"] = json!(slug);
+        Ok(result)
+    }
+}

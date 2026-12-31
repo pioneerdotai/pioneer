@@ -160,7 +160,7 @@ async fn owned_skill_keeps_native_installation_and_native_source_override() {
         purpose: "skill".into(),
         upload_id: "U".repeat(21),
         workspace_id: workspace.clone(),
-        connection_id: 7,
+        owner: pioneer_crud::PackageUploadOwner::Connection(7),
         status: "finalized".into(),
         file_name: "member.tar.gz".into(),
         archive_format: "tar_gz".into(),

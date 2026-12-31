@@ -707,7 +707,7 @@ async fn plugin_previews_and_update_require_the_full_authenticated_transfer_owne
             purpose: "plugin".into(),
             upload_id: upload_id.clone(),
             workspace_id: harness.workspace_id.clone(),
-            connection_id: harness.connection_id,
+            owner: pioneer_crud::PackageUploadOwner::Connection(harness.connection_id),
             status: "finalized".into(),
             file_name: "valid.tar.gz".into(),
             archive_format: "tar_gz".into(),
@@ -1880,6 +1880,42 @@ async fn app_update_preserves_native_mcp_secret_override() {
             .authorization_changes
             .iter()
             .any(|c| c.kind == "mcp" && c.member_key == member.member_key)
+    );
+    // Compare the two projections before the client consumes its own upload.
+    let staged = harness
+        .crud_store
+        .find_skill_upload_session(&upload)
+        .await
+        .unwrap()
+        .unwrap();
+    let principal = authenticated_test_superuser();
+    let agent = harness
+        .processor
+        .preview_agent_package(
+            &principal,
+            staged.clone(),
+            Some((&app.id, current.revision)),
+        )
+        .await
+        .unwrap();
+    let parity: pioneer_protocol::AppsUpdatePreviewResponse =
+        serde_json::from_value(agent).unwrap();
+    assert_eq!(parity, preview);
+    let stale = harness
+        .processor
+        .preview_agent_package(&principal, staged, Some((&app.id, current.revision + 1)))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.error.message, "plugins.stale");
+    assert_eq!(
+        harness
+            .crud_store
+            .find_package_installation(&app.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        current.revision
     );
     let updated: pioneer_protocol::AppsMutationResponse = serde_json::from_value(app_rpc(&mut harness,
         methods::APPS_UPDATE,json!({"workspace_id":workspace,"app_id":app.id,"expected_revision":current.revision,

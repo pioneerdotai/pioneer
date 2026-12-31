@@ -1,6 +1,6 @@
 # Develop and inspect Apps with an agent
 
-This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.1.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
+This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.2.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
 
 ## Discover a target
 
@@ -71,3 +71,32 @@ Retry a lost response with the same request ID and arguments. Use a fresh key fo
 The Gateway reports limits for individual files, file count and open copies. Kept drafts count toward the copy limit. Review the entire selection before saving. Leave out credentials, databases, caches and secrets embedded in source. Pioneer rejects links, unsafe paths and common private files. The checks cannot detect every secret in arbitrary code.
 
 Saving a revision leaves installations, running processes and application data untouched.
+
+## Preview a release
+
+Build and test the release with the project's own tools. Choose a directory containing `app.json` and just the files intended for distribution, or an existing wrapped `.tar.gz`. Read `package_limits` and `package_ttl_seconds` from `apps_capabilities`. Source history and release storage have different limits.
+
+When `local_package_prepare` is true and the agent shares the Gateway filesystem, call `apps_package_prepare` with `{"source_path":"/absolute/path/to/release","request_id":"release-1"}`. The Gateway copies an archive or packages a directory. It does not execute build scripts. Use regular files and directories without links, credentials or repository metadata.
+
+Both local preparation and remote upload start accept an optional pair of `project_id` and `revision_id`. The Gateway checks access to that revision. This records the sender's source reference. Reproducing the build is a separate check.
+
+### Send from another machine
+
+The selected Apps skill includes an optional Python 3 sender in `scripts/send_package.py`. It uses the standard library. Any client implementing the same protocol works.
+
+1. Run `python3 send_package.py prepare /path/to/release` on the sender. The input may also be a tar.gz. Keep the returned `state` path local. The sender keeps a frozen archive and a random proof there.
+2. Call `apps_package_upload_start` with a unique `request_id` and the returned `compressed_size_bytes`, `sha256` and `proof_sha256`. Keep the private proof and archive bytes out of the conversation. If the status is already `finalized`, skip to preview.
+3. Run `python3 send_package.py send STATE ORIGIN PACKAGE_ID RECEIVED_BYTES CHUNK_BYTES` with the returned `package_id`, `received_bytes` and `transfer.chunk_bytes`. Use the trusted HTTPS origin of the same Gateway. On the Gateway machine, HTTP on 127.0.0.1 at `transfer.loopback_port` also works. The sender must be able to reach this endpoint.
+4. Call `apps_package_upload_finish` with `package_id`. The Gateway verifies the size and SHA-256 before freezing the upload. Once finished, use `python3 send_package.py clean STATE` to remove the local copy and secret.
+
+To implement a sender, generate 32 random bytes and encode them as 64 lowercase hexadecimal characters. Hash that ASCII string with SHA-256 to obtain `proof_sha256`. Encode both hashes in lowercase hex. Send successive binary PUT requests to `transfer.path` with `Authorization: Bearer SECRET` and `Upload-Offset: N`. Use at most `transfer.chunk_bytes` per request. Each 200 response gives the next `received_bytes`. Never follow redirects or use browser cookies.
+
+For a lost response or HTTP 409, read `apps_package_get` and continue from the acknowledged offset. After a Gateway restart or turn change, select Apps again, run `python3 send_package.py resume STATE` and repeat start with the original request ID, source references and archive metadata, plus the fresh proof hash. This replaces the previous transfer grant. The same user in the same workspace can resume before expiry. A new build needs a new request ID.
+
+### Read the preview
+
+Call `apps_preview` with `{"package_id":"…"}` for a new installation. For an update include both `app_id` and `expected_revision` from `apps_get`. If the revision changed, refresh the installation and review the new comparison.
+
+Check `ok` first. On failure inspect `code`, `message` and any manifest `diagnostic` with its field and code. Correct the release and prepare a new package. On success read `package.name`, `version`, `description`, `components`, `diagnostics` and `fingerprint`. The fingerprint identifies the verified tree. The archive SHA-256 identifies the exact transferred bytes. An update also reports `added`, `updated`, `removed`, `identity_resets`, `authorization_changes` and `supporting_files_changed`.
+
+`finalized` means the transfer is complete. Only preview validates the App. Neither step installs, starts or updates it. Keep the package ID and fingerprint with the review. `apps_package_discard` takes the package ID and cancels an upload or removes a candidate. The Gateway cleans up expired payloads on disk. PostgreSQL stores upload metadata and the accepted offset.

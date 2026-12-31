@@ -15,7 +15,7 @@ pub use pioneer_crud_packages::skill_reconciliation::{
     SkillReconciliationError, SkillReconciliationFailure, SkillReconciliationSnapshot,
 };
 pub use pioneer_crud_packages::skill_records::{
-    SkillInstallationPatch, SkillInstallationRecord, SkillUploadSessionRecord,
+    PackageUploadOwner, SkillInstallationPatch, SkillInstallationRecord, SkillUploadSessionRecord,
     WorkspaceSkillPolicyRecord,
 };
 pub use pioneer_crud_packages::turn_mcp_binding::TurnMcpBindingRecord;

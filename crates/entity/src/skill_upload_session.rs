@@ -11,7 +11,7 @@ pub struct Model {
     pub upload_id: String,
     #[sea_orm(column_type = "Text")]
     pub workspace_id: String,
-    pub connection_id: i64,
+    pub connection_id: Option<i64>,
     #[sea_orm(column_type = "Text")]
     pub status: String,
     #[sea_orm(column_type = "Text")]
@@ -33,6 +33,14 @@ pub struct Model {
     pub updated_at: DateTimeWithTimeZone,
     #[sea_orm(column_type = "Text")]
     pub purpose: String,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub agent_principal_id: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub agent_request_hash: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub source_project_id: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub source_revision_id: Option<String>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

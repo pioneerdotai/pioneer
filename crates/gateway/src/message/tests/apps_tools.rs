@@ -171,6 +171,13 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         }
     }
     Box::pin(exercise_projects(&processor, turn, &tools)).await;
+    let pending = Box::pin(exercise_delivery(
+        &processor,
+        turn,
+        &tools,
+        harness._temp.path(),
+    ))
+    .await;
     // A different thread can discover the unreleased project without the
     // first transcript. Even an identical open key must allocate its own copy.
     let next_thread = "apps_other_thread";
@@ -400,6 +407,23 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         .await;
     let response = recv_response_by_id(&mut harness.rx, &id).await;
     assert_eq!(response.result["policy"]["enabled"], false);
+    assert!(
+        processor
+            .receive_app_package_chunk(&pending, &"a".repeat(64), 0, axum::body::Body::from("x"))
+            .await
+            .is_err()
+    );
+    assert!(
+        thread_launch_choices::invoke_with_mutation(
+            &tools,
+            "apps_package_get",
+            "revoked-upload",
+            json!({"package_id":pending}),
+            None
+        )
+        .await
+        .is_err()
+    );
     assert!(
         thread_launch_choices::invoke_with_mutation(
             &tools,
@@ -713,4 +737,199 @@ async fn exercise_projects(
         call(tools, "apps_list", "no-install", json!({})).await["apps"],
         json!([])
     );
+}
+
+async fn exercise_delivery(
+    processor: &Arc<MessageProcessor>,
+    turn: &str,
+    tools: &pioneer_agent::TurnToolMaterialization,
+    root: &std::path::Path,
+) -> String {
+    use axum::{body::Body, http::StatusCode};
+    use sha2::{Digest, Sha256};
+    use thread_launch_choices::call;
+    let source = root.join("release");
+    std::fs::create_dir_all(source.join("skills/contacts")).unwrap();
+    image::DynamicImage::new_rgba8(2, 2)
+        .save(source.join("icon.png"))
+        .unwrap();
+    std::fs::write(
+        source.join("skills/contacts/SKILL.md"),
+        "---\nname: contacts\ndescription: Manage contacts\n---\nRead contacts.\n",
+    )
+    .unwrap();
+    std::fs::write(source.join("app.json"),json!({"slug":"contacts","name":"Contacts","version":"1.0.0","shortDescription":"Manage contacts","developer":{"name":"Author"},"icon":{"light":"icon.png","dark":"icon.png"},"skills":"skills"}).to_string()).unwrap();
+    let bytes = build_test_directory_archive(&source);
+    let secret = "a".repeat(64);
+    let start = json!({"request_id":"release","sha256":hex::encode(Sha256::digest(&bytes)),"compressed_size_bytes":bytes.len(),"proof_sha256":hex::encode(Sha256::digest(secret.as_bytes()))});
+    let first = call(
+        tools,
+        "apps_package_upload_start",
+        "release-start",
+        start.clone(),
+    )
+    .await;
+    let id = first["package_id"].as_str().unwrap();
+    let args = json!({"package_id":id});
+    assert!(!first.to_string().contains(&secret));
+    assert_eq!(
+        processor
+            .receive_app_package_chunk(id, &"b".repeat(64), 0, Body::from("x"))
+            .await,
+        Err(StatusCode::NOT_FOUND)
+    );
+    assert_eq!(
+        processor
+            .receive_app_package_chunk(id, &secret, 0, Body::from(bytes[..5].to_vec()))
+            .await
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        processor
+            .receive_app_package_chunk(id, &secret, 0, Body::from("x"))
+            .await,
+        Err(StatusCode::CONFLICT)
+    );
+    let incomplete = call(tools, "apps_package_upload_finish", "short", args.clone()).await;
+    assert_eq!(incomplete["code"], "apps.package_incomplete");
+    // Simulate loss of the ephemeral proof between requests.
+    processor.app_upload_grants.lock().await.clear();
+    assert!(
+        processor
+            .receive_app_package_chunk(id, &secret, 5, Body::from("x"))
+            .await
+            .is_err()
+    );
+    let resumed = invoke_cli(
+        processor,
+        turn,
+        "resume-release",
+        "apps_package_upload_start",
+        start.clone(),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(resumed["package_id"], id);
+    assert_eq!(resumed["received_bytes"], 5);
+    let mut offset = 5;
+    for chunk in bytes[5..].chunks(first["transfer"]["chunk_bytes"].as_u64().unwrap() as usize) {
+        offset = processor
+            .receive_app_package_chunk(id, &secret, offset, Body::from(chunk.to_vec()))
+            .await
+            .unwrap();
+    }
+    let finished = call(tools, "apps_package_upload_finish", "finish", args.clone()).await;
+    assert_eq!(finished["status"], "finalized");
+    assert_eq!(
+        finished,
+        call(
+            tools,
+            "apps_package_upload_finish",
+            "finish-again",
+            args.clone()
+        )
+        .await
+    );
+    assert!(
+        processor
+            .receive_app_package_chunk(id, &secret, 0, Body::from("x"))
+            .await
+            .is_err()
+    );
+    let row = processor
+        .crud_store
+        .find_skill_upload_session(id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let preview = call(tools, "apps_preview", "preview", args.clone()).await;
+    assert_eq!(preview["mode"], "install", "{preview}");
+    assert_eq!(preview["package"]["version"], "1.0.0");
+    let cli = invoke_cli(processor, turn, "preview-cli", "apps_preview", args.clone())
+        .await
+        .unwrap();
+    assert_cli_matches(cli.structured_content.unwrap(), &preview);
+    let stale = call(
+        tools,
+        "apps_preview",
+        "wrong-target",
+        json!({"package_id":id,"app_id":"missing","expected_revision":1}),
+    )
+    .await;
+    assert_eq!(stale["ok"], false);
+    let mut conflict = start.clone();
+    conflict["compressed_size_bytes"] = json!(bytes.len() + 1);
+    assert_eq!(
+        call(tools, "apps_package_upload_start", "conflict", conflict).await["code"],
+        "apps.request_conflict"
+    );
+    for key in ["discard", "discard-again"] {
+        assert_eq!(
+            call(tools, "apps_package_discard", key, args.clone()).await["status"],
+            "aborted"
+        );
+    }
+    assert!(!std::path::Path::new(&row.payload_path).exists());
+    assert_eq!(
+        call(tools, "apps_list", "after-preview", json!({})).await["apps"],
+        json!([])
+    );
+    // Invalid data is diagnosed without returning the bytes or consuming an installation.
+    let mut invalid = start.clone();
+    invalid["request_id"] = json!("invalid");
+    invalid["compressed_size_bytes"] = json!(3);
+    invalid["sha256"] = json!(hex::encode(Sha256::digest(b"bad")));
+    let broken = call(tools, "apps_package_upload_start", "invalid-start", invalid).await;
+    let broken_id = broken["package_id"].as_str().unwrap();
+    processor
+        .receive_app_package_chunk(broken_id, &secret, 0, Body::from("bad"))
+        .await
+        .unwrap();
+    let args = json!({"package_id":broken_id});
+    call(
+        tools,
+        "apps_package_upload_finish",
+        "invalid-finish",
+        args.clone(),
+    )
+    .await;
+    let rejected = call(tools, "apps_preview", "invalid-preview", args.clone()).await;
+    assert_eq!(rejected["code"], "apps.invalid_archive");
+    assert_eq!(rejected["ok"], false);
+    let bad = processor
+        .crud_store
+        .find_skill_upload_session(broken_id)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(&bad.payload_path, b"BAD").unwrap();
+    assert_eq!(
+        call(tools, "apps_preview", "digest", args).await["code"],
+        "apps.package_digest"
+    );
+    processor
+        .cleanup_stale_skill_uploads_for_control(bad.expires_at_unix)
+        .await
+        .unwrap();
+    assert!(!std::path::Path::new(&bad.payload_path).exists());
+    assert_eq!(
+        processor
+            .crud_store
+            .find_skill_upload_session(broken_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "expired"
+    );
+    let mut pending = start;
+    pending["request_id"] = json!("pending");
+    call(tools, "apps_package_upload_start", "pending", pending).await["package_id"]
+        .as_str()
+        .unwrap()
+        .into()
 }

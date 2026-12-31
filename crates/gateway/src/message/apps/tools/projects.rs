@@ -12,40 +12,6 @@ use pioneer_tools::{ConfiguredToolSpec, ExecutionClass, PayloadKind, ToolError, 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-macro_rules! operations {
-    ($($variant:ident, $name:literal, $help:literal;)*)=>{
-        #[derive(Debug)]
-        pub(super) enum Request { $($variant(args::$variant),)* }
-        impl Request {
-            pub(super) fn parse(name:&str,value:Value)->Result<Self,ToolError>{
-                if value.is_object() && !value.as_object().unwrap().values().any(Value::is_null) {
-                    match name {
-                        $($name=> if let Ok(args)=serde_json::from_value(value) {return Ok(Self::$variant(args));},)*
-                        _=>{}
-                    }
-                }
-                Err(ToolError::invalid_arguments("Use the project operation schema. Omit unused fields."))
-            }
-        }
-
-        pub(super) fn specs()->Vec<ConfiguredToolSpec>{
-            vec![$({
-                let mut schema=json!(schemars::schema_for!(args::$variant));
-                let obj=schema.as_object_mut().unwrap();
-                obj.remove("$schema");
-                obj.remove("title");
-                for property in obj.get_mut("properties").unwrap().as_object_mut().unwrap().values_mut() {
-                    if let Some(types)=property["type"].as_array() && types.len()==2 && types[1]=="null" {
-                        property["type"]=types[0].clone();
-                    }
-                }
-                ConfiguredToolSpec::new(ToolSpec::new($name,$help,schema,PayloadKind::Function),
-                    if pioneer_tools::apps_mutation($name){ExecutionClass::Exclusive}else{ExecutionClass::Shared},
-                    pioneer_protocol::ToolOutputPolicySnapshot::for_tool_name($name))
-            }),*]
-        }
-    }
-}
 operations! {
     List, "apps_projects_list", "List your workspace projects, including unreleased apps. Follow next_after.";
     Get, "apps_project_get", "Inspect a project's head, source availability and unfinished copies.";

@@ -15,6 +15,12 @@ pub const APPS_DOMAIN_TOOL_NAMES: &[&str] = &[
     "apps_project_save",
     "apps_project_close",
     "apps_project_detach",
+    "apps_package_prepare",
+    "apps_package_upload_start",
+    "apps_package_upload_finish",
+    "apps_package_get",
+    "apps_package_discard",
+    "apps_preview",
 ];
 pub fn apps_mutation(name: &str) -> bool {
     matches!(
@@ -25,6 +31,10 @@ pub fn apps_mutation(name: &str) -> bool {
             | "apps_project_save"
             | "apps_project_close"
             | "apps_project_detach"
+            | "apps_package_prepare"
+            | "apps_package_upload_start"
+            | "apps_package_upload_finish"
+            | "apps_package_discard"
     )
 }
 pub const MEMORY_DOMAIN_TOOL_NAMES: &[&str] = &[

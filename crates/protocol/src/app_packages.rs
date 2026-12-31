@@ -1,0 +1,49 @@
+//! Agent operation arguments. Workspace and owner always come from the current turn.
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Prepare {
+    pub request_id: String,
+    pub source_path: String,
+    pub project_id: Option<String>,
+    pub revision_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UploadStart {
+    pub request_id: String,
+    pub compressed_size_bytes: u64,
+    pub sha256: String,
+    pub proof_sha256: String,
+    pub project_id: Option<String>,
+    pub revision_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UploadFinish {
+    pub package_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Get {
+    pub package_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Discard {
+    pub package_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Preview {
+    pub package_id: String,
+    pub app_id: Option<String>,
+    pub expected_revision: Option<i64>,
+}
