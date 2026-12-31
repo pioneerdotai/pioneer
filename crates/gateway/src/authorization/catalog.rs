@@ -606,7 +606,13 @@ fn internal_tool_records() -> impl Iterator<Item = AuthorizationCatalogRecord> {
                 if name.starts_with("apps_package_")
                     || matches!(
                         name,
-                        "apps_preview" | "apps_install" | "apps_start" | "apps_open"
+                        "apps_preview"
+                            | "apps_install"
+                            | "apps_start"
+                            | "apps_open"
+                            | "apps_update"
+                            | "apps_releases_list"
+                            | "apps_release_get"
                     )
                 {
                     "workspace_app_packages"

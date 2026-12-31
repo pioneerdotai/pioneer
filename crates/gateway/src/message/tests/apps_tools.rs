@@ -300,6 +300,15 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         assert!(native.get("logs").is_none());
         if name == "apps_get" {
             assert_eq!(native["origin"], "package");
+            assert!(native.get("release").is_none());
+            let history = thread_launch_choices::call(
+                &tools,
+                "apps_releases_list",
+                "no-provenance",
+                json!({"app_id":app}),
+            )
+            .await;
+            assert_eq!(history["releases"], json!([]));
             assert!(native["metadata"].is_object());
             assert_eq!(native["components"], seeded["components"]);
             assert_eq!(native["description"], seeded["description"]);
@@ -455,6 +464,27 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         .await
         .is_err()
     );
+    let denied_update = json!({"app_id":app, "package_id":pending, "expected_revision":1, "expected_fingerprint":"unused"});
+    assert!(
+        thread_launch_choices::invoke_with_mutation(
+            &tools,
+            "apps_update",
+            "update-revoked",
+            denied_update.clone(),
+            None
+        )
+        .await
+        .is_err()
+    );
+    let blocked_update = invoke_cli(
+        &processor,
+        turn,
+        "update-revoked",
+        "apps_update",
+        denied_update,
+    )
+    .await;
+    assert!(blocked_update.is_err() || blocked_update.unwrap().is_error);
     let blocked = invoke_cli(
         &processor,
         turn,
@@ -830,6 +860,18 @@ async fn exercise_install(
     assert_eq!(result["app"]["components"].as_array().unwrap().len(), 1);
     let app_id = result["app_id"].as_str().unwrap();
     let app = json!({"app_id":app_id});
+    let found = invoke_cli(
+        processor,
+        other_turn,
+        "discover-installed",
+        "apps_list",
+        json!({}),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(found["apps"][0]["id"], app_id);
     assert!(!std::path::Path::new(&row.payload_path).exists());
     assert!(
         processor
@@ -887,6 +929,332 @@ async fn exercise_install(
         "apps.no_ui"
     );
     assert!(call(tools, "apps_start", "start-install", app).await["runtime"]["state"].is_string());
+    Box::pin(exercise_update(
+        processor, tools, root, other_turn, project, &details,
+    ))
+    .await;
+}
+
+async fn exercise_update(
+    processor: &Arc<MessageProcessor>,
+    tools: &pioneer_agent::TurnToolMaterialization,
+    root: &std::path::Path,
+    other_turn: &str,
+    project: &JsonValue,
+    installed: &JsonValue,
+) {
+    use sha2::{Digest, Sha256};
+    use thread_launch_choices::call;
+    let app = installed["id"].as_str().unwrap();
+    let first = &installed["release"];
+    let project_id = &project["project_id"];
+    let parent = processor
+        .crud_store
+        .find_package_installation(app)
+        .await
+        .unwrap()
+        .unwrap();
+    let data = std::path::Path::new(&parent.data_path).join("customers.txt");
+    std::fs::write(&data, b"Alice").unwrap();
+
+    // Another thread has moved the source head since this release shipped.
+    let draft = call(
+        tools,
+        "apps_project_open",
+        "open-unpublished",
+        json!({
+            "request_id":"open-unpublished","project_id":project_id
+        }),
+    )
+    .await;
+    let changed = call(
+        tools,
+        "apps_project_edit",
+        "edit-unpublished",
+        json!({
+            "project_id":project_id,"copy_id":draft["copy_id"],"generation":draft["generation"],
+            "request_id":"edit-unpublished","path":"main","text":"unpublished"
+        }),
+    )
+    .await;
+    let unpublished = call(
+        tools,
+        "apps_project_save",
+        "save-unpublished",
+        json!({
+            "project_id":project_id,"copy_id":draft["copy_id"],"generation":changed["generation"],
+            "request_id":"save-unpublished","message":"Unreleased work"
+        }),
+    )
+    .await;
+    assert_eq!(unpublished["parent_id"], first["revision_id"]);
+    assert!(unpublished["revision_id"].is_string());
+    let copy = call(
+        tools,
+        "apps_project_open",
+        "open-installed",
+        json!({
+            "request_id":"open-installed","project_id":project_id,"revision_id":first["revision_id"]
+        }),
+    )
+    .await;
+    let edited = call(
+        tools,
+        "apps_project_edit",
+        "edit-release",
+        json!({
+            "project_id":project_id,"copy_id":copy["copy_id"],"generation":copy["generation"],
+            "request_id":"edit-release","path":"main","text":"reminders"
+        }),
+    )
+    .await;
+    let saved = call(
+        tools,
+        "apps_project_save",
+        "save-release",
+        json!({
+            "project_id":project_id,"copy_id":copy["copy_id"],"generation":edited["generation"],
+            "request_id":"save-release","message":"Reminders","preserve_head":true
+        }),
+    )
+    .await;
+    assert_eq!(saved["parent_id"], first["revision_id"]);
+    assert!(saved["revision_id"].is_string());
+    let source = root.join("release");
+    let manifest = source.join("app.json");
+    let original = std::fs::read(&manifest).unwrap();
+    let mut doc: JsonValue = serde_json::from_slice(&original).unwrap();
+    doc["version"] = json!("1.1.0");
+    std::fs::write(&manifest, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let mut active = installed.clone();
+    for (label, revision, secret) in [
+        ("reject", &saved["revision_id"], "f".repeat(64)),
+        ("recover", &saved["revision_id"], "9".repeat(64)),
+        ("upgrade", &saved["revision_id"], "d".repeat(64)),
+        ("return", &first["revision_id"], "e".repeat(64)),
+    ] {
+        if label == "return" {
+            std::fs::write(&manifest, &original).unwrap();
+            std::fs::write(&data, b"Alice and Bob").unwrap();
+        }
+        let bytes = build_test_directory_archive(&source);
+        let start = call(
+            tools,
+            "apps_package_upload_start",
+            label,
+            json!({
+                "request_id":label, "project_id":project_id,"revision_id":revision,
+                "sha256":hex::encode(Sha256::digest(&bytes)),"compressed_size_bytes":bytes.len(),
+                "proof_sha256":hex::encode(Sha256::digest(secret.as_bytes()))
+            }),
+        )
+        .await;
+        let package = start["package_id"].as_str().unwrap();
+        let mut offset = 0;
+        for chunk in bytes.chunks(start["transfer"]["chunk_bytes"].as_u64().unwrap() as usize) {
+            offset = processor
+                .receive_app_package_chunk(
+                    package,
+                    &secret,
+                    offset,
+                    axum::body::Body::from(chunk.to_vec()),
+                )
+                .await
+                .unwrap();
+        }
+        call(
+            tools,
+            "apps_package_upload_finish",
+            &format!("{label}-finish"),
+            json!({"package_id":package}),
+        )
+        .await;
+        let mut args =
+            json!({"package_id":package,"app_id":app,"expected_revision":active["revision"]});
+        let preview = call(
+            tools,
+            "apps_preview",
+            &format!("{label}-preview"),
+            args.clone(),
+        )
+        .await;
+        assert_eq!(preview["mode"], "update", "{preview}");
+        assert_eq!(preview["changes"]["unchanged"], false);
+        args["expected_fingerprint"] = preview["package"]["fingerprint"].clone();
+        if matches!(label, "reject" | "recover") {
+            let mut failed = crate::message::packages::REJECT_APP_ACTIVATION
+                .scope(
+                    label == "recover",
+                    call(
+                        tools,
+                        "apps_update",
+                        &format!("{label}-activation"),
+                        args.clone(),
+                    ),
+                )
+                .await;
+            if label == "recover" {
+                assert_eq!(failed["code"], "apps.recovery_failed", "{failed}");
+                assert_eq!(
+                    failed["release"]["diagnostic"]["code"],
+                    "apps.rollback_failed"
+                );
+                assert_eq!(failed["release"]["current"], false);
+                failed = call(tools, "apps_update", "resume-recovery", args.clone()).await;
+                assert_eq!(failed["replayed"], true);
+            }
+            assert_eq!(failed["code"], "apps.activation_rolled_back", "{failed}");
+            assert_eq!(failed["app"]["release"]["release_id"], first["release_id"]);
+            assert_eq!(std::fs::read_to_string(&data).unwrap(), "Alice");
+            let again = call(tools, "apps_update", &format!("retry-{label}"), args).await;
+            assert_eq!(again["release"]["state"], "rolled_back");
+            active = failed["app"].clone();
+            continue;
+        }
+        if label == "upgrade" {
+            let mut stale = args.clone();
+            stale["expected_revision"] = json!(parent.revision);
+            assert_eq!(
+                call(tools, "apps_update", "stale", stale).await["code"],
+                "plugins.stale"
+            );
+            let mut wrong = args.clone();
+            wrong["expected_fingerprint"] = json!("wrong");
+            assert_eq!(
+                call(tools, "apps_update", "wrong-hash", wrong).await["code"],
+                "plugins.fingerprint_changed"
+            );
+            assert!(
+                processor
+                    .crud_store
+                    .app_release(&parent.workspace_id, package)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        if label == "return" {
+            // Drop the native request at the last reversible checkpoint.
+            // Run the startup sweep and continue from a different CLI thread.
+            let entered = Arc::new(tokio::sync::Notify::new());
+            tokio::select! {
+                result = Box::pin(crate::message::packages::PAUSE_APP_ACTIVATION.scope(
+                    entered.clone(), call(tools, "apps_update", "pause-return", args.clone())
+                )) => panic!("activation finished before cancellation: {result}"),
+                _ = entered.notified() => {},
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("activation checkpoint not reached"),
+            }
+            processor
+                .crud_store
+                .interrupt_unfinished_plugins()
+                .await
+                .unwrap();
+            let interrupted = call(
+                tools,
+                "apps_release_get",
+                "interrupted-return",
+                json!({"app_id":app,"release_id":package}),
+            )
+            .await;
+            assert_eq!(interrupted["state"], "interrupted");
+            assert_eq!(interrupted["current"], false);
+        }
+        let applied = invoke_cli(
+            processor,
+            other_turn,
+            &format!("{label}-apply"),
+            "apps_update",
+            args.clone(),
+        )
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+        assert_eq!(applied["updated"], true, "{applied}");
+        assert_eq!(applied["replayed"], label == "return");
+        assert_eq!(
+            applied["release"]["previous_release_id"],
+            active["release"]["release_id"]
+        );
+        assert_eq!(applied["release"]["revision_id"], *revision);
+        assert_eq!(applied["app_id"], app);
+        let replay = call(tools, "apps_update", &format!("{label}-again"), args).await;
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["app"]["revision"], applied["app"]["revision"]);
+        active = applied["app"].clone();
+        assert_eq!(
+            active["components"][0]["skill_id"],
+            installed["components"][0]["skill_id"]
+        );
+        assert_eq!(active["release"]["release_id"], package);
+        assert_eq!(
+            std::fs::read_to_string(&data).unwrap(),
+            if label == "upgrade" {
+                "Alice"
+            } else {
+                "Alice and Bob"
+            }
+        );
+    }
+    let history = call(
+        tools,
+        "apps_releases_list",
+        "history-for-app",
+        json!({"app_id":app}),
+    )
+    .await;
+    assert_eq!(history["releases"].as_array().unwrap().len(), 5);
+    assert_eq!(history["releases"][0]["current"], true);
+    assert_eq!(history["releases"][2]["state"], "rolled_back");
+    assert_eq!(history["releases"][3]["state"], "rolled_back");
+    assert_eq!(history["releases"][4]["current"], false);
+    let prior = call(
+        tools,
+        "apps_releases_list",
+        "history-before-upgrade",
+        json!({
+            "app_id":app, "before_revision":history["releases"][1]["base_revision"]
+        }),
+    )
+    .await;
+    assert_eq!(prior["releases"].as_array().unwrap().len(), 3);
+    assert_eq!(prior["releases"][2]["release_id"], first["release_id"]);
+    let older = call(
+        tools,
+        "apps_release_get",
+        "first-release",
+        json!({"app_id":app,"release_id":first["release_id"]}),
+    )
+    .await;
+    assert_eq!(older["fingerprint"], active["release"]["fingerprint"]);
+    assert_eq!(older["current"], false);
+    let after = call(
+        tools,
+        "apps_project_get",
+        "unpublished",
+        json!({"project_id":project_id}),
+    )
+    .await;
+    assert_eq!(after["head_revision_id"], unpublished["revision_id"]);
+    let preserved = call(
+        tools,
+        "apps_project_read",
+        "read-unpublished",
+        json!({
+            "project_id":project_id,"revision_id":unpublished["revision_id"],"path":"main"
+        }),
+    )
+    .await;
+    assert_eq!(preserved["text"], "unpublished");
+    let exact = call(
+        tools,
+        "apps_project_read",
+        "saved-release",
+        json!({"project_id":project_id,"revision_id":saved["revision_id"],"path":"main"}),
+    )
+    .await;
+    assert_eq!(exact["text"], "reminders");
 }
 
 async fn exercise_delivery(

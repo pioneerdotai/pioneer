@@ -569,6 +569,52 @@ pub async fn finish_mutation(
         .map(crate::package_record::encode_operation_error));
     row.updated_at = Set(chrono::Utc::now().fixed_offset());
     row.update(db).await?;
+    // The same revision lock commits activation (including pending cleanup),
+    // restoration, or a recoverable interruption and its history entry.
+    // Rollback and Continue advance the technical revision. The journal keeps
+    // the attempted upload id even after the old package is republished.
+    if parent.kind == crate::PackageKind::App && parent.revision > 1 {
+        use pioneer_entity::app_release::{Column, Entity};
+        use sea_orm::sea_query::Expr;
+        let plan: serde_json::Value =
+            serde_json::from_str(parent.pending_json.as_deref().unwrap())?;
+        if matches!(plan["kind"].as_str(), Some("update" | "rollback_registry"))
+            && let Some(key) = plan["source_upload_id"].as_str()
+        {
+            let rollback = plan["kind"] == "rollback_registry";
+            let outcome = match (state, rollback) {
+                ("installed", false) if parent.source_upload_id == key => "installed",
+                ("installed", _) => "rolled_back",
+                (_, true) => "recovery_failed",
+                _ => "interrupted",
+            };
+            let diagnostic = match outcome {
+                "installed" => None,
+                "rolled_back" => Some(
+                    plan["update_failure"]
+                        .as_str()
+                        .unwrap_or("apps.activation_failed"),
+                ),
+                _ => error.as_deref(),
+            }
+            .filter(|s| {
+                s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+            });
+            Entity::update_many()
+                .filter(Column::Id.eq(key))
+                .filter(Column::AppId.eq(id))
+                .filter(Column::State.is_in(["updating", "interrupted", "recovery_failed"]))
+                .col_expr(Column::State, Expr::value(outcome))
+                .col_expr(
+                    Column::Diagnostic,
+                    Expr::value(diagnostic.map(str::to_owned)),
+                )
+                .exec(db)
+                .await?;
+        }
+    }
     if parent.kind == crate::PackageKind::App && parent.revision == 1 {
         use pioneer_entity::app_release;
         use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
@@ -653,11 +699,11 @@ pub async fn interrupt_unfinished(db: &sea_orm::DatabaseTransaction) -> Result<u
         .await?;
     let count = parents.len();
     for parent in parents {
-        if parent.kind == "app" && parent.revision == 1 {
+        if parent.kind == "app" {
             use pioneer_entity::app_release;
             app_release::Entity::update_many()
                 .filter(app_release::Column::AppId.eq(&parent.id))
-                .filter(app_release::Column::State.eq("installing"))
+                .filter(app_release::Column::State.is_in(["installing", "updating"]))
                 .col_expr(app_release::Column::State, Expr::value("interrupted"))
                 .exec(db)
                 .await?;

@@ -38,6 +38,7 @@ mod m20261230_000032_push_source_guards;
 mod m20261231_000033_app_projects;
 mod m20261231_000034_app_package_delivery;
 mod m20261231_000035_app_release;
+mod m20261231_000036_app_release_history;
 
 pub struct Migrator;
 
@@ -83,6 +84,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261231_000033_app_projects::Migration),
             Box::new(m20261231_000034_app_package_delivery::Migration),
             Box::new(m20261231_000035_app_release::Migration),
+            Box::new(m20261231_000036_app_release_history::Migration),
         ]
     }
 }

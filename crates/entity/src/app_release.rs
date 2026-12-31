@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
     pub id: String,
-    #[sea_orm(column_type = "Text")]
+    #[sea_orm(column_type = "Text", unique_key = "app_release_revision")]
     pub app_id: String,
     #[sea_orm(column_type = "Text")]
     pub workspace_id: String,
@@ -28,6 +28,12 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub revision_id: Option<String>,
     pub created_at: i64,
+    #[sea_orm(unique_key = "app_release_revision")]
+    pub base_revision: i64,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub previous_release_id: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub diagnostic: Option<String>,
     #[sea_orm(
         belongs_to,
         from = "app_id",

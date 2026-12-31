@@ -1,6 +1,6 @@
 # Develop and inspect Apps with an agent
 
-This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.3.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
+This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.4.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
 
 ## Discover a target
 
@@ -126,3 +126,41 @@ The response includes `app_id`, `installed`, `app` and `runtime`. If a reply is 
 Select **Apps** in the new thread and call `apps_get` with the installation ID. Its `release` identifies the installed package, version, fingerprint, archive SHA-256 and time. The installing user can also see the source project and revision when supplied and permitted. The link survives upload cleanup. The project stays private to its owner.
 
 To look up installations from a project, call `apps_project_get` with `project_id`. Read `installations` and pass `next_after_release` as `after_release` for the next page. A saved source revision, a published release and the installation's technical revision have different lifetimes. Saving more source changes leaves the installed release untouched. Update previews remain read-only.
+
+## Update an installed App
+
+Select **Apps** in an ordinary thread. Check `apps_capabilities.operations` for the tools available to this turn. The `updates` and `release_history` flags reflect access. `activation_recovery` describes the Gateway's recovery support. A registry installation keeps its original update channel. Use the Dev Apps workflow for a development installation.
+
+1. Find the installation with `apps_list`. Read `apps_get` and keep its `id` and numeric `revision`. The installation revision changes when someone modifies the installation. It is separate from the version string in the manifest.
+2. Use `release.project_id` and `release.revision_id` to open the released sources with `apps_project_open`. The project head may contain unrelated work. If the release has no accessible source reference, locate an authorized checkout or ask the user where to find the source. A package fingerprint alone cannot identify a source revision.
+3. Work in a separate copy. If the head has advanced, pass `"preserve_head": true` to `apps_project_save` to save a revision based on the copy's original revision and leave the project head untouched. Use the returned revision ID for this build. The project history includes these revisions.
+4. Build and check the candidate using the project's own tools. Prepare a package with its project and revision IDs. Call `apps_preview` with the package ID, installation ID and observed installation revision.
+5. Review component changes and `changes.previous_resources`, `changes.requested_resources` and `changes.runtime_changed`. Check for sign-in changes, removals and identity resets. When `confirm_changes_required` is true, review the effects with the user before setting `confirm_changes`. The turn's approval policy still applies.
+
+For example, if the installation revision was 7, the agent can call `apps_update` with these arguments after a successful preview.
+
+```json
+{
+  "app_id": "<installation id>",
+  "expected_revision": 7,
+  "package_id": "<staged package id>",
+  "expected_fingerprint": "<package.fingerprint from preview>",
+  "confirm_changes": false
+}
+```
+
+A stale revision requires a fresh comparison. If another agent is using the App, `apps.in_use` leaves the installation alone. Retry when it is idle. Check the package expiry before retrying a request that never started. No update is queued.
+
+After a lost reply, repeat the original arguments. The Gateway uses the package ID to find the saved outcome or resume the exact pending update. If `unchanged` is true, the verified package already matches the installation. The original source reference stays in place. If `updated` is true, the release passed activation. Check `release.current` before describing a replay as the active release. Check `runtime` and `app.configuration_required` separately. Call `apps_open` with the same installation ID for an App with a UI.
+
+### Inspect releases and recover from a failed update
+
+Call `apps_releases_list` with `app_id`. Pass a non-null `next_before_revision` as `before_revision` to read older entries. Use `apps_release_get` with `app_id` and `release_id` for one entry. The history covers recorded agent deliveries, including failed activations. Each entry includes the outcome and the previous release ID when known. Only the project owner with source access can see its project and source revision IDs. Repeating a version label or building identical files does not establish which source revision was installed.
+
+The Gateway checkpoints managed files and resources before the candidate can modify them. If activation fails, it attempts to restore the previous package, components and managed data. External services need their own recovery strategy.
+
+- `apps.activation_rolled_back` means the previous state was restored. Inspect the release diagnostic before preparing a corrected build.
+- `apps.update_pending` means the outcome is unsettled. Inspect `apps_get.update` or `apps_runtime_info.update` and retry the original request.
+- `apps.recovery_failed` means restoration still needs attention. Keep the installation and its checkpoint. Inspect the diagnostic and resolve the cause before retrying.
+
+To bring back an earlier feature after a successful update, open the older revision and check it against today's data. Adapt the code or supply a compatible migration as needed. If you already have a compatible archive, stage it with a fresh package ID. Preview and apply it as a new release. Restoring yesterday's database could erase records created since then.

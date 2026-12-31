@@ -66,3 +66,28 @@ pub struct Start {
 pub struct Open {
     pub app_id: String,
 }
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Update {
+    pub app_id: String,
+    pub expected_revision: i64,
+    pub package_id: String,
+    pub expected_fingerprint: String,
+    #[serde(default)]
+    pub confirm_changes: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReleasesList {
+    pub app_id: String,
+    pub before_revision: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseGet {
+    pub app_id: String,
+    pub release_id: String,
+}

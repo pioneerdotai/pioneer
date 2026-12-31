@@ -1,4 +1,4 @@
-use super::{Access, AppsHandler, PAGE_SIZE, sources};
+use super::{Access, AppsHandler, PAGE_SIZE, releases, sources};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pioneer_apps::project::{MAX_FILE_BYTES, MAX_FILES, validate_path};
@@ -20,7 +20,7 @@ operations! {
     History, "apps_project_history", "List immutable source revisions, newest first. Follow next_after.";
     Read, "apps_project_read", "List files or read a bounded chunk from a portable draft or saved revision.";
     Edit, "apps_project_edit", "Write or delete one file in a portable draft at its current generation. Use a new request_id per edit.";
-    Save, "apps_project_save", "Save an immutable source revision. Use a new request_id per change. Check head before resolving conflicts.";
+    Save, "apps_project_save", "Save an immutable source revision. Use a new request_id per change. Check head before resolving conflicts. Use preserve_head to save from a released revision without replacing unpublished work.";
     Close, "apps_project_close", "Keep a draft for later or explicitly discard the working copy and all unsaved files.";
     Detach, "apps_project_detach", "Disconnect an external source. Retain saved history, drafts and the author's files.";
 }
@@ -227,13 +227,11 @@ impl Session<'_> {
             let installations = rows
                 .into_iter()
                 .map(|(r, app)| {
-                    let current = app.source_upload_id == r.id
-                        && app.package_fingerprint == r.fingerprint
-                        && app.execution_committed();
+                    let current = releases::current(&app, &r);
                     json!({
                         "release_id": r.id, "app_id": app.id, "version": r.version,
                         "revision_id": r.revision_id, "fingerprint": r.fingerprint,
-                        "state": app.state, "current": current
+                        "state": app.state, "release_state":r.state, "current":current
                     })
                 })
                 .collect::<Vec<_>>();
@@ -610,7 +608,11 @@ impl Session<'_> {
             "apps.invalid_revision"
         );
         let expected = a.expected_head.or_else(|| c.base_revision_id.clone());
-        if p.head_revision_id != expected {
+        ensure!(
+            !a.preserve_head || (c.base_revision_id.is_some() && c.base_revision_id == expected),
+            "apps.invalid_revision"
+        );
+        if !a.preserve_head && p.head_revision_id != expected {
             return Ok(conflict(&p, &c));
         }
         let local = c.mode == "local";
@@ -633,6 +635,7 @@ impl Session<'_> {
         let source = (self.local().is_ok() && p.source_commit.is_some()).then(|| p.clone());
         let current = sources::oid(&c.tree_oid)?;
         let message = a.message.clone();
+        let side_revision = a.preserve_head.then(|| id.clone());
         let (tree_oid, commit_oid, exact) = self
             .writer()?
             .run(move |repo| {
@@ -671,6 +674,9 @@ impl Session<'_> {
                     false
                 };
                 let commit = sources::commit(repo, tree_id, parent, &message)?;
+                if let Some(key) = side_revision {
+                    sources::pin_release_revision(repo, &key, commit)?;
+                }
                 Ok((tree_id.to_string(), sources::stage(repo, commit)?, exact))
             })
             .await?;
@@ -688,7 +694,7 @@ impl Session<'_> {
             git_subdirectory: if exact { p.subdirectory.clone() } else { None },
         };
         self.recheck(local || exact).await?;
-        match self.repo.save(&c, rev).await {
+        match self.repo.save_revision(&c, rev, a.preserve_head).await {
             Ok(row) => Ok(saved(&row)),
             Err(e) if e.to_string() == "apps.head_conflict" => {
                 Ok(conflict(&self.repo.get(&p.id).await?, &c))

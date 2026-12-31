@@ -38,6 +38,7 @@ macro_rules! operations {
 mod delivery;
 pub(in crate::message) use delivery::UploadGrant;
 mod projects;
+mod releases;
 mod sources;
 use super::MessageProcessor;
 use crate::{auth::AuthenticatedSessionPrincipal, authorization::ResourceAction};
@@ -54,7 +55,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) const SKILL_ID: &str = "ApPs4mQ8xN3bV7kL9sT2w";
-pub(crate) const SKILL_VERSION: &str = "1.3.0";
+pub(crate) const SKILL_VERSION: &str = "1.4.0";
 const PAGE_SIZE: usize = 20;
 
 pub(crate) fn selected(bindings: &[TurnSkillBinding]) -> bool {
@@ -178,7 +179,13 @@ impl Operation {
         if name.starts_with("apps_package_")
             || matches!(
                 name,
-                "apps_preview" | "apps_install" | "apps_start" | "apps_open"
+                "apps_preview"
+                    | "apps_install"
+                    | "apps_update"
+                    | "apps_start"
+                    | "apps_open"
+                    | "apps_releases_list"
+                    | "apps_release_get"
             )
         {
             return delivery::Request::parse(name, arguments).map(Self::Delivery);
@@ -227,9 +234,9 @@ fn retain_permitted_results(operations: &mut Vec<&'static str>) {
     let details = operations.contains(&"apps_get");
     let runtime = operations.contains(&"apps_runtime_info");
     operations.retain(|op| match *op {
-        "apps_install" => details && runtime,
+        "apps_install" | "apps_update" => details && runtime,
         "apps_start" => runtime,
-        "apps_open" => details,
+        "apps_open" | "apps_releases_list" | "apps_release_get" => details,
         _ => true,
     });
 }
@@ -291,7 +298,9 @@ impl MessageProcessor {
         let operations = APPS_DOMAIN_TOOL_NAMES
             .iter()
             .copied()
-            .filter(|name| manage || !matches!(*name, "apps_install" | "apps_start"))
+            .filter(|name| {
+                manage || !matches!(*name, "apps_install" | "apps_update" | "apps_start")
+            })
             .filter(|name| pioneer_tools::policy_denies_tool_name(policy, name).is_none())
             .collect();
         Ok(Access {
@@ -417,6 +426,10 @@ impl MessageProcessor {
             local_package_prepare: access.local
                 && access.operations.contains(&"apps_package_prepare"),
             package_ttl_seconds: delivery.upload_ttl_secs,
+            updates: access.operations.contains(&"apps_update"),
+            activation_recovery: true,
+            release_history: access.operations.contains(&"apps_releases_list")
+                && access.operations.contains(&"apps_release_get"),
             development: AppsDevelopment {
                 local_dev_app: endpoint_configured
                     && access.principal.kind == PrincipalKind::Superuser,
@@ -531,6 +544,21 @@ fn page(apps: Vec<AppItem>, mut more: bool) -> Value {
 fn notice(raw: &str) -> Value {
     let code = raw.split_once(':').map_or(raw, |(code, _)| code);
     let message = match code {
+        "apps.activation_failed" | "apps.activation_interrupted" => {
+            "The candidate could not be activated."
+        }
+        "apps.recovery_requires_manager" | "apps.rollback_failed" => {
+            "Recovery needs an authorized retry."
+        }
+        "apps.data_checkpoint_failed" => "The managed data checkpoint is unavailable.",
+        "apps.stop_failed" => "Previous execution did not stop cleanly.",
+        "apps.session_changed" => "The active session changed during shutdown.",
+        "apps.switch_failed" => "Release files could not be switched.",
+        "apps.components_failed" => "The updated components could not be applied.",
+        "plugins.package_changed" => "The installed package changed during activation.",
+        "apps.mcp_probe_failed" => "An updated MCP component failed its readiness check.",
+        "plugins.interrupted" => "Retry the original operation to recover the interrupted release.",
+        "plugins.component_install_failed" => "A component could not be installed.",
         "components_unavailable" => "Some components are unavailable.",
         "registry_cleanup_pending" => "The release is active. Retired resources await cleanup.",
         "app_package_unavailable" | "apps.package_changed" | "fresh_package_required" => {
@@ -590,6 +618,20 @@ pub(in crate::message) struct AppsHandler {
 }
 
 impl AppsHandler {
+    pub(in crate::message) async fn admit_update(
+        &self,
+        workspace: &str,
+        principal: &AuthenticatedSessionPrincipal,
+    ) -> Result<()> {
+        let access = self.authorize("apps_update").await?;
+        ensure!(
+            workspace == self.context.workspace_id
+                && principal.principal_id == access.principal.principal_id,
+            "apps.unavailable"
+        );
+        Ok(())
+    }
+
     pub(in crate::message) async fn admit_install(
         &self,
         workspace: &str,
@@ -617,46 +659,26 @@ impl AppsHandler {
             .await?;
         let revision = item.revision;
         let mut value = details(AppItem::from_package(item), origin, measure);
+        let (parent, latest) = self.release_status(app_id).await?;
+        ensure!(parent.revision == revision, "plugins.stale");
         let store = &self.processor.crud_store;
-        if let Some(parent) = store.find_package_installation(app_id).await?.filter(|p| {
-            p.revision == revision && p.workspace_id == *workspace && p.kind == PackageKind::App
-        }) && let Some(r) = store
-            .app_release(workspace, &parent.source_upload_id)
-            .await?
-            && r.app_id == app_id
-            && r.fingerprint == parent.package_fingerprint
-        {
-            let mut release = json!({"release_id":r.id,"version":r.version,"state":r.state,"fingerprint":r.fingerprint,"sha256":r.sha256,"created_at":r.created_at});
-            if r.principal_id == access.principal.principal_id.as_str()
-                || access.principal.kind == PrincipalKind::Superuser
-            {
-                release["initiated_by"] = json!(r.principal_id);
-                release["package_id"] = json!(r.id);
-            }
-            if r.principal_id == access.principal.principal_id.as_str()
-                && access.operations.contains(&"apps_project_get")
-                && access.operations.contains(&"apps_project_read")
-            {
-                release["project_id"] = json!(r.project_id);
-                release["revision_id"] = json!(r.revision_id);
-            }
-            value["release"] = release;
+        let active = if parent.execution_committed() {
+            store
+                .app_release(workspace, &parent.source_upload_id)
+                .await?
+                .filter(|r| releases::current(&parent, r))
+        } else {
+            None
+        };
+        let current = self.authorize("apps_get").await?;
+        ensure!(
+            current.principal.principal_id == access.principal.principal_id,
+            "apps.unavailable"
+        );
+        if let Some(r) = active {
+            value["release"] = releases::project(&current, &parent, &r);
         }
-        if value.get("release").is_some() {
-            let current = self.authorize("apps_get").await?;
-            ensure!(
-                current.principal.principal_id == access.principal.principal_id,
-                "apps.unavailable"
-            );
-            if !current.operations.contains(&"apps_project_read")
-                || !current.operations.contains(&"apps_project_get")
-            {
-                if let Some(release) = value["release"].as_object_mut() {
-                    release.remove("project_id");
-                    release.remove("revision_id");
-                }
-            }
-        }
+        value["update"] = releases::status(&parent, latest.as_ref());
         Ok(value)
     }
 
@@ -722,8 +744,15 @@ impl AppsHandler {
                 let info = processor
                     .app_runtime_info_for(workspace, &app_id, false)
                     .await?;
-                json!({"app_id":app_id,"state":info.state,"execution_id":info.execution_id,
-                    "diagnostic":info.diagnostic.as_deref().map(notice)})
+                let mut value = json!({"app_id":app_id,"state":info.state,"execution_id":info.execution_id,
+                    "diagnostic":info.diagnostic.as_deref().map(notice)});
+                if access.operations.contains(&"apps_get") {
+                    let (parent, latest) = self.release_status(&app_id).await?;
+                    self.authorize("apps_get").await?;
+                    value["update"] = releases::status(&parent, latest.as_ref());
+                }
+                self.authorize("apps_runtime_info").await?;
+                value
             }
         })
     }
@@ -806,12 +835,31 @@ mod tests {
 
     #[test]
     fn partial_catalog_cannot_authorize_mutations_with_hidden_results() {
-        let mut ops = vec!["apps_get", "apps_open", "apps_install", "apps_start"];
+        let mut ops = vec![
+            "apps_get",
+            "apps_open",
+            "apps_install",
+            "apps_update",
+            "apps_start",
+            "apps_releases_list",
+            "apps_release_get",
+        ];
         retain_permitted_results(&mut ops);
-        assert_eq!(ops, ["apps_get", "apps_open"]);
+        assert_eq!(
+            ops,
+            [
+                "apps_get",
+                "apps_open",
+                "apps_releases_list",
+                "apps_release_get"
+            ]
+        );
         let mut ops = vec![
             "apps_runtime_info",
             "apps_open",
+            "apps_update",
+            "apps_releases_list",
+            "apps_release_get",
             "apps_install",
             "apps_start",
         ];
@@ -834,6 +882,11 @@ mod tests {
             assert_eq!(spec.spec.parameters["additionalProperties"], false);
             let mut args = match name.as_str() {
                 "apps_capabilities" | "apps_list" => json!({}),
+                "apps_update" => {
+                    json!({"app_id":"id","expected_revision":1,"package_id":"pkg","expected_fingerprint":"hash"})
+                }
+                "apps_release_get" => json!({"app_id":"id","release_id":"pkg"}),
+                "apps_releases_list" => json!({"app_id":"id"}),
                 "apps_install" => json!({"package_id":"id","expected_fingerprint":"expected"}),
                 "apps_start" | "apps_open" | "apps_get" | "apps_runtime_info" => {
                     json!({"app_id":"id"})

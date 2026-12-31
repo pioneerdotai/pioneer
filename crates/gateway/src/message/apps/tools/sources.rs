@@ -182,6 +182,16 @@ fn pin(repo: &Repository, name: &str, target: ObjectId) -> Result<()> {
     Ok(())
 }
 
+// A release based on an older revision is not necessarily an ancestor of
+// HEAD. Pin its commit before publishing the source revision in PostgreSQL.
+pub(super) fn pin_release_revision(
+    repo: &Repository,
+    revision: &str,
+    commit: ObjectId,
+) -> Result<()> {
+    pin(repo, &format!("refs/pioneer/revisions/{revision}"), commit)
+}
+
 pub(super) fn stage(repo: &Repository, target: ObjectId) -> Result<String> {
     pin(repo, PENDING, target)?;
     Ok(target.to_string())

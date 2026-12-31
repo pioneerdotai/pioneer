@@ -30,6 +30,9 @@ operations! {
     Install, "apps_install", "Install and start the exact package checked by apps_preview. Supply package.fingerprint. Retry with the identical pair after a lost response. Check installed and runtime separately.";
     Start, "apps_start", "Start or retry an enabled installed App by installation ID. Check runtime.state and diagnostics.";
     Open, "apps_open", "Get an Open button for an App with a UI. Append message_action verbatim after a blank line at the end of your reply. The user opens it on their device.";
+    Update, "apps_update", "Apply the exact previewed package_id and expected_fingerprint to app_id at expected_revision. Review confirm_changes_required before accepting changes to components, authorizations or resources. Retry the same arguments after interruption.";
+    ReleasesList, "apps_releases_list", "List App releases newest first, including failed activation attempts. Pass next_before_revision as before_revision for the next page.";
+    ReleaseGet, "apps_release_get", "Read a release and its source revision when permitted. Only current=true identifies the active release.";
 }
 
 const START: &str = "apps_package_upload_start";
@@ -91,6 +94,22 @@ fn diagnostic(code: &str) -> Option<Value> {
         "apps.not_startable" => {
             "The App is disabled, in development or has an unfinished operation. Inspect apps_get."
         }
+        "apps.in_use" => {
+            "An agent is using this app. Retry from a separate thread once it is idle."
+        }
+        "plugins.confirm_changes" => {
+            "Review component, authorization and resource changes in apps_preview before confirming."
+        }
+        "apps.update_unavailable" => {
+            "Use the original installation channel. Development and registry apps require their own update path."
+        }
+        "apps.update_failed" => {
+            "Check the app and release status before retrying the same request."
+        }
+        "apps.release_unavailable" => "Check the app and release IDs in this workspace.",
+        "plugins.stale_or_upload_unavailable" => {
+            "Refresh the app revision and verify that the staged package is still available."
+        }
         "apps.busy" => "An operation is in progress. Retry with the same ID.",
         "apps.invalid_transfer" => {
             "Use a new request_id for each build, a positive size within archive_bytes and two lowercase SHA-256 values."
@@ -132,9 +151,10 @@ fn diagnostic(code: &str) -> Option<Value> {
         "plugins.busy" | "package_delivery.busy" | "apps.install_busy" => {
             "The Gateway is busy. Retry the operation."
         }
-        "plugins.package_changed"
-        | "plugins.fingerprint_changed"
-        | "plugins.use_continue_or_remove" => {
+        "plugins.fingerprint_changed" => {
+            "Preview this package again and verify its fingerprint before updating."
+        }
+        "plugins.package_changed" | "plugins.use_continue_or_remove" => {
             "Resolve the pending installation or restore the original package before previewing."
         }
         "apps.slug_immutable" => {
@@ -176,6 +196,10 @@ fn open_action_does_not_forward_app_metadata_or_view_credentials() {
         open_action("workspace", "app", &app).unwrap(),
         json!({"ok":true,"app_id":"app","message_action":"[[pioneer-app:workspace:app]]"})
     );
+    let original = open_action("workspace", "app", &app).unwrap();
+    app["revision"] = json!(8);
+    app["release"] = json!({"release_id":"new-release","version":"2.0.0"});
+    assert_eq!(original, open_action("workspace", "app", &app).unwrap());
     app["enabled"] = json!(false);
     assert!(open_action("workspace", "app", &app).is_err());
     app["metadata"]["app"]["has_ui"] = json!(false);
@@ -297,6 +321,125 @@ impl Session<'_> {
         let app = self.handler.app_details(&self.access, id, false).await?;
         open_action(self.workspace(), id, &app)
     }
+    async fn history(&self, app: &str, before: Option<i64>, id: Option<&str>) -> Result<Value> {
+        let parent = self.handler.release_parent(app).await?;
+        let store = &self.handler.processor.crud_store;
+        if let Some(id) = id {
+            let row = store
+                .app_release(self.workspace(), id)
+                .await?
+                .filter(|r| r.app_id == app)
+                .context("apps.release_unavailable")?;
+            let access = self.handler.authorize(self.name).await?;
+            return Ok(releases::project(&access, &parent, &row));
+        }
+        let mut rows = store
+            .app_release_page(self.workspace(), app, before, (PAGE_SIZE + 1) as u64)
+            .await?;
+        let more = rows.len() > PAGE_SIZE;
+        rows.truncate(PAGE_SIZE);
+        let access = self.handler.authorize(self.name).await?;
+        Ok(json!({
+            "app_id":app,
+            "releases":rows.iter().map(|r|releases::project(&access,&parent,r)).collect::<Vec<_>>(),
+            "next_before_revision":rows.last().filter(|_|more).map(|r|r.base_revision)
+        }))
+    }
+
+    async fn update(&self, args: &args::Update, upload: Option<&Upload>) -> Result<Value> {
+        let processor = &self.handler.processor;
+        let store = &processor.crud_store;
+        let app = &args.app_id;
+        let parent = self.handler.release_parent(app).await?;
+        let replayed = upload.is_none();
+        let pending = if replayed {
+            let r = store
+                .app_release(self.workspace(), &args.package_id)
+                .await?
+                .context("apps.release_unavailable")?;
+            ensure!(
+                r.app_id == *app
+                    && r.principal_id == self.principal()
+                    && r.base_revision == args.expected_revision
+                    && r.base_revision > 0,
+                "apps.request_conflict"
+            );
+            ensure!(
+                r.fingerprint == args.expected_fingerprint,
+                "apps.fingerprint_mismatch"
+            );
+            matches!(
+                r.state.as_str(),
+                "updating" | "interrupted" | "recovery_failed"
+            )
+        } else {
+            ensure!(parent.revision == args.expected_revision, "plugins.stale");
+            true
+        };
+
+        let mut failure = None;
+        if pending {
+            self.recheck().await?;
+            let result = processor
+                .update_agent_app(
+                    self.handler,
+                    &self.access.principal,
+                    self.workspace(),
+                    args,
+                    upload,
+                    parent.revision,
+                )
+                .await;
+            if let Err(err) = result {
+                if err.error.message == "apps.unchanged" {
+                    return Ok(
+                        json!({"ok":true,"app_id":app,"updated":false,"unchanged":true,"replayed":false,
+                        "app":self.handler.app_details(&self.access,app,false).await?,"runtime":self.status(app).await?}),
+                    );
+                }
+                failure = Some(
+                    diagnostic(&err.error.message)
+                        .unwrap_or_else(|| json!({"ok":false,"code":"apps.update_failed"})),
+                );
+            }
+        }
+        let Some(receipt) = store
+            .app_release(self.workspace(), &args.package_id)
+            .await?
+            .filter(|r| {
+                r.app_id == *app
+                    && r.principal_id == self.principal()
+                    && r.fingerprint == args.expected_fingerprint
+                    && r.base_revision == args.expected_revision
+            })
+        else {
+            return Ok(failure.unwrap_or_else(|| json!({"ok":false,"code":"apps.update_failed"})));
+        };
+        if let Some(upload) = upload {
+            let _ = processor.cleanup_upload_artifacts(upload).await;
+        }
+        let current = self.handler.release_parent(app).await?;
+        let details = self.handler.app_details(&self.access, app, false).await?;
+        let access = self.handler.authorize(self.name).await?;
+        let updated = receipt.state == "installed";
+        let mut response = json!({
+            "ok":updated, "updated":updated,"app_id":app,"replayed":replayed,
+            "release":releases::project(&access,&current,&receipt),
+            "app":details,"runtime":self.status(app).await?
+        });
+        if !updated {
+            response["code"] = json!(match receipt.state.as_str() {
+                "rolled_back" => "apps.activation_rolled_back",
+                "recovery_failed" => "apps.recovery_failed",
+                _ => "apps.update_pending",
+            });
+            if let Some(reason) = failure {
+                response["reason"] = reason;
+            }
+        }
+        Ok(response)
+    }
+
     async fn execute(&self, request: Request) -> Result<Value> {
         let processor = &self.handler.processor;
         let id = match &request {
@@ -328,6 +471,21 @@ impl Session<'_> {
                     .stage(&a.request_id, None, Some(a), &a.project_id, &a.revision_id)
                     .await;
             }
+            Request::Update(a) => {
+                ensure!(
+                    a.expected_revision > 0
+                        && !a.app_id.trim().is_empty()
+                        && !a.expected_fingerprint.is_empty(),
+                    "apps.preview_target"
+                );
+                &a.package_id
+            }
+            Request::ReleasesList(a) => {
+                return self.history(&a.app_id, a.before_revision, None).await;
+            }
+            Request::ReleaseGet(a) => {
+                return self.history(&a.app_id, None, Some(&a.release_id)).await;
+            }
             Request::Install(a) => &a.package_id,
             Request::Start(a) => return self.start(&a.app_id).await,
             Request::Open(a) => return self.open(&a.app_id).await,
@@ -339,11 +497,16 @@ impl Session<'_> {
         ensure!(is_lower_hex_sha256(id), "apps.package_unavailable");
         let _guard = processor.acquire_skill_upload_lock(id).await;
         let store = &processor.crud_store;
+        if let Request::Update(a) = &request
+            && store.app_release(self.workspace(), id).await?.is_some()
+        {
+            return Box::pin(self.update(a, None)).await;
+        }
         if let Request::Install(a) = &request
             && let Some(r) = store.app_release(self.workspace(), id).await?
         {
             ensure!(
-                r.principal_id == self.principal(),
+                r.base_revision == 0 && r.principal_id == self.principal(),
                 "apps.package_unavailable"
             );
             ensure!(
@@ -441,6 +604,9 @@ impl Session<'_> {
             row.status == UPLOAD_STATUS_FINALIZED,
             "apps.package_incomplete"
         );
+        if let Request::Update(a) = &request {
+            return Box::pin(self.update(a, Some(&row))).await;
+        }
         if let Request::Install(a) = &request {
             let result = processor
                 .install_agent_package(
@@ -454,7 +620,8 @@ impl Session<'_> {
                 Ok(item) => item.id,
                 Err(err) => {
                     if let Some(r) = store.app_release(self.workspace(), id).await?.filter(|r| {
-                        r.principal_id == self.principal()
+                        r.base_revision == 0
+                            && r.principal_id == self.principal()
                             && r.fingerprint == a.expected_fingerprint
                     }) {
                         return self.installation(&r.app_id, true).await;

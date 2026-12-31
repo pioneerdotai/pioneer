@@ -824,7 +824,9 @@ async fn app_release_receipts_do_not_depend_on_temporary_uploads() -> Result<()>
             assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM app_release",[]).await?,0);
             assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_constraint WHERE conrelid='app_release'::regclass AND contype='f' AND confrelid='package_installation'::regclass AND confdeltype='c'",[]).await?,1);
             assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_constraint WHERE conrelid='app_release'::regclass AND confrelid='skill_upload_session'::regclass",[]).await?,0);
-            Migrator::down(db,Some(1)).await?;
+            Migrator::up(db,Some(1)).await?;
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_indexes WHERE tablename='app_release' AND indexname='app_release_revision'",[]).await?,1);
+            Migrator::down(db,Some(2)).await?;
         }
         Migrator::up(db,None).await?;
         Ok(())

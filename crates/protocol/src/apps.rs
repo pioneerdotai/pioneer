@@ -15,6 +15,12 @@ use serde::{Deserialize, Serialize};
 /// Workspace-scoped discovery contract. The caller supplies no host or identity.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AppsCapabilities {
+    #[serde(default)]
+    pub updates: bool,
+    #[serde(default)]
+    pub activation_recovery: bool,
+    #[serde(default)]
+    pub release_history: bool,
     pub gateway_version: String,
     pub skill_version: String,
     pub reference: String,

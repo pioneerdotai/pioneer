@@ -5469,7 +5469,12 @@ impl MessageProcessor {
                 .into_iter()
                 .map(move |spec| (family, spec))
         }) {
-            if !apps_manage && matches!(spec.spec.name.as_str(), "apps_install" | "apps_start") {
+            if !apps_manage
+                && matches!(
+                    spec.spec.name.as_str(),
+                    "apps_install" | "apps_update" | "apps_start"
+                )
+            {
                 continue;
             }
             let thread_reader = family.is_thread_reader(&spec.spec.name);

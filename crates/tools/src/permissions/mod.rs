@@ -609,7 +609,7 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
 
     Some(PermissionIntent {
         action: match tool_name {
-            "apps_install" => PermissionActionKind::FileWrite,
+            "apps_install" | "apps_update" => PermissionActionKind::FileWrite,
             "apps_start" => PermissionActionKind::ShellCommand,
             _ => PermissionActionKind::Internal,
         },
@@ -1860,7 +1860,10 @@ impl ToolPermissionEvaluator for ProfileToolPermissionEvaluator {
         }
         let policy = &context.permission_profile.effective_policy;
         let mut behavior = behavior_for_action(policy, intent.action);
-        if invocation.tool_name == "apps_install" {
+        if matches!(
+            invocation.tool_name.as_str(),
+            "apps_install" | "apps_update"
+        ) {
             behavior = most_restrictive_behavior(
                 behavior,
                 most_restrictive_behavior(policy.shell_command, policy.mcp_write_or_unknown),
@@ -2054,9 +2057,11 @@ pub fn policy_denies_tool_name(
 ) -> Option<String> {
     let name = tool_name.trim();
     let normalized = name.to_ascii_lowercase();
-    if (matches!(normalized.as_str(), "apps_install" | "apps_start")
-        && policy.shell_command == pioneer_protocol::PermissionBehavior::Deny)
-        || (normalized == "apps_install"
+    if (matches!(
+        normalized.as_str(),
+        "apps_install" | "apps_update" | "apps_start"
+    ) && policy.shell_command == pioneer_protocol::PermissionBehavior::Deny)
+        || (matches!(normalized.as_str(), "apps_install" | "apps_update")
             && [policy.file_write, policy.mcp_write_or_unknown]
                 .contains(&pioneer_protocol::PermissionBehavior::Deny))
     {
@@ -2353,6 +2358,9 @@ mod tests {
             ("apps_install", PermissionActionKind::FileWrite),
             ("apps_start", PermissionActionKind::ShellCommand),
             ("apps_open", PermissionActionKind::Internal),
+            ("apps_update", PermissionActionKind::FileWrite),
+            ("apps_release_get", PermissionActionKind::Internal),
+            ("apps_releases_list", PermissionActionKind::Internal),
             ("read_skill", PermissionActionKind::Internal),
             ("threads_start_options", PermissionActionKind::Internal),
             ("task_start_options", PermissionActionKind::Internal),
@@ -2422,7 +2430,9 @@ mod tests {
                 (
                     pioneer_protocol::TurnPermissionMode::AutoAcceptEdits,
                     match expected_action {
-                        _ if tool_name == "apps_install" => PermissionBehavior::Ask,
+                        _ if matches!(tool_name, "apps_install" | "apps_update") => {
+                            PermissionBehavior::Ask
+                        }
                         PermissionActionKind::FileRead
                         | PermissionActionKind::FileWrite
                         | PermissionActionKind::McpRead
@@ -2433,7 +2443,7 @@ mod tests {
                 (
                     pioneer_protocol::TurnPermissionMode::Supervised,
                     match expected_action {
-                        _ if matches!(tool_name, "apps_install" | "apps_start") => {
+                        _ if matches!(tool_name, "apps_install" | "apps_update" | "apps_start") => {
                             PermissionBehavior::Ask
                         }
                         _ if crate::apps_mutation(tool_name) => PermissionBehavior::Deny,

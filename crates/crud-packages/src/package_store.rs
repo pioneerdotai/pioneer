@@ -335,6 +335,9 @@ impl PackageStore {
                         "invalid agent reservation"
                     );
                     let release = pioneer_entity::app_release::Model {
+                        base_revision: 0,
+                        previous_release_id: None,
+                        diagnostic: None,
                         id: row.source_upload_id.clone(),
                         app_id: row.id.clone(),
                         workspace_id: row.workspace_id.clone(),
@@ -384,6 +387,31 @@ impl PackageStore {
         db.commit().await?;
         Ok(row)
     }
+    pub async fn app_release_page(
+        &self,
+        workspace: &str,
+        app: &str,
+        before: Option<i64>,
+        limit: u64,
+    ) -> Result<Vec<pioneer_entity::app_release::Model>> {
+        use pioneer_entity::app_release::{Column, Entity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+        let db = self.connection.begin_read().await?;
+        let mut q = Entity::find()
+            .filter(Column::WorkspaceId.eq(workspace))
+            .filter(Column::AppId.eq(app));
+        if let Some(before) = before {
+            q = q.filter(Column::BaseRevision.lt(before));
+        }
+        let page = q
+            .order_by_desc(Column::BaseRevision)
+            .limit(limit.min(21))
+            .all(&db)
+            .await?;
+        db.commit().await?;
+        Ok(page)
+    }
+
     pub async fn project_releases(
         &self,
         workspace: &str,
@@ -1044,10 +1072,35 @@ impl PackageStore {
         now: i64,
         previous_pending: Option<&str>,
     ) -> Result<PackageRecord> {
+        self.begin_owned_package_update(
+            workspace,
+            id,
+            revision,
+            pending,
+            upload_id,
+            &crate::skill_records::PackageUploadOwner::Connection(connection_id),
+            now,
+            previous_pending,
+        )
+        .await
+    }
+
+    pub async fn begin_owned_package_update(
+        &self,
+        workspace: &str,
+        id: &str,
+        revision: i64,
+        pending: &str,
+        upload_id: &str,
+        owner: &crate::skill_records::PackageUploadOwner,
+        now: i64,
+        previous_pending: Option<&str>,
+    ) -> Result<PackageRecord> {
         if pending.len() > 65536 {
             bail!("plugin plan exceeds bound");
         }
-        let _: serde_json::Value = serde_json::from_str(pending)?;
+        let parsed: serde_json::Value = serde_json::from_str(pending)?;
+        let plan = &parsed;
         let _runtime_change = self.connection.work_signal("apps.lifecycle").changing();
         self.retry_write_on_conflict(|| async move {
             let db = self.connection.begin().await?;
@@ -1058,16 +1111,13 @@ impl PackageStore {
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("package missing"))?;
             if upload.workspace_id != workspace
-                || upload.connection_id != Some(connection_id as i64)
+                || skill_upload_session_record_from_model(upload.clone()).owner != *owner
                 || upload.purpose != package.kind.as_str()
                 || upload.status != "finalized"
                 || upload.expires_at_unix <= now
             {
                 bail!("upload unavailable");
             }
-            let parent = plugins::find(&db, id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("plugins.not_found"))?;
             let row = if let Some(previous) = previous_pending {
                 plugins::resume_mutation(
                     &db, workspace, id, revision, previous, pending, "updating",
@@ -1080,12 +1130,62 @@ impl PackageStore {
                     id,
                     revision,
                     "updating",
-                    parent.enabled,
+                    package.enabled,
                     pending.into(),
                     None,
                 )
                 .await?
             };
+            if let crate::skill_records::PackageUploadOwner::Agent {
+                principal_id,
+                project_id,
+                revision_id,
+                ..
+            } = owner
+            {
+                use pioneer_entity::app_release::{Column, Entity, Model};
+                use sea_orm::{
+                    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter,
+                };
+                anyhow::ensure!(
+                    package.kind == crate::PackageKind::App
+                        && !principal_id.is_empty()
+                        && previous_pending.is_none()
+                        && package.app_registry_origin_json.is_none()
+                        && plan["kind"] == "update"
+                        && plan["source_upload_id"] == upload_id,
+                    "invalid agent update"
+                );
+                let previous = Entity::find_by_id(package.source_upload_id.clone())
+                    .filter(Column::AppId.eq(id))
+                    .filter(Column::State.eq("installed"))
+                    .filter(Column::Fingerprint.eq(&package.package_fingerprint))
+                    .one(&db)
+                    .await?;
+                Model {
+                    id: upload_id.into(),
+                    app_id: id.into(),
+                    workspace_id: workspace.into(),
+                    base_revision: revision,
+                    previous_release_id: previous.map(|r| r.id),
+                    principal_id: principal_id.clone(),
+                    project_id: project_id.clone(),
+                    revision_id: revision_id.clone(),
+                    version: plan["target_version"].as_str().map(str::to_owned),
+                    fingerprint: plan["target_fingerprint"]
+                        .as_str()
+                        .context("missing fingerprint")?
+                        .into(),
+                    sha256: upload.sha256,
+                    created_at: now,
+                    state: "updating".into(),
+                    diagnostic: None,
+                }
+                .into_active_model()
+                .reset_all()
+                .insert(&db)
+                .await?;
+            }
             if !crate::skill_upload_session::transition_skill_upload_status(
                 &db,
                 upload_id,

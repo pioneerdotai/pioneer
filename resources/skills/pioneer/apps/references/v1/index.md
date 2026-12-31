@@ -1,6 +1,6 @@
 # Apps developer reference v1
 
-This snapshot accompanies Gateway 1.15.0 and the Apps 1.3.0 skill. The reference version labels these files. Do not put it in app.json. Compare the current Gateway version and host constraints from `apps_capabilities` with the project's pinned dependencies. Online guides and examples can track a different release.
+This snapshot accompanies Gateway 1.15.0 and the Apps 1.4.0 skill. The reference version labels these files. Do not put it in app.json. Compare the current Gateway version and host constraints from `apps_capabilities` with the project's pinned dependencies. Online guides and examples can track a different release.
 
 | Question | Bundled contract | Developer guide |
 | --- | --- | --- |

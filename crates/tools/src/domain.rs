@@ -24,6 +24,9 @@ pub const APPS_DOMAIN_TOOL_NAMES: &[&str] = &[
     "apps_install",
     "apps_start",
     "apps_open",
+    "apps_update",
+    "apps_releases_list",
+    "apps_release_get",
 ];
 pub fn apps_mutation(name: &str) -> bool {
     matches!(
@@ -39,6 +42,7 @@ pub fn apps_mutation(name: &str) -> bool {
             | "apps_package_upload_finish"
             | "apps_package_discard"
             | "apps_install"
+            | "apps_update"
             | "apps_start"
     )
 }

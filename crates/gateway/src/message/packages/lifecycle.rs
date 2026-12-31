@@ -6,8 +6,23 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 
+// Agent calls have no client connection. The delivery session holds the
+// upload mutex through reservation. A retry only carries the durable receipt.
+#[derive(Clone, Copy)]
+enum MutationCaller<'a> {
+    Client(&'a RequestContext),
+    Agent {
+        handler: &'a crate::message::apps::tools::AppsHandler,
+        principal: &'a crate::auth::AuthenticatedSessionPrincipal,
+        args: &'a pioneer_protocol::app_packages::Update,
+        upload: Option<&'a pioneer_crud::SkillUploadSessionRecord>,
+    },
+}
+
 #[cfg(test)]
 tokio::task_local! {
+    // If true, also fail the first automatic restoration attempt.
+    pub(in crate::message) static REJECT_APP_ACTIVATION: bool;
     pub(in crate::message) static PAUSE_APP_ACTIVATION: Arc<tokio::sync::Notify>;
 }
 
@@ -1131,17 +1146,77 @@ impl MessageProcessor {
     {
         // Keep package staging and native lifecycle state out of the enclosing
         // RPC futures, including their debug-build poll and construction frames.
-        Box::pin(self.run_plugin_mutation(context, request, params, app_install, registry_release))
+        Box::pin(self.run_plugin_mutation(
+            MutationCaller::Client(context),
+            request,
+            params,
+            app_install,
+            registry_release,
+        ))
+    }
+
+    pub(in crate::message) async fn update_agent_app(
+        &self,
+        handler: &crate::message::apps::tools::AppsHandler,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        workspace: &str,
+        args: &pioneer_protocol::app_packages::Update,
+        upload: Option<&pioneer_crud::SkillUploadSessionRecord>,
+        revision: i64,
+    ) -> Result<(), JsonRpcErrorResponse> {
+        let request =
+            RequestId::new(pioneer_protocol::generate_id(21)).expect("generated request identity");
+        let intent = if upload.is_some() {
+            PluginManagementIntent::Update {
+                upload_id: args.package_id.clone(),
+                expected_fingerprint: args.expected_fingerprint.clone(),
+                confirm_changes: args.confirm_changes,
+            }
+        } else {
+            PluginManagementIntent::Continue
+        };
+        let params = PluginsMutateParams {
+            workspace_id: workspace.into(),
+            plugin_id: args.app_id.clone(),
+            expected_revision: revision,
+            intent,
+        };
+        Box::pin(self.run_plugin_mutation(
+            MutationCaller::Agent {
+                handler,
+                principal,
+                args,
+                upload,
+            },
+            &request,
+            params,
+            None,
+            None,
+        ))
+        .await
+        .map(|_| ())
     }
 
     async fn run_plugin_mutation(
         &self,
-        context: &RequestContext,
+        caller: MutationCaller<'_>,
         request: &RequestId,
         params: PluginsMutateParams,
         mut app_install: Option<Arc<AppInstallAdmission>>,
         registry_release: Option<(&str, &AppRegistryRelease)>,
     ) -> Result<PluginsMutationResponse, JsonRpcErrorResponse> {
+        let (context, principal) = match caller {
+            MutationCaller::Client(ctx) => (Some(ctx), ctx.principal()),
+            MutationCaller::Agent { principal, .. } => (None, principal),
+        };
+        let client = || context.ok_or_else(|| plugin_error(request, "apps.unavailable"));
+        let started = tokio::time::Instant::now();
+        let activation_limit = || {
+            context.map_or_else(
+                || started + pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT,
+                |ctx| ctx.deadline_after(pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT),
+            )
+        };
         let current = self
             .crud_store
             .find_package_installation(&params.plugin_id)
@@ -1157,14 +1232,15 @@ impl MessageProcessor {
                 removed: true,
             });
         }
-        if let (
-            Some(parent),
-            PluginManagementIntent::Update {
-                upload_id,
-                expected_fingerprint,
-                ..
-            },
-        ) = (&current, &params.intent)
+        if context.is_some()
+            && let (
+                Some(parent),
+                PluginManagementIntent::Update {
+                    upload_id,
+                    expected_fingerprint,
+                    ..
+                },
+            ) = (&current, &params.intent)
         {
             if parent.workspace_id == params.workspace_id
                 && params.expected_revision > 0
@@ -1194,9 +1270,13 @@ impl MessageProcessor {
                 {
                     return Ok(PluginsMutationResponse {
                         plugin: Some(
-                            self.plugin_item(context, parent)
-                                .await
-                                .map_err(|_| plugin_error(request, "plugins.inventory_failed"))?,
+                            self.plugin_item_with_inventory(
+                                Some(principal),
+                                parent,
+                                &mut PluginNativeInventory::default(),
+                            )
+                            .await
+                            .map_err(|_| plugin_error(request, "plugins.inventory_failed"))?,
                         ),
                         removed: false,
                     });
@@ -1234,6 +1314,43 @@ impl MessageProcessor {
                 .map_err(|_| plugin_error(request, "plugins.interrupted"))?
         {
             guard.parent = settled;
+        }
+        if let MutationCaller::Agent {
+            handler,
+            args,
+            upload,
+            ..
+        } = caller
+        {
+            let parent = &guard.parent;
+            if parent.kind != PackageKind::App
+                || parent.app_registry_origin_json.is_some()
+                || super::super::apps::dev::is_dev(parent)
+                || retained_app(parent)
+            {
+                return Err(plugin_error(request, "apps.update_unavailable"));
+            }
+            if upload.is_none() {
+                let pending = parent
+                    .pending_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<PackageAction>(raw).ok());
+                if !pending.is_some_and(|action| {
+                    matches!(
+                        action.kind.as_str(),
+                        "update" | "rollback_registry" | "registry_cleanup"
+                    ) && action.source_upload_id.as_deref() == Some(args.package_id.as_str())
+                        && action.target_fingerprint == args.expected_fingerprint
+                }) {
+                    return Err(plugin_error(request, "plugins.stale"));
+                }
+            } else if !parent.execution_committed() || parent.pending_json.is_some() {
+                return Err(plugin_error(request, "plugins.use_continue_or_remove"));
+            }
+            handler
+                .admit_update(&parent.workspace_id, principal)
+                .await
+                .map_err(|_| plugin_error(request, "apps.unavailable"))?;
         }
         let before = guard.parent.pending_json.clone();
         let retain_rollback = match (&params.intent, before.as_deref()) {
@@ -1309,22 +1426,22 @@ impl MessageProcessor {
                 } else if guard.parent.app_registry_origin_json.is_some() {
                     return Err(plugin_error(request, "apps.registry_update_required"));
                 }
-                let owner = AuthenticatedTransferOwner::from_request_context(context);
-                {
-                    let _upload_lock = self.acquire_skill_upload_lock(&upload_id).await;
-                    self.revalidate_package_upload(
-                        &owner,
-                        &params.workspace_id,
-                        &upload_id,
-                        request,
-                        guard.parent.kind,
-                    )
-                    .await?;
-                }
-                let runtime = self.package_delivery_context();
-                let source = self
-                    .materialize_uploaded_archive_source(
-                        &owner,
+                let owner = context.map(AuthenticatedTransferOwner::from_request_context);
+                let source = if let Some(owner) = owner.as_ref() {
+                    {
+                        let _upload_lock = self.acquire_skill_upload_lock(&upload_id).await;
+                        self.revalidate_package_upload(
+                            owner,
+                            &params.workspace_id,
+                            &upload_id,
+                            request,
+                            guard.parent.kind,
+                        )
+                        .await?;
+                    }
+                    let runtime = self.package_delivery_context();
+                    self.materialize_uploaded_archive_source(
+                        owner,
                         &params.workspace_id,
                         &upload_id,
                         &runtime,
@@ -1332,7 +1449,24 @@ impl MessageProcessor {
                         guard.parent.kind.as_str(),
                         Some(&Path::new(&guard.parent.package_path).with_file_name("package-next")),
                     )
-                    .await?;
+                    .await?
+                } else if let MutationCaller::Agent {
+                    upload: Some(upload),
+                    ..
+                } = caller
+                {
+                    let path = Path::new(&guard.parent.package_path).with_file_name("package-next");
+                    self.materialize_verified_archive(
+                        None,
+                        upload.clone(),
+                        &self.package_delivery_context(),
+                        request,
+                        Some(&path),
+                    )
+                    .await?
+                } else {
+                    return Err(plugin_error(request, "apps.package_unavailable"));
+                };
                 let (source, snapshot, plan) = load_uploaded_plugin(
                     guard.parent.kind,
                     "update.verification_work",
@@ -1341,6 +1475,9 @@ impl MessageProcessor {
                 )
                 .await
                 .map_err(|error| package_parse_error(request, error))?;
+                if context.is_none() && plan.presentation.name != guard.parent.name {
+                    return Err(plugin_error(request, "apps.slug_immutable"));
+                }
                 if let Some((slug, release)) = registry_release {
                     validate_registry_package(request, slug, release, &source, &plan)?;
                 } else if plan.tree_digest != expected_fingerprint
@@ -1357,6 +1494,9 @@ impl MessageProcessor {
                         .map_err(|_| plugin_error(request, "plugins.package_changed"))?;
                     (removed, auth)
                 };
+                if context.is_none() && plan.tree_digest == guard.parent.package_fingerprint {
+                    return Err(plugin_error(request, "apps.unchanged"));
+                }
                 let links = self
                     .crud_store
                     .list_plugin_components(&guard.parent.id)
@@ -1368,9 +1508,30 @@ impl MessageProcessor {
                             matches_key(&key(component), &link.kind, &link.member_key)
                         })
                 });
+                let mut access_changed = false;
+                if context.is_none()
+                    && let Some(app) = &plan.app
+                {
+                    let old = guard
+                        .parent
+                        .app_manifest_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        .unwrap_or_default();
+                    access_changed = old["resources"] != app.manifest.document()["resources"]
+                        || plan.components.iter().any(|c| {
+                            matches!(c, ComponentPlan::Mcp { .. })
+                                && !links
+                                    .iter()
+                                    .any(|link| matches_key(&key(c), &link.kind, &link.member_key))
+                        });
+                }
                 if !confirm_changes
                     && !retained
-                    && (!removed.is_empty() || !auth.is_empty() || identity_resets)
+                    && (access_changed
+                        || !removed.is_empty()
+                        || !auth.is_empty()
+                        || identity_resets)
                 {
                     return Err(plugin_error(request, "plugins.confirm_changes"));
                 }
@@ -1457,8 +1618,9 @@ impl MessageProcessor {
                         if disk.is_some()
                             && guard.parent.kind == PackageKind::App
                             && registry_release.is_none()
+                            && let Some(owner) = owner.as_ref()
                         {
-                            self.abort_invalid_materialized_upload(&owner, &source, request)
+                            self.abort_invalid_materialized_upload(owner, &source, request)
                                 .await;
                         }
                         return Err(plugin_error(
@@ -1496,31 +1658,57 @@ impl MessageProcessor {
                 if kind == PackageKind::App {
                     self.ensure_app_update_idle(request, &guard.parent).await?;
                 }
-                let _upload_lock = self.acquire_skill_upload_lock(&upload_id).await;
-                self.revalidate_package_upload(
-                    &owner,
-                    &params.workspace_id,
-                    &upload_id,
-                    request,
-                    guard.parent.kind,
-                )
-                .await?;
-                // Dispatch can commit after cancellation. From this point the
-                // persisted action or the next staging attempt owns the files.
-                staging.preserve();
-                let begin = self
-                    .crud_store
-                    .begin_plugin_package_update(
-                        &params.workspace_id,
-                        &params.plugin_id,
-                        params.expected_revision,
-                        &pending,
-                        &upload_id,
-                        context.connection_id(),
-                        now_timestamp_secs(),
-                        before.as_deref(),
-                    )
-                    .await;
+                let _upload_lock;
+                let begin = match caller {
+                    MutationCaller::Client(ctx) => {
+                        _upload_lock = self.acquire_skill_upload_lock(&upload_id).await;
+                        self.revalidate_package_upload(
+                            &AuthenticatedTransferOwner::from_request_context(ctx),
+                            &params.workspace_id,
+                            &upload_id,
+                            request,
+                            guard.parent.kind,
+                        )
+                        .await?;
+                        // A dispatched writer may commit after cancellation.
+                        staging.preserve();
+                        self.crud_store
+                            .begin_plugin_package_update(
+                                &params.workspace_id,
+                                &params.plugin_id,
+                                params.expected_revision,
+                                &pending,
+                                &upload_id,
+                                ctx.connection_id(),
+                                now_timestamp_secs(),
+                                before.as_deref(),
+                            )
+                            .await
+                    }
+                    MutationCaller::Agent {
+                        handler,
+                        upload: Some(upload),
+                        ..
+                    } => {
+                        handler
+                            .admit_update(&params.workspace_id, principal)
+                            .await
+                            .map_err(|_| plugin_error(request, "apps.unavailable"))?;
+                        staging.preserve();
+                        self.crud_store
+                            .begin_agent_app_update(
+                                &params.workspace_id,
+                                &params.plugin_id,
+                                params.expected_revision,
+                                &pending,
+                                &upload_id,
+                                &upload.owner,
+                                now_timestamp_secs(),
+                            )
+                            .await
+                    }
+                    _ => return Err(plugin_error(request, "apps.package_unavailable")),
+                };
                 match begin {
                     Ok(parent) => {
                         guard.parent = parent;
@@ -1587,9 +1775,17 @@ impl MessageProcessor {
                             // never became available before its idle unload.
                             self.start_committed_app(&guard).await;
                             return Ok(PluginsMutationResponse {
-                                plugin: Some(self.plugin_item(context, parent).await.map_err(
-                                    |_| plugin_error(request, "plugins.inventory_failed"),
-                                )?),
+                                plugin: Some(
+                                    self.plugin_item_with_inventory(
+                                        Some(principal),
+                                        parent,
+                                        &mut PluginNativeInventory::default(),
+                                    )
+                                    .await
+                                    .map_err(|_| {
+                                        plugin_error(request, "plugins.inventory_failed")
+                                    })?,
+                                ),
                                 removed: false,
                             });
                         }
@@ -1696,7 +1892,7 @@ impl MessageProcessor {
                     Some("native" | "set_enabled")
                 ) {
                     return self
-                        .continue_native_plugin_action(context, request, guard, value)
+                        .continue_native_plugin_action(client()?, request, guard, value)
                         .await;
                 }
                 let mut action: PackageAction = serde_json::from_str(pending)
@@ -1866,7 +2062,7 @@ impl MessageProcessor {
                 action = removal;
             }
             if action.kind == "remove" {
-                self.remove_package_for_action(Some(context), request, &guard, &action)
+                self.remove_package_for_action(context, request, &guard, &action)
                     .await?;
                 return Ok::<_, anyhow::Error>(true);
             }
@@ -1888,6 +2084,15 @@ impl MessageProcessor {
             } else if action.kind == "update" && action.update_phase.is_some() {
                 self.app_resources
                     .require_checkpoint(&guard.parent, &action.target_fingerprint)
+                    .await?;
+            }
+            // Permission can be withdrawn while managed storage is checkpointed.
+            // Recovery is internal and must still complete after revocation.
+            if action.kind == "update"
+                && let MutationCaller::Agent { handler, .. } = caller
+            {
+                handler
+                    .admit_update(&guard.parent.workspace_id, principal)
                     .await?;
             }
             // A resumed activation must never launch the candidate without its
@@ -1974,7 +2179,7 @@ impl MessageProcessor {
                         .await?;
                 } else {
                     for link in obsolete {
-                        self.remove_plugin_component(Some(context), request, &guard, &link)
+                        self.remove_plugin_component(context, request, &guard, &link)
                             .await?;
                         self.crud_store
                             .forget_plugin_component(
@@ -2039,10 +2244,14 @@ impl MessageProcessor {
                             && current.package_fingerprint == action.target_fingerprint,
                         "plugins.stale"
                     );
+                    #[cfg(test)]
+                    anyhow::ensure!(
+                        REJECT_APP_ACTIVATION.try_with(|_| ()).is_err(),
+                        "apps.runtime_probe_failed"
+                    );
                     self.app_resources.prepare(&current).await?;
                     if self.app_update_needs_probe(&current)? {
-                        let deadline =
-                            context.deadline_after(pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT);
+                        let deadline = activation_limit();
                         self.probe_app_update(
                             &current,
                             app_install.clone().context("apps.install_busy")?,
@@ -2060,11 +2269,7 @@ impl MessageProcessor {
                 if action.kind == "update" && action.update_phase.is_some() && guard.parent.enabled
                 {
                     self.mcp_service
-                        .verify_app_update_mcp(
-                            &guard,
-                            defer_oauth,
-                            context.deadline_after(pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT),
-                        )
+                        .verify_app_update_mcp(&guard, defer_oauth, activation_limit())
                         .await?;
                 }
             }
@@ -2098,10 +2303,16 @@ impl MessageProcessor {
                     // Publish the new origin and active revision together with
                     // the remaining retirement work, before removing any native
                     // object which is still needed for rollback.
+                    if action.kind == "update"
+                        && let MutationCaller::Agent { handler, .. } = caller
+                    {
+                        handler
+                            .admit_update(&guard.parent.workspace_id, principal)
+                            .await?;
+                    }
                     let cleanup_json = serde_json::to_string(&cleanup)?;
                     let diagnostics = serde_json::to_string(&public_diagnostics(&plan))?;
-                    let activation_deadline =
-                        context.deadline_after(pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT);
+                    let activation_deadline = activation_limit();
                     anyhow::ensure!(
                         tokio::time::Instant::now() < activation_deadline,
                         "plugins.app_skill_commit_unsettled"
@@ -2191,7 +2402,7 @@ impl MessageProcessor {
                     if link.diagnostic.as_deref() != Some(REGISTRY_RETIRED_COMPONENT) {
                         continue;
                     }
-                    self.remove_plugin_component(Some(context), request, &guard, &link)
+                    self.remove_plugin_component(context, request, &guard, &link)
                         .await?;
                     self.crud_store
                         .forget_plugin_component(
@@ -2265,6 +2476,13 @@ impl MessageProcessor {
                 guard.parent = parent;
                 let deadline = self.agent_manager.control_operation_deadline();
                 let restored = Box::pin(async {
+                    #[cfg(test)]
+                    anyhow::ensure!(
+                        !REJECT_APP_ACTIVATION
+                            .try_with(|fail_restore| *fail_restore)
+                            .unwrap_or(false),
+                        "apps.rollback_failed"
+                    );
                     if recovery::pre_component_action(&guard.parent).is_some()
                         && self.abort_prepared_app(&guard, &rollback).await?
                     {
@@ -2324,8 +2542,7 @@ impl MessageProcessor {
             && action.kind == "install"
             && guard.parent.kind == PackageKind::App
         {
-            self.purge_failed_app_install(Some(context), request, guard)
-                .await;
+            self.purge_failed_app_install(context, request, guard).await;
             return Err(plugin_error(request, code));
         }
         if let Err(error) = &result {
@@ -2397,9 +2614,13 @@ impl MessageProcessor {
         match parent {
             Some(parent) => Ok(PluginsMutationResponse {
                 plugin: Some(
-                    self.plugin_item(context, &parent)
-                        .await
-                        .map_err(|_| plugin_error(request, "plugins.inventory_failed"))?,
+                    self.plugin_item_with_inventory(
+                        Some(principal),
+                        &parent,
+                        &mut PluginNativeInventory::default(),
+                    )
+                    .await
+                    .map_err(|_| plugin_error(request, "plugins.inventory_failed"))?,
                 ),
                 removed: false,
             }),
@@ -2958,7 +3179,7 @@ impl MessageProcessor {
 
     async fn restore_registry_package(
         &self,
-        caller: Option<(&RequestContext, &RequestId)>,
+        caller: Option<(Option<&RequestContext>, &RequestId)>,
         guard: &PluginMutationGuard,
         action: &PackageAction,
         app_install: &Option<Arc<AppInstallAdmission>>,
@@ -3039,7 +3260,7 @@ impl MessageProcessor {
                 old.skill_id != link.skill_id || old.mcp_installation_id != link.mcp_installation_id
             }) {
                 let (context, request) = caller.context("apps.recovery_requires_manager")?;
-                self.remove_plugin_component(Some(context), request, guard, &link)
+                self.remove_plugin_component(context, request, guard, &link)
                     .await?;
                 self.crud_store
                     .forget_plugin_component(
@@ -3437,7 +3658,7 @@ impl MessageProcessor {
     }
     async fn apply_plugin_components(
         &self,
-        context: &RequestContext,
+        context: Option<&RequestContext>,
         request: &RequestId,
         guard: &PluginMutationGuard,
         action: &PackageAction,
@@ -3549,7 +3770,7 @@ impl MessageProcessor {
                         .map(|_| ())
                     } else {
                         self.install_skill_source(
-                            Some(context),
+                            context,
                             request.clone(),
                             guard.parent.workspace_id.clone(),
                             "user".into(),
@@ -3581,7 +3802,7 @@ impl MessageProcessor {
                         super::super::apps::dev::is_dev(&guard.parent),
                     )?;
                     self.install_package_mcp_plan(
-                        Some(context),
+                        context,
                         request.clone(),
                         &guard.parent.workspace_id,
                         plan,

@@ -46,7 +46,7 @@ impl MessageProcessor {
             None => SkillInstallSource::UploadedSkill(params.source.clone()),
         };
         let work = self.update_skill_source_deferred(
-            request_context,
+            Some(request_context),
             request_id.clone(),
             SkillUpdateInput {
                 workspace_id: params.workspace_id,
@@ -122,7 +122,7 @@ impl MessageProcessor {
 
     pub(crate) async fn update_skill_source(
         &self,
-        request_context: &RequestContext,
+        request_context: Option<&RequestContext>,
         request_id: RequestId,
         params: SkillUpdateInput,
         source: SkillInstallSource,
@@ -138,7 +138,7 @@ impl MessageProcessor {
 
     async fn update_skill_source_deferred(
         &self,
-        request_context: &RequestContext,
+        request_context: Option<&RequestContext>,
         request_id: RequestId,
         params: SkillUpdateInput,
         source: SkillInstallSource,
@@ -146,21 +146,24 @@ impl MessageProcessor {
         (SkillsUpdateResponse, Option<SkillChangePublication>),
         JsonRpcErrorResponse,
     > {
-        let connection_id = request_context.connection_id();
-        let authenticated_owner = AuthenticatedTransferOwner::from_request_context(request_context);
-        let workspace_id = match self
-            .validate_skills_workspace(
-                connection_id,
+        let authenticated_owner =
+            request_context.map(AuthenticatedTransferOwner::from_request_context);
+        let workspace_id = if let Some(ctx) = request_context {
+            self.validate_skills_workspace(
+                ctx.connection_id(),
                 request_id.clone(),
                 params.workspace_id,
                 methods::SKILLS_UPDATE,
             )
-            .await
+            .await?
+        } else if matches!(&source,SkillInstallSource::PackageMember(owner,..) if owner.kind==pioneer_protocol::PackageKind::App)
         {
-            Ok(workspace_id) => workspace_id,
-            Err(error) => {
-                return Err(error);
-            }
+            params.workspace_id
+        } else {
+            return Err(crate::message::packages::plugin_error(
+                &request_id,
+                "apps.invalid_component",
+            ));
         };
         let context = match self.skills_runtime_context(workspace_id.as_str()) {
             Ok(context) => context,
@@ -221,7 +224,7 @@ impl MessageProcessor {
         };
         let materialized = self
             .materialize_install_source(
-                Some(request_context),
+                request_context,
                 &workspace_id,
                 source,
                 &context,
@@ -314,7 +317,12 @@ impl MessageProcessor {
             if let Some(id) = materialized.upload_id() {
                 if let Err(error) = self
                     .revalidate_finalized_upload_locked(
-                        &authenticated_owner,
+                        authenticated_owner.as_ref().ok_or_else(|| {
+                            crate::message::packages::plugin_error(
+                                &request_id,
+                                "apps.invalid_component",
+                            )
+                        })?,
                         &workspace_id,
                         id,
                         &request_id,

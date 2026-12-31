@@ -94,6 +94,9 @@ pub struct Save {
     pub files: Option<Vec<String>>,
     /// Acknowledge a newer head after integrating its changes, or deliberately restore an older tree.
     pub expected_head: Option<String>,
+    /// Keep the project's current head when developing an older active release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_head: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

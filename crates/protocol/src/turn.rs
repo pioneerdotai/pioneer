@@ -4700,7 +4700,13 @@ impl ToolOutputPolicySnapshot {
                 || name.starts_with("apps_package_")
                 || matches!(
                     name,
-                    "apps_preview" | "apps_install" | "apps_start" | "apps_open"
+                    "apps_preview"
+                        | "apps_install"
+                        | "apps_start"
+                        | "apps_open"
+                        | "apps_update"
+                        | "apps_releases_list"
+                        | "apps_release_get"
                 ) =>
             {
                 model_only_metadata_policy_snapshot()
@@ -4725,7 +4731,13 @@ impl ToolOutputPolicySnapshot {
                 || name.starts_with("apps_package_")
                 || matches!(
                     name,
-                    "apps_preview" | "apps_install" | "apps_start" | "apps_open"
+                    "apps_preview"
+                        | "apps_install"
+                        | "apps_start"
+                        | "apps_open"
+                        | "apps_update"
+                        | "apps_releases_list"
+                        | "apps_release_get"
                 ) =>
             {
                 model_only_metadata_policy_snapshot()

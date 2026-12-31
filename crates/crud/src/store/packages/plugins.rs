@@ -6,6 +6,36 @@ pub use pioneer_crud_packages::package_store::{
 };
 use pioneer_entity::package_component;
 impl CrudStore {
+    pub async fn app_release_page(
+        &self,
+        workspace: &str,
+        app: &str,
+        before: Option<i64>,
+        limit: u64,
+    ) -> Result<Vec<pioneer_entity::app_release::Model>> {
+        self.package_store()
+            .app_release_page(workspace, app, before, limit)
+            .await
+    }
+
+    pub async fn begin_agent_app_update(
+        &self,
+        workspace: &str,
+        id: &str,
+        revision: i64,
+        pending: &str,
+        upload_id: &str,
+        owner: &crate::PackageUploadOwner,
+        now: i64,
+    ) -> Result<PackageRecord> {
+        anyhow::ensure!(matches!(owner, crate::PackageUploadOwner::Agent { .. }));
+        self.package_store()
+            .begin_owned_package_update(
+                workspace, id, revision, pending, upload_id, owner, now, None,
+            )
+            .await
+    }
+
     pub async fn app_release(
         &self,
         workspace: &str,

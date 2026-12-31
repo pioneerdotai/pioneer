@@ -233,7 +233,16 @@ impl AppProjects {
     pub async fn save(
         &self,
         copy: &draft::Model,
+        revision: revision::Model,
+    ) -> Result<revision::Model> {
+        self.save_revision(copy, revision, false).await
+    }
+
+    pub async fn save_revision(
+        &self,
+        copy: &draft::Model,
         mut revision: revision::Model,
+        preserve_head: bool,
     ) -> Result<revision::Model> {
         let tx = self.db.begin().await?;
         let parent = self.locked(&tx, &copy.project_id).await?;
@@ -252,10 +261,17 @@ impl AppProjects {
         }
         let current = current_copy(&tx, copy).await?;
         ensure!(current.state == "open", "apps.copy_unavailable");
-        ensure!(
-            parent.head_revision_id == revision.parent_id,
-            "apps.head_conflict"
-        );
+        if preserve_head {
+            ensure!(
+                revision.parent_id.is_some() && revision.parent_id == current.base_revision_id,
+                "apps.invalid_revision"
+            );
+        } else {
+            ensure!(
+                parent.head_revision_id == revision.parent_id,
+                "apps.head_conflict"
+            );
+        }
         if let Some(commit) = &revision.git_commit {
             ensure!(
                 parent.source_commit.as_ref() == Some(commit)
@@ -267,7 +283,13 @@ impl AppProjects {
         // The locked project clock makes a stable newest-first history cursor.
         revision.created_at = revision.created_at.max(parent.updated_at + 1);
         let now = revision.created_at;
-        touch(&tx, parent, now, Some(&revision.id)).await?;
+        touch(
+            &tx,
+            parent,
+            now,
+            (!preserve_head).then_some(revision.id.as_str()),
+        )
+        .await?;
         let mut change = current.into_active_model();
         change.base_revision_id = Set(Some(revision.id.clone()));
         change.generation = Set(copy.generation + 1);

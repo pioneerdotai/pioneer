@@ -1,6 +1,6 @@
-# Apps agent integration · Stages 1–4
+# Apps agent integration · Stages 1–5
 
-Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.3.0`.
+Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.4.0`.
 This is a source review and an acceptance plan. The tests, documentation comparison, builds, real providers and deployed Gateways have not been run for this change. No row represents a passing runtime check.
 
 Paths below are relative to the Pioneer repository. The companion documentation lives in the separate `pioneer-docs` repository.
@@ -80,7 +80,7 @@ This matrix maps each requirement to its implementation. Verification by executi
 | 30 | Native agent | Existing explicit skill materialization feeds the same Apps handler used by the project fixtures. |
 | 31 | CLI | The existing Apps family projects schemas and intersects with frozen bindings. `exercise_projects` alternates native and CLI calls. |
 | 32 | Capability discovery | `projects::capabilities` includes authorized operations, source types, access modes and limits. |
-| 33 | Explicit selection | The system ID and host selection policy remain unchanged. The exported skill version is 1.3.0. |
+| 33 | Explicit selection | The system ID and host selection policy remain unchanged. The exported skill version is 1.4.0. |
 | 34 | Authorization, audit and diagnostics | The authorization catalog distinguishes mutations. Logs record operation and outcome. Known failures have bounded explanations. |
 | 35 | Developer guidance | `resources/skills/pioneer/apps` and the companion `develop-apps/agent-development.mdx` cover this contract. |
 | 36 | Regression coverage | Source tree, filesystem, Git, migrated schema, repository concurrency and cancellation, permission matrix, Native and CLI fixtures. |
@@ -160,14 +160,63 @@ This is a source review. The last column names the evidence in this change and t
 | 23 | Retry without duplicates | The per-upload lock, unique receipt, parent and atomic consumption serialize publication. Another thread retries the same request and checks the single installation. |
 | 24 | Interrupted operations | `interrupt_unfinished` and `recover_unpublished_apps` reconcile startup. `resume_agent_install` fences the initial revision, validates disk contents and existing child identities, then rejoins the installer. Interrupt before and after reservation, a native commit, reload and activation. |
 | 25 | Native and CLI | `apps_bundle`, CLI definitions, frozen bindings and the permission broker use the shared schema and handler. The fixture crosses the Native and CLI boundary. |
-| 26 | Skill and docs | Explicit Apps 1.3.0 includes the release procedure, verified guide digest and matching public guide in `pioneer-docs`. |
+| 26 | Skill and docs | Explicit Apps 1.4.0 includes the release procedure, verified guide digest and matching public guide in `pioneer-docs`. |
 | 27 | Existing client and developer installations | Connection-owned reservations, registry metadata, development setup, OAuth and notifications remain on the original paths. Repeat the client installation, removal and development fixtures. |
 
 ### Cumulative source review
 
 The four matrices cover 98 conditions. The following notes record which earlier boundaries the installation changes touch.
 
-- Stage 1, 1–7 and 8–14. The domain now includes 23 operations. Discovery remains available independently of install rights. Selection, disclosure, turn binding, revocation, Native and CLI paths stay in the same domain. Existing user thread and read fixtures are retained.
+- Stage 1, 1–7 and 8–14. Stage 4 introduced the installation, start and open operations. Discovery remains available independently of install rights. Selection, disclosure, turn binding, revocation, Native and CLI paths stay in the same domain. Existing user thread and read fixtures are retained.
 - Stage 2, 1–16, 17–29 and 30–37. Project creation, draft concurrency, history, Git storage, local attachment, detachment and cleanup do not depend on installation. Project reads add a bounded owner-scoped release lookup. No source bytes enter the new table.
 - Stage 3, 1–9, 10–16 and 17–20. Preparation and transfer still support separate filesystems. Finalization and preview do not install. The agent install consumes only a finalized upload and rechecks the reviewed content. Client upload ownership remains distinct.
 - Stage 4, 1–27. The operations added here stop at first installation, runtime admission, discovery and a user-initiated view. Agent updates, rollback, development servers, test environments and in-app chat remain separate work.
+
+## Stage 5 acceptance matrix
+
+The implementation extends the Apps tools and the package lifecycle. The checks below identify source paths, automated fixtures and live scenarios for review. They do not report test execution. The cross-thread fixture starts in `message/tests/apps_tools.rs` and continues through `exercise_install` and `exercise_update`.
+
+| # | Requirement | Implementation and verification |
+| --- | --- | --- |
+| 1 | Discover an installation in another thread | The second CLI thread calls `apps_list` and `apps_get` using the installation ID. The first thread supplies no transcript. |
+| 2 | Identify the active release | `apps/tools/releases.rs::current` requires committed execution, installation, workspace, release ID, state and fingerprint. The fixture revisits the first fingerprint under a different release ID. |
+| 3 | Open the exact released source | The release carries the project and revision IDs from its staged upload. The fixture opens that revision after another save moves the project head. |
+| 4 | Preserve unpublished work | `preserve_head` pins a gix revision and checks the copy generation and base under the project lock. The fixture reads both the new release source and the other draft's saved content. |
+| 5 | Check source access separately | Release projection checks the owner and both project operations. Opening a project also checks the current user's scope. Repeat with a member who can see only the installation. |
+| 6 | Handle unavailable sources | A manual installation without provenance has no inferred source. The fixture expects empty history. For missing source objects, follow the guide's authorized checkout procedure. |
+| 7 | Prepare another release | `apps_package_prepare` and the upload path accept the chosen project and revision. The delivery session checks the pair against the user's project. |
+| 8 | Support separate filesystems | The fixture streams the archive through the proof-bound chunk endpoint and finalizes it before preview. The second thread applies it by ID. |
+| 9 | Compare the two packages | `apps_preview` calls `compare_package_update` against the observed installation revision. An identical verified tree returns unchanged without a new activation. |
+| 10 | Show component and permission changes | Preview exposes additions, changes, removals, identity resets, authorization changes, old and requested resources and runtime changes. Check `confirm_changes_required` with a new MCP member and a resource change. |
+| 11 | Verify the package fingerprint | The update decodes and verifies the staged tree again. The fixture submits a different fingerprint and checks that the upload remains available. |
+| 12 | Fence concurrent updates | The caller supplies `expected_revision`. Parent admission and the transactional mutation check it again. The stale fixture checks rejection before reservation. |
+| 13 | Enforce user and agent authority | `apps_access`, `agent_can_install` and `admit_update` check the initiating user, workspace management rights, agent grant and current turn binding. |
+| 14 | Honor approval policy | The permission evaluator combines file write, shell and MCP policy. The lifecycle independently recomputes sensitive changes and requires confirmation. The permissions fixture includes all three new tools. |
+| 15 | Revalidate revoked access | Admission repeats before reservation, after checkpointing and before activation. The revoked-skill fixture covers Native and CLI. Internal restoration can finish after revocation. |
+| 16 | Share the standard updater | `update_agent_app` enters `run_plugin_mutation` with an agent upload or an exact journal continuation. Client calls use the same lifecycle with their own connection. |
+| 17 | Keep the installation ID | The parent changes in place. The fixture checks the same ID during upgrade and return to earlier functionality. |
+| 18 | Keep current data and applicable settings | The managed data directory remains attached to the parent. The fixture reads records after each switch. Verify enabled state, resource settings and user overrides with the client. |
+| 19 | Keep compatible components and authorizations | `apply_plugin_components` uses the reserved child IDs and override masks. The fixture checks the skill ID. The existing native MCP secret override fixture covers compatible credentials. |
+| 20 | Publish only after activation | Runtime preparation, applicable probes, MCP verification and the skill lock commit precede active publication. `prepare_reload` alone cannot make a pending update current. |
+| 21 | Record new provenance | `begin_owned_package_update` stores the verified upload's project, revision, digest, initiator and predecessor with the mutation. The fixture reads these links after consumption. |
+| 22 | Keep earlier releases | Migration 36 adds revision ordering and predecessor links. The list and detail operations scope by workspace and installation. The fixture pages through successful and rejected attempts. |
+| 23 | Recover after activation failure | The rejection fixture injects a failure during validation and checks the previous release, records and replay outcome. The ordinary managed checkpoint and restoration paths handle rollback. |
+| 24 | Distinguish recovery failure | A failed restoration leaves the rollback journal and reports `apps.recovery_failed` with a filtered diagnostic. The fixture injects a restoration error, checks the separate diagnostic and retries the same request to finish restoring the previous release. |
+| 25 | Handle interruption and restart | `interrupt_unfinished` marks unresolved receipts. Startup can settle prepared work. A retry resumes only a matching action, upload and fingerprint. The fixture cancels a Native request immediately before commit, invokes the startup sweep and resumes through CLI. Also exercise a restart after commit with cleanup pending. |
+| 26 | Avoid duplicate updates | The upload mutex, revision check, unique receipt and atomic consumption serialize attempts. The fixture replays both success and rejection and checks that the installation revision and history stay stable. |
+| 27 | Protect an App in use | `ensure_app_update_idle` runs under parent admission for initial updates and continuations. Hold an active agent execution, expect `apps.in_use`, release it and retry. |
+| 28 | Restore earlier functionality with current data | The fixture writes another record after a successful update, stages a compatible earlier package as a fresh release and checks both records. External services and incompatible migrations require application-specific handling. |
+| 29 | Keep earlier Open actions working | The action fixture checks identical workspace and installation markers across two versions. In Desktop and Mobile click a historic message after updating. The shared workflow footer draws a divider and a row of buttons, and the click requests a fresh view. |
+| 30 | Support Native and CLI | Both use the same Apps handler, schemas and output policy. The fixture applies through CLI and replays through Native. |
+| 31 | Update the selected skill and guide | Explicit Apps 1.4.0 includes the update and recovery procedure, reference digest and the matching public guide in pioneer-docs. |
+| 32 | Preserve existing installation and update paths | Client ownership checks remain connection-bound. Registry and development installations retain their channels. Review the manual, registry, developer and first-install fixtures alongside the agent update. |
+
+### Cumulative source review after stage 5
+
+The five matrices contain 130 conditions. The earlier sections describe the scope at each step.
+
+- Stage 1, 1–14. The explicit skill now has 26 operations. Discovery still requires no management permission. Turn filtering and output policy cover all three additions.
+- Stage 2, 1–37. Source and draft contents stay in the on-disk gix repository. A normal save retains the existing head conflict check. The separate save keeps the base and copy checks.
+- Stage 3, 1–20. The same local and remote upload paths support preview. Only an admitted mutation can consume the package.
+- Stage 4, 1–27. Initial installation receipts have base revision zero. Runtime status, tool gating, client installation and user-initiated opening retain their original contracts.
+- Stage 5, 1–32. Updates use the existing installation, release journal and managed recovery. Deferred updates, development servers and isolated test environments remain outside this stage.

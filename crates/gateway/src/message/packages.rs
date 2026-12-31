@@ -7,11 +7,11 @@ use pioneer_observability::app_startup::AppTrace;
 use pioneer_observability::app_startup::{TimedIo, measure, profile};
 use pioneer_observability::scenario::Outcome as AppTraceOutcome;
 mod lifecycle;
-#[cfg(test)]
-pub(in crate::message) use lifecycle::PAUSE_APP_ACTIVATION;
 pub(crate) use lifecycle::app_oauth_activation_pending;
 pub(super) use lifecycle::retained_app;
 pub(super) use lifecycle::validating_app_update;
+#[cfg(test)]
+pub(in crate::message) use lifecycle::{PAUSE_APP_ACTIVATION, REJECT_APP_ACTIVATION};
 pub(super) use lifecycle::{dev_purge_pending, dev_update_wait_reason};
 use pioneer_crud::PluginOwnershipWrite;
 use pioneer_packages::{ComponentPlan, Entry, Snapshot};
@@ -3739,11 +3739,37 @@ impl MessageProcessor {
         }
         let slug = plan.presentation.name.clone();
         let mut result = if let Some(guard) = guard {
+            let current = guard
+                .parent
+                .app_manifest_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .unwrap_or_default();
+            let target = plan
+                .app
+                .as_ref()
+                .map(|app| app.manifest.document())
+                .ok_or_else(|| plugin_error(&request, "apps.invalid_manifest"))?;
+            let changes = json!({
+                "resources_changed":current["resources"]!=target["resources"],
+                "previous_resources":current["resources"], "requested_resources":target["resources"],
+                "runtime_changed":current["runtime"]!=target["runtime"],
+                "unchanged":guard.parent.package_fingerprint==plan.tree_digest
+            });
             let preview = self
                 .compare_package_update(principal, &request, &guard, candidate, plan)
                 .await?;
             let mut result = json!(preview);
             result["mode"] = json!("update");
+            let access_changed = changes["resources_changed"] == true
+                || preview.added.iter().any(|key| key.kind == "mcp");
+            result["changes"] = changes;
+            result["confirm_changes_required"] = json!(
+                access_changed
+                    || !preview.removed.is_empty()
+                    || !preview.identity_resets.is_empty()
+                    || !preview.authorization_changes.is_empty()
+            );
             result["app_id"] = json!(guard.parent.id);
             result["expected_revision"] = json!(guard.parent.revision);
             result
