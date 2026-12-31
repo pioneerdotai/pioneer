@@ -271,3 +271,31 @@ async fn completed_backfill_wakes_weekly_pass_only_once() -> Result<()> {
     })
     .await
 }
+
+#[test]
+fn table_and_index_work_share_a_deadline_and_report_separate_counts() {
+    let mut stats = Stats::default();
+    for operation in ["repack", "reindex"] {
+        stats.record(
+            operation,
+            "items",
+            Instant::now(),
+            Ok(Outcome::Rebuilt {
+                before: 2 * MIN_REPACK,
+                after: MIN_REPACK,
+            }),
+        );
+    }
+    assert_eq!(
+        (stats.repacked, stats.rebuilt, stats.saved_bytes),
+        (1, 1, 2 * MIN_REPACK)
+    );
+    assert_eq!(stats.delay(false), WEEK);
+    stats.record(
+        "repack",
+        "other",
+        Instant::now(),
+        Ok(Outcome::Deferred("lock_timeout")),
+    );
+    assert_eq!(stats.delay(false), RETRY);
+}

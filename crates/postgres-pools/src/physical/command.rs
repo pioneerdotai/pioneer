@@ -47,7 +47,7 @@ impl<'a> LongCommand<'a> {
     ) -> Result<Result<T, sqlx::Error>> {
         ensure!(
             !self.owner.stop.is_cancelled(),
-            "index maintenance stopping"
+            "physical maintenance stopping"
         );
         tokio::pin!(operation);
         tokio::select! {
