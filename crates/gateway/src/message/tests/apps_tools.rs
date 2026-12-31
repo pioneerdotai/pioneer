@@ -654,7 +654,7 @@ async fn exercise_projects(
     assert!(revision["commit_oid"].is_string());
     assert!(revision["tree_oid"].is_string());
     assert_eq!(revision["tree_oid"], edited["tree_oid"]);
-    assert!(revision["git_commit"].is_null());
+    assert_eq!(revision.get("git_commit"), Some(&JsonValue::Null));
     let other = call(
         tools,
         "apps_project_open",
