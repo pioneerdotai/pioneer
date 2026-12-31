@@ -49,6 +49,7 @@ pub(crate) fn bundled_system_skill_catalog_entries(
         .map(|entry| {
             let skill_id = SkillId::new(entry.skill_id).map_err(anyhow::Error::new)?;
             Ok(pioneer_skills::BundledSkillCatalogEntry {
+                bind_manifest_version: entry.skill_id == crate::message::apps::tools::SKILL_ID,
                 skill_id,
                 owner: Some(entry.owner.to_owned()),
                 slug: entry.slug.to_owned(),
@@ -417,6 +418,10 @@ mod tests {
         assert_eq!(
             apps.identity.skill_id.as_str(),
             crate::message::apps::tools::SKILL_ID
+        );
+        assert_eq!(
+            apps.identity.version_hint.as_deref(),
+            Some(crate::message::apps::tools::SKILL_VERSION)
         );
         assert!(apps.runtime.user_invocable && !apps.policy_hints.catalog_hidden);
         assert!(pioneer_skills::skill_implicit_invocation_editable(apps));

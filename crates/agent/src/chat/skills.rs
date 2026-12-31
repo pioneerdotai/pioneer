@@ -447,6 +447,7 @@ mod tests {
         let catalog = load_catalog(&SkillCatalogLoadParams {
             installations: vec![],
             bundled: vec![pioneer_skills::BundledSkillCatalogEntry {
+                bind_manifest_version: false,
                 skill_id: pioneer_protocol::SkillId::new("Th7kE4qP9mNs2vX6aR8cZ").unwrap(),
                 owner: Some("pioneer".to_owned()),
                 slug: "threads".to_owned(),

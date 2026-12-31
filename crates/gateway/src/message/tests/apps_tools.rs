@@ -64,6 +64,10 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         .find(|skill| skill.identity.skill_id.as_str() == SKILL_ID)
         .unwrap();
     assert!(definition.host_explicit_only);
+    assert_eq!(
+        definition.identity.version_hint.as_deref(),
+        Some(crate::message::apps::tools::SKILL_VERSION)
+    );
     let implicit_id = generate_test_request_id("apps", "implicit");
     let implicit = json!({"jsonrpc":"2.0","id":implicit_id,"method":"skills/policy/set","params":{
         "workspace_id":harness.workspace_id,"skill_id":SKILL_ID,"allow_implicit_invocation":true
@@ -127,6 +131,7 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         .revalidated_turn_skill_bindings(thread, turn)
         .await
         .unwrap();
+    assert!(crate::message::apps::tools::selected(&skills));
     let tools = provider
         .materialize_turn_tools(context.clone(), &skills)
         .await

@@ -27,6 +27,9 @@ pub struct SkillCatalogInstallation {
 
 #[derive(Debug, Clone)]
 pub struct BundledSkillCatalogEntry {
+    /// Include the parsed SKILL.md version in the immutable turn binding.
+    /// Existing unversioned system skills must keep their persisted identity.
+    pub bind_manifest_version: bool,
     pub skill_id: SkillId,
     pub owner: Option<String>,
     pub slug: String,
@@ -130,7 +133,11 @@ fn unavailable_definition(
     definition
 }
 
-fn parse_catalog_entry(metadata: &CatalogMetadata<'_>, max_file_bytes: usize) -> SkillDefinition {
+fn parse_catalog_entry(
+    metadata: &CatalogMetadata<'_>,
+    max_file_bytes: usize,
+    bind_manifest_version: bool,
+) -> SkillDefinition {
     let skill_file = metadata.install_path.join("SKILL.md");
     if !metadata.install_path.is_dir() || !skill_file.is_file() {
         return unavailable_definition(metadata, SkillUnavailableReason::MissingPackage);
@@ -162,7 +169,9 @@ fn parse_catalog_entry(metadata: &CatalogMetadata<'_>, max_file_bytes: usize) ->
     definition.identity.source_root = metadata.source_root.display().to_string();
     definition.identity.skill_dir = metadata.install_path.display().to_string();
     definition.identity.skill_file = skill_file.display().to_string();
-    definition.identity.version_hint = metadata.version.clone();
+    if !bind_manifest_version {
+        definition.identity.version_hint = metadata.version.clone();
+    }
     definition.identity.fingerprint = metadata.fingerprint.to_owned();
     definition.runtime.trust_level = metadata.trust_level;
     definition
@@ -198,7 +207,7 @@ pub fn load_catalog(params: &SkillCatalogLoadParams) -> Result<SkillCatalogSnaps
                 SkillUnavailableReason::ImportPending,
             ));
         } else {
-            skills.push(parse_catalog_entry(&metadata, max_file_bytes));
+            skills.push(parse_catalog_entry(&metadata, max_file_bytes, false));
         }
     }
 
@@ -229,7 +238,11 @@ pub fn load_catalog(params: &SkillCatalogLoadParams) -> Result<SkillCatalogSnaps
             trust_level: SkillTrustLevel::Internal,
             fingerprint: fingerprint.as_str(),
         };
-        skills.push(parse_catalog_entry(&metadata, max_file_bytes));
+        skills.push(parse_catalog_entry(
+            &metadata,
+            max_file_bytes,
+            bundled.bind_manifest_version,
+        ));
     }
 
     skills.sort_by(|left, right| left.identity.skill_id.cmp(&right.identity.skill_id));
@@ -280,6 +293,43 @@ mod tests {
             format!("---\nname: {name}\nowner: ignored\nslug: ignored\ndescription: Test\n---\nInstructions"),
         )
         .expect("write package");
+    }
+
+    #[test]
+    fn bundled_manifest_version_only_changes_opted_in_bindings() {
+        let root = temp_case("bundled-version");
+        let path = root.join("sample");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("SKILL.md"),
+            "---\nname: sample\ndescription: Sample skill\nversion: '2.0.1'\n---\nInstructions",
+        )
+        .unwrap();
+        let mut params = SkillCatalogLoadParams {
+            installations: Vec::new(),
+            bundled: vec![BundledSkillCatalogEntry {
+                bind_manifest_version: false,
+                skill_id: skill_id('V'),
+                owner: Some("pioneer".into()),
+                slug: "sample".into(),
+                source_root: root.clone(),
+                install_path: path,
+            }],
+            max_file_bytes: 64 * 1024,
+        };
+        let original = load_catalog(&params).unwrap();
+        assert_eq!(original.skills[0].identity.version_hint, None);
+        params.bundled[0].bind_manifest_version = true;
+        let versioned = load_catalog(&params).unwrap();
+        assert_eq!(
+            versioned.skills[0].identity.version_hint.as_deref(),
+            Some("2.0.1")
+        );
+        assert_eq!(
+            original.skills[0].identity.fingerprint,
+            versioned.skills[0].identity.fingerprint
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -371,6 +421,7 @@ mod tests {
                 installation('E', root.join("missing")),
             ],
             bundled: vec![BundledSkillCatalogEntry {
+                bind_manifest_version: false,
                 skill_id: skill_id('F'),
                 owner: Some("pioneer".to_owned()),
                 slug: "browser".to_owned(),

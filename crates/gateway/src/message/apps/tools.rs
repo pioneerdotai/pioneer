@@ -820,6 +820,8 @@ mod tests {
         };
         assert!(!selected(&[]));
         assert!(selected(std::slice::from_ref(&binding)));
+        binding.skill_version = None;
+        assert!(!selected(std::slice::from_ref(&binding)));
         binding.skill_version = Some("0.9.0".into());
         assert!(!selected(std::slice::from_ref(&binding)));
         binding.skill_version = Some(SKILL_VERSION.into());
