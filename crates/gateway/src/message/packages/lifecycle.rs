@@ -1074,7 +1074,7 @@ impl MessageProcessor {
 
     pub(super) async fn purge_failed_app_install(
         &self,
-        context: &RequestContext,
+        context: Option<&RequestContext>,
         request: &RequestId,
         mut guard: PluginMutationGuard,
     ) {
@@ -1866,7 +1866,7 @@ impl MessageProcessor {
                 action = removal;
             }
             if action.kind == "remove" {
-                self.remove_package_for_action(context, request, &guard, &action)
+                self.remove_package_for_action(Some(context), request, &guard, &action)
                     .await?;
                 return Ok::<_, anyhow::Error>(true);
             }
@@ -1974,7 +1974,7 @@ impl MessageProcessor {
                         .await?;
                 } else {
                     for link in obsolete {
-                        self.remove_plugin_component(context, request, &guard, &link)
+                        self.remove_plugin_component(Some(context), request, &guard, &link)
                             .await?;
                         self.crud_store
                             .forget_plugin_component(
@@ -2191,7 +2191,7 @@ impl MessageProcessor {
                     if link.diagnostic.as_deref() != Some(REGISTRY_RETIRED_COMPONENT) {
                         continue;
                     }
-                    self.remove_plugin_component(context, request, &guard, &link)
+                    self.remove_plugin_component(Some(context), request, &guard, &link)
                         .await?;
                     self.crud_store
                         .forget_plugin_component(
@@ -2324,7 +2324,8 @@ impl MessageProcessor {
             && action.kind == "install"
             && guard.parent.kind == PackageKind::App
         {
-            self.purge_failed_app_install(context, request, guard).await;
+            self.purge_failed_app_install(Some(context), request, guard)
+                .await;
             return Err(plugin_error(request, code));
         }
         if let Err(error) = &result {
@@ -2410,7 +2411,7 @@ impl MessageProcessor {
     }
     async fn remove_package_for_action(
         &self,
-        context: &RequestContext,
+        context: Option<&RequestContext>,
         request: &RequestId,
         guard: &PluginMutationGuard,
         action: &PackageAction,
@@ -3038,7 +3039,7 @@ impl MessageProcessor {
                 old.skill_id != link.skill_id || old.mcp_installation_id != link.mcp_installation_id
             }) {
                 let (context, request) = caller.context("apps.recovery_requires_manager")?;
-                self.remove_plugin_component(context, request, guard, &link)
+                self.remove_plugin_component(Some(context), request, guard, &link)
                     .await?;
                 self.crud_store
                     .forget_plugin_component(
@@ -3380,7 +3381,7 @@ impl MessageProcessor {
     }
     async fn remove_plugin_component(
         &self,
-        context: &RequestContext,
+        context: Option<&RequestContext>,
         request: &RequestId,
         guard: &PluginMutationGuard,
         link: &pioneer_entity::package_component::Model,
@@ -3548,7 +3549,7 @@ impl MessageProcessor {
                         .map(|_| ())
                     } else {
                         self.install_skill_source(
-                            context,
+                            Some(context),
                             request.clone(),
                             guard.parent.workspace_id.clone(),
                             "user".into(),
@@ -3580,7 +3581,7 @@ impl MessageProcessor {
                         super::super::apps::dev::is_dev(&guard.parent),
                     )?;
                     self.install_package_mcp_plan(
-                        context,
+                        Some(context),
                         request.clone(),
                         &guard.parent.workspace_id,
                         plan,
@@ -3741,7 +3742,7 @@ impl MessageProcessor {
                         .iter()
                         .find(|link| link.kind == kind && link.member_key == key)
                         .ok_or_else(|| anyhow::anyhow!("plugins.child_missing"))?;
-                    self.remove_plugin_component(context, request, &guard, link)
+                    self.remove_plugin_component(Some(context), request, &guard, link)
                         .await?;
                 } else if action == Some("oauth_disconnect") {
                     let id = value

@@ -569,6 +569,17 @@ pub async fn finish_mutation(
         .map(crate::package_record::encode_operation_error));
     row.updated_at = Set(chrono::Utc::now().fixed_offset());
     row.update(db).await?;
+    if parent.kind == crate::PackageKind::App && parent.revision == 1 {
+        use pioneer_entity::app_release;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
+        app_release::Entity::update_many()
+            .filter(app_release::Column::Id.eq(&parent.source_upload_id))
+            .filter(app_release::Column::AppId.eq(id))
+            .filter(app_release::Column::State.ne("installed"))
+            .col_expr(app_release::Column::State, Expr::value(state.to_owned()))
+            .exec(db)
+            .await?;
+    }
     Ok(parent)
 }
 
@@ -642,6 +653,15 @@ pub async fn interrupt_unfinished(db: &sea_orm::DatabaseTransaction) -> Result<u
         .await?;
     let count = parents.len();
     for parent in parents {
+        if parent.kind == "app" && parent.revision == 1 {
+            use pioneer_entity::app_release;
+            app_release::Entity::update_many()
+                .filter(app_release::Column::AppId.eq(&parent.id))
+                .filter(app_release::Column::State.eq("installing"))
+                .col_expr(app_release::Column::State, Expr::value("interrupted"))
+                .exec(db)
+                .await?;
+        }
         let mut row: package_installation::ActiveModel = parent.into();
         row.state = Set("interrupted".into());
         row.last_error_json = Set(Some(crate::package_record::encode_operation_error(

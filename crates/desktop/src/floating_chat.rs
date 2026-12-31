@@ -712,6 +712,20 @@ impl FloatingChat {
                         }
                     }
                     ThreadNavigationEvent::CloseTaskThread => view.back(window, cx),
+                    ThreadNavigationEvent::OpenApp {
+                        workspace_id,
+                        app_id,
+                    } => {
+                        if thread.read(cx).is_visible() {
+                            let workspace = workspace_id.clone();
+                            let app = app_id.clone();
+                            cx.defer(move |cx| {
+                                crate::desktop_shell::DesktopShellView::open_from_chat(
+                                    workspace, app, cx,
+                                )
+                            });
+                        }
+                    }
                     ThreadNavigationEvent::OpenMcpServer { .. } => {}
                 }
             },

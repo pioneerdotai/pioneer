@@ -272,6 +272,21 @@ impl PackageStore {
         now: i64,
         metadata: Option<&pioneer_protocol::PluginMetadata>,
     ) -> Result<()> {
+        self.reserve_owned_package(
+            parent,
+            &crate::skill_records::PackageUploadOwner::Connection(connection_id),
+            now,
+            metadata,
+        )
+        .await
+    }
+    pub async fn reserve_owned_package(
+        &self,
+        parent: &PackageRecord,
+        owner: &crate::skill_records::PackageUploadOwner,
+        now: i64,
+        metadata: Option<&pioneer_protocol::PluginMetadata>,
+    ) -> Result<()> {
         parent.validate_domain()?;
         if parent.state != "installing"
             || parent.revision != 1
@@ -299,7 +314,7 @@ impl PackageStore {
                 // Preparation read the immutable finalized payload. Recheck its
                 // owner, expiry and purpose before atomically reserving the parent.
                 if upload.workspace_id != parent.workspace_id
-                    || upload.connection_id != Some(connection_id as i64)
+                    || skill_upload_session_record_from_model(upload.clone()).owner != *owner
                     || upload.purpose != parent.kind.as_str()
                     || upload.status != "finalized"
                     || upload.expires_at_unix <= now
@@ -307,22 +322,102 @@ impl PackageStore {
                     bail!("upload unavailable");
                 }
                 plugins::insert_parent(&db, &row, prepared).await?;
-                crate::skill_upload_session::transition_skill_upload_status(
-                    &db,
-                    &parent.source_upload_id,
-                    &["finalized"],
-                    "consumed",
-                    None,
-                    Some(now),
-                    None,
-                    chrono::Utc::now().fixed_offset(),
-                )
-                .await?;
+                if let crate::skill_records::PackageUploadOwner::Agent {
+                    principal_id,
+                    project_id,
+                    revision_id,
+                    ..
+                } = owner
+                {
+                    use sea_orm::{ActiveModelTrait, IntoActiveModel};
+                    anyhow::ensure!(
+                        row.kind == crate::PackageKind::App && !principal_id.is_empty(),
+                        "invalid agent reservation"
+                    );
+                    let release = pioneer_entity::app_release::Model {
+                        id: row.source_upload_id.clone(),
+                        app_id: row.id.clone(),
+                        workspace_id: row.workspace_id.clone(),
+                        principal_id: principal_id.clone(),
+                        fingerprint: row.package_fingerprint.clone(),
+                        sha256: upload.sha256,
+                        state: "installing".into(),
+                        version: row.version.clone(),
+                        project_id: project_id.clone(),
+                        revision_id: revision_id.clone(),
+                        created_at: now,
+                    };
+                    release.into_active_model().reset_all().insert(&db).await?;
+                }
+                anyhow::ensure!(
+                    crate::skill_upload_session::transition_skill_upload_status(
+                        &db,
+                        &parent.source_upload_id,
+                        &["finalized"],
+                        "consumed",
+                        None,
+                        Some(now),
+                        None,
+                        chrono::Utc::now().fixed_offset(),
+                    )
+                    .await?,
+                    "upload unavailable"
+                );
                 db.commit().await?;
                 Ok(())
             }
         })
         .await
+    }
+    pub async fn app_release(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<Option<pioneer_entity::app_release::Model>> {
+        use pioneer_entity::app_release::*;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let db = self.connection.begin_read().await?;
+        let row = Entity::find_by_id(id.to_owned())
+            .filter(Column::WorkspaceId.eq(workspace))
+            .one(&db)
+            .await?;
+        db.commit().await?;
+        Ok(row)
+    }
+    pub async fn project_releases(
+        &self,
+        workspace: &str,
+        principal: &str,
+        project: &str,
+        after: Option<&str>,
+    ) -> Result<Vec<(pioneer_entity::app_release::Model, PackageRecord)>> {
+        use pioneer_entity::app_release::*;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+        let db = self.connection.begin_read().await?;
+        let mut q = Entity::find()
+            .filter(Column::WorkspaceId.eq(workspace))
+            .filter(Column::PrincipalId.eq(principal))
+            .filter(Column::ProjectId.eq(project));
+        if let Some(after) = after {
+            q = q.filter(Column::Id.gt(after));
+        }
+        use pioneer_entity::package_installation;
+        let rows = q
+            .order_by_asc(Column::Id)
+            .limit(21)
+            .find_also_related(package_installation::Entity)
+            .filter(package_installation::Column::WorkspaceId.eq(workspace))
+            .filter(package_installation::Column::Kind.eq("app"))
+            .all(&db)
+            .await?;
+        let (releases, parents): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .filter_map(|(r, p)| p.map(|p| (r, p)))
+            .unzip();
+        let parents = plugins::project_rows(&db, parents).await?;
+        db.commit().await?;
+        // project_rows preserves its input order, including repeated parents.
+        Ok(releases.into_iter().zip(parents).collect())
     }
     pub async fn list_plugin_installations(&self, workspace: &str) -> Result<Vec<PackageRecord>> {
         self.list_package_installations(workspace, crate::PackageKind::Plugin)

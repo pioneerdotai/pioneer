@@ -957,6 +957,14 @@ impl DesktopShellView {
                         let _opening_action = pioneer_client::threads::opening::desktop_action();
                         core.navigate(NavigationIntent::PopTaskThread, None);
                     }
+                    pioneer_desktop_thread::ThreadNavigationEvent::OpenApp {
+                        workspace_id,
+                        app_id,
+                    } => {
+                        if thread.read(cx).is_visible() {
+                            view.open_app_view(workspace_id.clone(), app_id.clone(), window, cx);
+                        }
+                    }
                     pioneer_desktop_thread::ThreadNavigationEvent::OpenMcpServer { server_id } => {
                         core.navigate(
                             NavigationIntent::Navigate {
@@ -1101,6 +1109,29 @@ impl DesktopShellView {
         });
         cx.notify();
         Ok(())
+    }
+
+    // Floating conversations share the main window's App host.
+    pub(crate) fn open_from_chat(workspace: String, app: String, cx: &mut App) {
+        for handle in cx.windows() {
+            let opened = handle.update(cx, |root, window, cx| {
+                let Ok(root) = root.clone().downcast::<gpui_kit::component::Root>() else {
+                    return false;
+                };
+                let content = root.read(cx).view().clone();
+                let Ok(shell) = content.downcast::<Self>() else {
+                    return false;
+                };
+                shell.update(cx, |view, cx| {
+                    view.open_app_view(workspace.clone(), app.clone(), window, cx)
+                });
+                window.activate_window();
+                true
+            });
+            if matches!(opened, Ok(true)) {
+                break;
+            }
+        }
     }
 
     fn open_app_view(

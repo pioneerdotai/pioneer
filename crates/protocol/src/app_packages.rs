@@ -47,3 +47,22 @@ pub struct Preview {
     pub app_id: Option<String>,
     pub expected_revision: Option<i64>,
 }
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Install {
+    pub package_id: String,
+    pub expected_fingerprint: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    pub app_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Open {
+    pub app_id: String,
+}

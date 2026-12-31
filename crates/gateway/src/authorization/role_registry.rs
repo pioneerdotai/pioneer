@@ -63,6 +63,7 @@ const THREAD_AGENT_ACTIONS: &[ResourceAction] = &[
     ResourceAction::McpDiscover,
     ResourceAction::McpUse,
     ResourceAction::SkillDiscover,
+    ResourceAction::AppInstall,
     ResourceAction::SkillUse,
     ResourceAction::CliRuntimeDiscover,
     ResourceAction::CliRuntimeUse,
@@ -1091,6 +1092,9 @@ mod tests {
             .expect("working Agent role is registered");
 
         assert!(agent.actions.allows(ResourceAction::AgentSourceExport));
+        assert!(agent.actions.allows(ResourceAction::AppInstall));
+        assert!(!agent.actions.allows(ResourceAction::SkillManage));
+        assert!(!agent.actions.allows(ResourceAction::McpManage));
         assert!(agent.actions.allows(ResourceAction::TaskScheduleManage));
         assert!(!agent.actions.allows(ResourceAction::AgentRouteCreate));
         assert!(!agent.actions.allows(ResourceAction::AgentRouteRevoke));
@@ -1118,6 +1122,7 @@ mod tests {
             .resolve_agent_role("agent_runner")
             .expect("runner role is registered");
         assert!(runner.actions.allows(ResourceAction::AgentTurnStart));
+        assert!(!runner.actions.allows(ResourceAction::AppInstall));
         assert!(runner.actions.allows(ResourceAction::TaskCreate));
         assert!(!runner.actions.allows(ResourceAction::MessageCreate));
         assert!(!runner.actions.allows(ResourceAction::TaskScheduleManage));

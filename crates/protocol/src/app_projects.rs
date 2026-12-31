@@ -11,6 +11,7 @@ pub struct List {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Get {
+    pub after_release: Option<String>,
     pub project_id: String,
     /// Compare this working copy with its saved base.
     pub copy_id: Option<String>,

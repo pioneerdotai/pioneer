@@ -4698,7 +4698,10 @@ impl ToolOutputPolicySnapshot {
         match tool_name {
             name if name.starts_with("apps_project")
                 || name.starts_with("apps_package_")
-                || name == "apps_preview" =>
+                || matches!(
+                    name,
+                    "apps_preview" | "apps_install" | "apps_start" | "apps_open"
+                ) =>
             {
                 model_only_metadata_policy_snapshot()
             }
@@ -4720,7 +4723,10 @@ impl ToolOutputPolicySnapshot {
         match tool_name {
             name if name.starts_with("apps_project")
                 || name.starts_with("apps_package_")
-                || name == "apps_preview" =>
+                || matches!(
+                    name,
+                    "apps_preview" | "apps_install" | "apps_start" | "apps_open"
+                ) =>
             {
                 model_only_metadata_policy_snapshot()
             }

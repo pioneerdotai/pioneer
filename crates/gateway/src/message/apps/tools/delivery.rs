@@ -27,6 +27,9 @@ operations! {
     Get, "apps_package_get", "Check your package status, accepted byte offset, digest and expiry.";
     Discard, "apps_package_discard", "Abort a transfer or remove a staged package without changing any installation.";
     Preview, "apps_preview", "Validate a finalized package. Omit both target fields for a new App. For an update pass app_id and expected_revision from apps_get. Does not install or run code.";
+    Install, "apps_install", "Install and start the exact package checked by apps_preview. Supply package.fingerprint. Retry with the identical pair after a lost response. Check installed and runtime separately.";
+    Start, "apps_start", "Start or retry an enabled installed App by installation ID. Check runtime.state and diagnostics.";
+    Open, "apps_open", "Get an Open button for an App with a UI. Append message_action verbatim after a blank line at the end of your reply. The user opens it on their device.";
 }
 
 const START: &str = "apps_package_upload_start";
@@ -74,6 +77,21 @@ fn active(row: &Upload) -> Result<()> {
 
 fn diagnostic(code: &str) -> Option<Value> {
     let message = match code {
+        pioneer_protocol::APPS_UNSUPPORTED_HOST_PLATFORM => {
+            "This Gateway cannot run this App platform."
+        }
+        "apps.slug_conflict" => "This App is already installed. Inspect it with apps_list.",
+        "apps.storage_recovering" => "The installer is busy. Retry the same request.",
+        "apps.fingerprint_mismatch" => {
+            "The release does not match the expected fingerprint. Preview the intended package again."
+        }
+        "apps.install_failed" | "plugins.install_failed" => {
+            "Installation failed. Check Apps inventory before preparing a fresh package."
+        }
+        "apps.not_startable" => {
+            "The App is disabled, in development or has an unfinished operation. Inspect apps_get."
+        }
+        "apps.busy" => "An operation is in progress. Retry with the same ID.",
         "apps.invalid_transfer" => {
             "Use a new request_id for each build, a positive size within archive_bytes and two lowercase SHA-256 values."
         }
@@ -138,6 +156,35 @@ fn diagnostic(code: &str) -> Option<Value> {
     Some(json!({"ok":false,"code":code,"message":message}))
 }
 
+fn open_action(workspace: &str, id: &str, app: &Value) -> Result<Value> {
+    if app["metadata"]["app"]["has_ui"] != true {
+        return Ok(json!({"ok":false,"code":"apps.no_ui","app_id":id}));
+    }
+    ensure!(
+        app["enabled"] == true && app["state"] == "installed",
+        "apps.not_startable"
+    );
+    Ok(
+        json!({"ok":true,"app_id":id,"message_action":format!("[[pioneer-app:{}:{}]]",workspace,id)}),
+    )
+}
+
+#[test]
+fn open_action_does_not_forward_app_metadata_or_view_credentials() {
+    let mut app = json!({"metadata":{"app":{"has_ui":true}},"enabled":true,"state":"installed","url":"private"});
+    assert_eq!(
+        open_action("workspace", "app", &app).unwrap(),
+        json!({"ok":true,"app_id":"app","message_action":"[[pioneer-app:workspace:app]]"})
+    );
+    app["enabled"] = json!(false);
+    assert!(open_action("workspace", "app", &app).is_err());
+    app["metadata"]["app"]["has_ui"] = json!(false);
+    assert_eq!(
+        open_action("workspace", "app", &app).unwrap()["code"],
+        "apps.no_ui"
+    );
+}
+
 pub(super) async fn run(
     handler: &AppsHandler,
     name: &str,
@@ -194,6 +241,62 @@ impl Session<'_> {
         }
         Ok(())
     }
+    async fn status(&self, id: &str) -> Result<Value> {
+        let info = self
+            .handler
+            .processor
+            .app_runtime_info_for(self.workspace(), id, false)
+            .await?;
+        Ok(
+            json!({"state":info.state,"execution_id":info.execution_id,"diagnostic":info.diagnostic.as_deref().map(notice)}),
+        )
+    }
+    async fn installation(&self, id: &str, replayed: bool) -> Result<Value> {
+        let app = self.handler.app_details(&self.access, id, false).await?;
+        let installed = app["state"] == "installed";
+        let runtime = self.status(id).await?;
+        Ok(
+            json!({"ok":installed,"installed":installed,"app_id":id,"replayed":replayed,"runtime":runtime,"app":app}),
+        )
+    }
+    async fn start(&self, id: &str) -> Result<Value> {
+        let processor = &self.handler.processor;
+        let _guard = processor
+            .plugin_mutation_lock(id)
+            .await
+            .try_lock_owned()
+            .map_err(|_| anyhow::anyhow!("apps.busy"))?;
+        let parent = processor
+            .crud_store
+            .find_package_installation(id)
+            .await?
+            .filter(|p| p.kind == PackageKind::App && p.workspace_id == self.workspace())
+            .context("plugins.not_found")?;
+        ensure!(
+            parent.enabled && parent.execution_committed() && !super::super::dev::is_dev(&parent),
+            "apps.not_startable"
+        );
+        self.recheck().await?;
+        if let Some(manifest) = parent.app_manifest_json.as_deref()
+            && pioneer_apps::AppManifest::parse(manifest.as_bytes())?
+                .runtime()
+                .is_none()
+        {
+            return Ok(
+                json!({"ok":true,"app_id":id,"installed":true,"managed_runtime":false,"runtime":self.status(id).await?}),
+            );
+        }
+        let started = processor.admit_app_use_locked(&parent, true).await;
+        let runtime = self.status(id).await?;
+        let failure = started.as_ref().err().map(|e| notice(&e.to_string()));
+        Ok(
+            json!({"ok":started.is_ok() && !matches!(runtime["state"].as_str(),Some("failed"|"stopped")),"managed_runtime":true,"app_id":id,"installed":true,"runtime":runtime,"diagnostic":failure}),
+        )
+    }
+    async fn open(&self, id: &str) -> Result<Value> {
+        let app = self.handler.app_details(&self.access, id, false).await?;
+        open_action(self.workspace(), id, &app)
+    }
     async fn execute(&self, request: Request) -> Result<Value> {
         let processor = &self.handler.processor;
         let id = match &request {
@@ -225,6 +328,9 @@ impl Session<'_> {
                     .stage(&a.request_id, None, Some(a), &a.project_id, &a.revision_id)
                     .await;
             }
+            Request::Install(a) => &a.package_id,
+            Request::Start(a) => return self.start(&a.app_id).await,
+            Request::Open(a) => return self.open(&a.app_id).await,
             Request::Get(a) => &a.package_id,
             Request::Discard(a) => &a.package_id,
             Request::UploadFinish(a) => &a.package_id,
@@ -233,6 +339,40 @@ impl Session<'_> {
         ensure!(is_lower_hex_sha256(id), "apps.package_unavailable");
         let _guard = processor.acquire_skill_upload_lock(id).await;
         let store = &processor.crud_store;
+        if let Request::Install(a) = &request
+            && let Some(r) = store.app_release(self.workspace(), id).await?
+        {
+            ensure!(
+                r.principal_id == self.principal(),
+                "apps.package_unavailable"
+            );
+            ensure!(
+                r.fingerprint == a.expected_fingerprint,
+                "apps.fingerprint_mismatch"
+            );
+            self.recheck().await?;
+            if matches!(r.state.as_str(), "installing" | "interrupted") {
+                if let Err(e) = processor
+                    .resume_agent_install(
+                        self.handler,
+                        &self.access.principal,
+                        self.workspace(),
+                        &r.app_id,
+                        id,
+                        &a.expected_fingerprint,
+                    )
+                    .await
+                {
+                    let mut current = self.installation(&r.app_id, true).await?;
+                    if current["installed"] != true {
+                        current["recovery"] = diagnostic(&e.to_string())
+                            .unwrap_or_else(|| notice("operation_interrupted"));
+                    }
+                    return Ok(current);
+                }
+            }
+            return self.installation(&r.app_id, true).await;
+        }
         let row = store
             .find_skill_upload_session(id)
             .await?
@@ -297,13 +437,39 @@ impl Session<'_> {
             processor.app_upload_grants.lock().await.remove(id);
             return Ok(describe(&updated));
         }
-        let Request::Preview(a) = &request else {
-            unreachable!()
-        };
         ensure!(
             row.status == UPLOAD_STATUS_FINALIZED,
             "apps.package_incomplete"
         );
+        if let Request::Install(a) = &request {
+            let result = processor
+                .install_agent_package(
+                    self.handler,
+                    &self.access.principal,
+                    row.clone(),
+                    &a.expected_fingerprint,
+                )
+                .await;
+            let id = match result {
+                Ok(item) => item.id,
+                Err(err) => {
+                    if let Some(r) = store.app_release(self.workspace(), id).await?.filter(|r| {
+                        r.principal_id == self.principal()
+                            && r.fingerprint == a.expected_fingerprint
+                    }) {
+                        return self.installation(&r.app_id, true).await;
+                    }
+                    return Ok(diagnostic(&err.error.message)
+                        .or_else(|| diagnostic("apps.install_failed"))
+                        .unwrap());
+                }
+            };
+            let _ = processor.cleanup_upload_artifacts(&row).await;
+            return self.installation(&id, false).await;
+        }
+        let Request::Preview(a) = &request else {
+            unreachable!()
+        };
         let target = match (&a.app_id, a.expected_revision) {
             (None, None) => None,
             (Some(id), Some(rev)) if !id.trim().is_empty() && rev >= 0 => Some((id.as_str(), rev)),

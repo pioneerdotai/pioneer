@@ -603,7 +603,12 @@ fn internal_tool_records() -> impl Iterator<Item = AuthorizationCatalogRecord> {
                 AuthorizationCatalogSurface::InternalTool,
                 name,
                 "skill_use",
-                if name.starts_with("apps_package_") || name == "apps_preview" {
+                if name.starts_with("apps_package_")
+                    || matches!(
+                        name,
+                        "apps_preview" | "apps_install" | "apps_start" | "apps_open"
+                    )
+                {
                     "workspace_app_packages"
                 } else if name.starts_with("apps_project") {
                     "workspace_app_projects"

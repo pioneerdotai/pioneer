@@ -5426,6 +5426,7 @@ impl MessageProcessor {
         };
         // Apply the same workspace disclosure gate before advertising reads
         // and when executing them, including resumed collaborative turns.
+        let mut apps_manage = false;
         let apps_selected = if apps_selected {
             let (workspace, principal) = match authority {
                 TurnExecutionAuthority::Fresh(admission) => (
@@ -5440,6 +5441,14 @@ impl MessageProcessor {
                     revalidation.initiating_principal(&self.crud_store).await?,
                 ),
             };
+            apps_manage = self
+                .admit_app_management(&principal, workspace)
+                .await
+                .is_ok()
+                && match binding.as_ref() {
+                    Some(binding) => super::apps::tools::agent_can_install(binding).await,
+                    None => true,
+                };
             self.admit_package_discovery(&principal, workspace)
                 .await
                 .is_ok()
@@ -5460,6 +5469,9 @@ impl MessageProcessor {
                 .into_iter()
                 .map(move |spec| (family, spec))
         }) {
+            if !apps_manage && matches!(spec.spec.name.as_str(), "apps_install" | "apps_start") {
+                continue;
+            }
             let thread_reader = family.is_thread_reader(&spec.spec.name);
             if (matches!(
                 family,

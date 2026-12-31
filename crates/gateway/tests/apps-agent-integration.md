@@ -1,6 +1,6 @@
-# Apps agent integration · Stages 1–3
+# Apps agent integration · Stages 1–4
 
-Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.2.0`.
+Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.3.0`.
 This is a source review and an acceptance plan. The tests, documentation comparison, builds, real providers and deployed Gateways have not been run for this change. No row represents a passing runtime check.
 
 Paths below are relative to the Pioneer repository. The companion documentation lives in the separate `pioneer-docs` repository.
@@ -80,7 +80,7 @@ This matrix maps each requirement to its implementation. Verification by executi
 | 30 | Native agent | Existing explicit skill materialization feeds the same Apps handler used by the project fixtures. |
 | 31 | CLI | The existing Apps family projects schemas and intersects with frozen bindings. `exercise_projects` alternates native and CLI calls. |
 | 32 | Capability discovery | `projects::capabilities` includes authorized operations, source types, access modes and limits. |
-| 33 | Explicit selection | The system ID and host selection policy remain unchanged. The exported skill version is 1.2.0. |
+| 33 | Explicit selection | The system ID and host selection policy remain unchanged. The exported skill version is 1.3.0. |
 | 34 | Authorization, audit and diagnostics | The authorization catalog distinguishes mutations. Logs record operation and outcome. Known failures have bounded explanations. |
 | 35 | Developer guidance | `resources/skills/pioneer/apps` and the companion `develop-apps/agent-development.mdx` cover this contract. |
 | 36 | Regression coverage | Source tree, filesystem, Git, migrated schema, repository concurrency and cancellation, permission matrix, Native and CLI fixtures. |
@@ -123,8 +123,51 @@ Source review covers the twenty agreed cases below. Runtime verification is pend
 
 ### Stage 1 review after delivery changes
 
-- Items 1–3. The existing Apps domain now lists twenty operations. Registration still requires the selected system skill, including with no installations. The workspace policy prevents implicit activation.
+- Items 1–3. Stage 3 exposed twenty operations. Stage 4 adds three. Registration still requires the selected system skill, including with no installations. The workspace policy prevents implicit activation.
 - Items 4–7. The release metadata and guide changed together. The four discovery reads, common Native and CLI handlers and live Gateway limits remain in place. Capabilities now also report local preparation access and upload lifetime.
 - Items 8–10. Inventory visibility and turn authorization still apply. Delivery adds owner checks, an execution-bound sender proof and authorization before returning a preview. App update previews use the caller's component disclosure policy.
 - Items 11–12. Remote reference access and client installation paths remain available. An agent upload has no connection ID and cannot satisfy client reservation checks.
 - Items 13–14. The existing scripted WebSocket user-thread scenario remains in the suite. Delivery coverage extends the Native and CLI fixtures. Compilation, execution and live acceptance remain pending.
+
+## Stage 4 acceptance matrix
+
+This is a source review. The last column names the evidence in this change and the scenarios to exercise on a running system. No runtime pass is implied. Paths starting with `message/` are relative to `crates/gateway/src/`.
+
+| # | Agreed condition | Implementation and verification |
+| --- | --- | --- |
+| 1 | First installation in an empty workspace | `message/tests/apps_tools.rs::exercise_install` installs the first App before inventory fixtures are inserted. |
+| 2 | Separate filesystems | The test uses HTTP upload chunks. Both upload modes finish in `message/apps/tools/delivery.rs` using only a package ID and fingerprint. |
+| 3 | Exact fingerprint | `install_agent_package` compares the loaded tree with the preview fingerprint before reserving anything. The mismatch case checks for no receipt. |
+| 4 | Damaged, altered or expired candidate | `Session::execute` checks owner, active status, bytes, size, SHA-256 and finalization. The installer rematerializes the archive and checks platform support. The reservation checks expiry again. Exercise tampering and expiry during preparation. |
+| 5 | Initiating owner and workspace | `owned`, scoped receipt lookup and `reserve_owned_package` bind the workspace, owner, application purpose and package identity. Repeat with a different user and workspace. |
+| 6 | User and agent authority | `apps_access`, `admit_app_management` and `agent_can_install` intersect the current user, workspace capability decisions, execution authority and the agent's persisted and live grants. `role_registry.rs` covers narrow roles. |
+| 7 | Approvals | `crates/tools/src/permissions/mod.rs` binds the request payload. Installation respects write, execution and MCP policy. Start respects execution policy. The permission matrix covers full, automatic-edit and supervised profiles. |
+| 8 | Revocation | `AppsHandler::authorize` checks the current skill and execution on each request. Admission runs again before reservation, recovery and start. The client requests a new view on click. Exercise revocation during preparation and after sharing a message. |
+| 9 | Shared installer | Client, registry, development and agent callers converge on `install_package_for` and `complete_fresh_install`. Only authenticated client calls use a connection ID. |
+| 10 | Ordinary Apps inventory | The installation uses the package parent, standard publication and Apps change notification. The test checks inventory before and after replay. |
+| 11 | Declared components | Skill and MCP installers retain the reserved child IDs, native ownership and component error handling. The fixture checks the skill. Exercise an MCP requiring sign-in as well. |
+| 12 | Existing user data | The shared installer creates the ordinary data directory and calls `prepare_fresh_app_storage` for native storage, databases and OAuth. Check that user records survive a restart. |
+| 13 | First release | Migration 35 adds `app_release`. The immutable package ID identifies this first release. Reservation, completion and interruption update the receipt in the same transactions as the parent. |
+| 14 | Known source revision | The project and revision come from the verified upload owner record. This is provenance supplied by the sender. Reproducibility is outside this contract. |
+| 15 | Upload cleanup | The only release foreign key points to the installation. The schema fixture covers this constraint and reversal. `exercise_install` reads the release after the payload is removed. |
+| 16 | A different agent in another thread | `apps_get.release` and paginated `apps_project_get.installations` support navigation in both directions. The CLI fixture reads the release in a separate turn and thread. |
+| 17 | Independent project access | `app_details` requires the owner and both source operations before disclosing IDs. Project lookup remains scoped to the initiating user. Check with another workspace member. |
+| 18 | Explicit start | `apps_start` takes the parent lock, verifies workspace, state and enabled flag, and calls `admit_app_use_locked`. It can retry a failed launch. |
+| 19 | Live runtime status | Both lifecycle results and `apps_runtime_info` read `app_runtime_info_for`. Check waiting, preparing, starting, ready, failed and stopped states without returning logs. |
+| 20 | Installation and execution failures | The response separates installation state, component status, configuration needs and runtime diagnostics. Verify a failed runtime leaves an installed App and startup retry preserves its ID. |
+| 21 | Open from a thread | `apps_open` supplies a stable reference. Desktop and Mobile share each platform's workflow action footer. Verify normal and floating Desktop conversations, Mobile, restart, expired access and removal. The client acquires and closes its own view. |
+| 22 | Apps without UI | `open_action` returns `apps.no_ui`. The fixture checks a skill-only App. A managed process is optional. |
+| 23 | Retry without duplicates | The per-upload lock, unique receipt, parent and atomic consumption serialize publication. Another thread retries the same request and checks the single installation. |
+| 24 | Interrupted operations | `interrupt_unfinished` and `recover_unpublished_apps` reconcile startup. `resume_agent_install` fences the initial revision, validates disk contents and existing child identities, then rejoins the installer. Interrupt before and after reservation, a native commit, reload and activation. |
+| 25 | Native and CLI | `apps_bundle`, CLI definitions, frozen bindings and the permission broker use the shared schema and handler. The fixture crosses the Native and CLI boundary. |
+| 26 | Skill and docs | Explicit Apps 1.3.0 includes the release procedure, verified guide digest and matching public guide in `pioneer-docs`. |
+| 27 | Existing client and developer installations | Connection-owned reservations, registry metadata, development setup, OAuth and notifications remain on the original paths. Repeat the client installation, removal and development fixtures. |
+
+### Cumulative source review
+
+The four matrices cover 98 conditions. The following notes record which earlier boundaries the installation changes touch.
+
+- Stage 1, 1–7 and 8–14. The domain now includes 23 operations. Discovery remains available independently of install rights. Selection, disclosure, turn binding, revocation, Native and CLI paths stay in the same domain. Existing user thread and read fixtures are retained.
+- Stage 2, 1–16, 17–29 and 30–37. Project creation, draft concurrency, history, Git storage, local attachment, detachment and cleanup do not depend on installation. Project reads add a bounded owner-scoped release lookup. No source bytes enter the new table.
+- Stage 3, 1–9, 10–16 and 17–20. Preparation and transfer still support separate filesystems. Finalization and preview do not install. The agent install consumes only a finalized upload and rechecks the reviewed content. Client upload ownership remains distinct.
+- Stage 4, 1–27. The operations added here stop at first installation, runtime admission, discovery and a user-initiated view. Agent updates, rollback, development servers, test environments and in-app chat remain separate work.

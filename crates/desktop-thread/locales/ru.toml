@@ -325,6 +325,7 @@
 "timeline.system.turn_cancelled" = "Запуск отменен"
 "timeline.system.turn_failed" = "Запуск завершился с ошибкой"
 "timeline.system.warning" = "Предупреждение"
+"apps.open_view" = "Открыть приложение"
 "timeline.workflow.answer_to" = "Ответ для %{title} · Только в workflow"
 "timeline.workflow.quote_from" = "Цитата из %{title} для агента"
 "timeline.workflow.quote" = "Цитировать агенту"

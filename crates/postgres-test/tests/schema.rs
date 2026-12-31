@@ -812,3 +812,21 @@ async fn app_delivery_preserves_client_ownership_across_schema_changes() -> Resu
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn app_release_receipts_do_not_depend_on_temporary_uploads() -> Result<()> {
+    with_empty_database(async |fixture|{
+        let db=fixture.connection();
+        let before=Migrator::migrations().iter().position(|m|m.name()=="m20261231_000035_app_release").context("app release migration")?;
+        Migrator::up(db,Some(u32::try_from(before)?)).await?;
+        for _ in 0..2 {
+            Migrator::up(db,Some(1)).await?;
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM app_release",[]).await?,0);
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_constraint WHERE conrelid='app_release'::regclass AND contype='f' AND confrelid='package_installation'::regclass AND confdeltype='c'",[]).await?,1);
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_constraint WHERE conrelid='app_release'::regclass AND confrelid='skill_upload_session'::regclass",[]).await?,0);
+            Migrator::down(db,Some(1)).await?;
+        }
+        Migrator::up(db,None).await?;
+        Ok(())
+    }).await
+}

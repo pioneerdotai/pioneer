@@ -1,6 +1,6 @@
 # Develop and inspect Apps with an agent
 
-This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.2.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
+This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.3.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
 
 ## Discover a target
 
@@ -99,4 +99,30 @@ Call `apps_preview` with `{"package_id":"…"}` for a new installation. For an u
 
 Check `ok` first. On failure inspect `code`, `message` and any manifest `diagnostic` with its field and code. Correct the release and prepare a new package. On success read `package.name`, `version`, `description`, `components`, `diagnostics` and `fingerprint`. The fingerprint identifies the verified tree. The archive SHA-256 identifies the exact transferred bytes. An update also reports `added`, `updated`, `removed`, `identity_resets`, `authorization_changes` and `supporting_files_changed`.
 
-`finalized` means the transfer is complete. Only preview validates the App. Neither step installs, starts or updates it. Keep the package ID and fingerprint with the review. `apps_package_discard` takes the package ID and cancels an upload or removes a candidate. The Gateway cleans up expired payloads on disk. PostgreSQL stores upload metadata and the accepted offset.
+`finalized` means the transfer is complete. Preview validates the App and leaves the workspace unchanged. Keep the package ID and fingerprint with the review. `apps_package_discard` takes the package ID and cancels an upload or removes a candidate. The Gateway cleans up expired payloads on disk. PostgreSQL stores upload metadata and the accepted offset.
+
+## Install and open an App
+
+After a successful install preview, pass the same package ID and the value of `package.fingerprint` to `apps_install`.
+
+```json
+{
+  "package_id": "<package ID>",
+  "expected_fingerprint": "<fingerprint from the install preview>"
+}
+```
+
+The Gateway checks the upload owner, workspace, expiry, archive digest and package contents again. It installs the reviewed files even if the source directory has since changed. Local and remote uploads use the same operation. Existing Apps permissions and the turn's approval policy apply. Check `apps_capabilities.operations` on each turn. Selecting the skill alone grants no installation rights.
+
+The response includes `app_id`, `installed`, `app` and `runtime`. If a reply is lost, retry with the same two arguments. The Gateway looks up the installation even after the temporary upload has been removed. A replay reports the current state. Inspect an interrupted installation in Apps before attempting another build.
+
+- Read `apps_runtime_info` with `app_id` while the runtime prepares or starts. A value of `ready` means the runtime is available. A startup failure can leave the App installed. Check the diagnostic, resolve any configuration or host problem, then use `apps_start` with that ID to retry. An App with only native components may have no managed process.
+- If `app.configuration_required` is true, inspect the visible components for an authorization request. Open the existing configuration surface in Pioneer. Keep credentials out of messages.
+- For an App with a UI, call `apps_open` with `app_id`. Put the returned `message_action` on its own final line outside code blocks. Desktop and Mobile render a button below the message. Each click asks the Gateway for a new view using the reader's current session. The message contains only the workspace and installation IDs. If the App was removed or access changed, the reader cannot use an old message to bypass that change.
+- For `apps.no_ui`, explain which skills or tools the App provides. Installations do not automatically select their components for the conversation.
+
+### Find the source of an installed release
+
+Select **Apps** in the new thread and call `apps_get` with the installation ID. Its `release` identifies the installed package, version, fingerprint, archive SHA-256 and time. The installing user can also see the source project and revision when supplied and permitted. The link survives upload cleanup. The project stays private to its owner.
+
+To look up installations from a project, call `apps_project_get` with `project_id`. Read `installations` and pass `next_after_release` as `after_release` for the next page. A saved source revision, a published release and the installation's technical revision have different lifetimes. Saving more source changes leaves the installed release untouched. Update previews remain read-only.

@@ -97,7 +97,7 @@ impl MessageProcessor {
             None => None,
         };
         let work = self.uninstall_mcp_deferred_with_plugin_change(
-            request_context,
+            Some(request_context),
             request_id.clone(),
             params,
             native.as_ref().map(|change| &change.write),
@@ -136,7 +136,7 @@ impl MessageProcessor {
 
     pub(crate) async fn uninstall_mcp_with_plugin_change(
         &self,
-        request_context: &RequestContext,
+        request_context: Option<&RequestContext>,
         request_id: RequestId,
         params: McpUninstallParams,
         native: Option<&pioneer_crud::PluginNativeWrite>,
@@ -150,7 +150,7 @@ impl MessageProcessor {
 
     async fn uninstall_mcp_deferred_with_plugin_change(
         &self,
-        request_context: &RequestContext,
+        request_context: Option<&RequestContext>,
         request_id: RequestId,
         params: McpUninstallParams,
         native: Option<&pioneer_crud::PluginNativeWrite>,
@@ -158,20 +158,21 @@ impl MessageProcessor {
         (McpUninstallResponse, String, Vec<McpChangedItem>),
         JsonRpcErrorResponse,
     > {
-        let connection_id = request_context.connection_id();
-        let workspace_id = match self
-            .validate_mcp_workspace(
-                connection_id,
+        let workspace_id = if let Some(ctx) = request_context {
+            self.validate_mcp_workspace(
+                ctx.connection_id(),
                 request_id.clone(),
                 params.workspace_id,
                 methods::MCP_UNINSTALL,
             )
-            .await
-        {
-            Ok(workspace_id) => workspace_id,
-            Err(error) => {
-                return Err(error);
-            }
+            .await?
+        } else if native.is_some_and(|n| n.kind == pioneer_protocol::PackageKind::App) {
+            params.workspace_id
+        } else {
+            return Err(crate::message::packages::plugin_error(
+                &request_id,
+                "apps.invalid_component",
+            ));
         };
 
         let name = params.name.trim().to_owned();

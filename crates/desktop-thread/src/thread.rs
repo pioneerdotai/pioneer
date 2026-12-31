@@ -120,6 +120,10 @@ pub enum ThreadNavigationEvent {
         title: String,
     },
     CloseTaskThread,
+    OpenApp {
+        workspace_id: String,
+        app_id: String,
+    },
     OpenMcpServer {
         server_id: String,
     },
@@ -404,6 +408,13 @@ impl ThreadView {
                             parent_thread_id: view.thread_id.clone(),
                             child_thread_id: child_thread_id.clone(),
                             title: title.clone(),
+                        }),
+                        ThreadScreenEvent::OpenApp {
+                            workspace_id,
+                            app_id,
+                        } => cx.emit(ThreadNavigationEvent::OpenApp {
+                            workspace_id: workspace_id.clone(),
+                            app_id: app_id.clone(),
                         }),
                         ThreadScreenEvent::OpenMcpServer(server_id) => {
                             cx.emit(ThreadNavigationEvent::OpenMcpServer {

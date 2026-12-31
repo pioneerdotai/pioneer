@@ -100,7 +100,7 @@ impl PreparedInstallSource {
 impl MessageProcessor {
     pub(super) async fn materialize_install_source(
         &self,
-        request_context: &RequestContext,
+        request_context: Option<&RequestContext>,
         workspace: &str,
         source: SkillInstallSource,
         context: &SkillsRuntimeContext,
@@ -116,7 +116,8 @@ impl MessageProcessor {
                 json!({}),
             )
         };
-        let authenticated_owner = AuthenticatedTransferOwner::from_request_context(request_context);
+        let authenticated_owner =
+            request_context.map(AuthenticatedTransferOwner::from_request_context);
         match source {
             SkillInstallSource::UploadedSkill(source) => {
                 let upload_id = parse_lifecycle_upload_id(source).map_err(|error| {
@@ -129,7 +130,7 @@ impl MessageProcessor {
                     )
                 })?;
                 self.materialize_uploaded_skill_source(
-                    &authenticated_owner,
+                    authenticated_owner.as_ref().ok_or_else(invalid)?,
                     workspace,
                     &upload_id,
                     request_id,
@@ -141,7 +142,7 @@ impl MessageProcessor {
                 let upload_id = parse_lifecycle_upload_id(source).map_err(|_| invalid())?;
                 let upload = self
                     .materialize_uploaded_skill_source(
-                        &authenticated_owner,
+                        authenticated_owner.as_ref().ok_or_else(invalid)?,
                         workspace,
                         &upload_id,
                         request_id,

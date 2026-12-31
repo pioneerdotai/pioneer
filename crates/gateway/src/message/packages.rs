@@ -45,6 +45,7 @@ struct PluginNativeInventory {
 const APP_INSTALL_MARKER: &str = ".app-installing";
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PendingInstall {
     children: Vec<ReservedChild>,
     target_fingerprint: String,
@@ -241,6 +242,37 @@ impl MessageProcessor {
                 ),
                 "plugins.not_found"
             );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn admit_app_management(
+        &self,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        workspace: &str,
+    ) -> anyhow::Result<()> {
+        use crate::authorization::{
+            AuthorizationResolver, AuthorizationService, ResolvedResourceAccess, ResourceAction,
+        };
+        let service = AuthorizationService::new();
+        let workspace = AuthorizationResolver::new((*self.crud_store).clone())
+            .capability_workspace_facts(principal, workspace)
+            .await?
+            .context("apps.unavailable")?;
+        anyhow::ensure!(workspace.workspace_active, "apps.unavailable");
+        for action in [ResourceAction::SkillManage, ResourceAction::McpManage] {
+            let gate =
+                service.authorize_action(principal.kind, principal.role_key.as_ref(), action);
+            let decision = service.authorize_resource(
+                &gate,
+                action,
+                ResolvedResourceAccess::Capability {
+                    workspace,
+                    enabled: true,
+                },
+            );
+            crate::authorization::record_tool_decision(action, "workspace_apps", &decision);
+            anyhow::ensure!(decision.is_allowed(), "apps.unavailable");
         }
         Ok(())
     }
@@ -1166,6 +1198,37 @@ impl MessageProcessor {
         uploaded: Option<&MaterializedSkillSource>,
         dev: Option<super::apps::dev::DevInstall>,
         registry_origin: Option<&AppRegistryIdentity>,
+        app_install: Option<Arc<AppInstallAdmission>>,
+        runtime_root: &Path,
+        snapshot: Snapshot,
+        plan: PackagePlan,
+    ) -> Result<PluginItem, JsonRpcErrorResponse> {
+        self.install_package_for(
+            Some(context),
+            None,
+            context.principal(),
+            request_id,
+            workspace,
+            uploaded,
+            dev,
+            registry_origin,
+            app_install,
+            runtime_root,
+            snapshot,
+            plan,
+        )
+        .await
+    }
+    async fn install_package_for(
+        &self,
+        context: Option<&RequestContext>,
+        agent: Option<&super::apps::tools::AppsHandler>,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        request_id: &RequestId,
+        workspace: &str,
+        uploaded: Option<&MaterializedSkillSource>,
+        dev: Option<super::apps::dev::DevInstall>,
+        registry_origin: Option<&AppRegistryIdentity>,
         mut app_install: Option<Arc<AppInstallAdmission>>,
         runtime_root: &Path,
         snapshot: Snapshot,
@@ -1391,7 +1454,18 @@ impl MessageProcessor {
         };
         // Authentication ownership (not just connection ID) is rechecked through
         // the existing upload contract immediately before the atomic DB reserve.
-        if upload.is_some() {
+        if let Some(agent) = agent {
+            agent
+                .admit_install(workspace, principal)
+                .await
+                .map_err(|_| plugin_error(request_id, "apps.unavailable"))?;
+            if !matches!(upload.map(|u|&u.owner),Some(pioneer_crud::PackageUploadOwner::Agent{principal_id,..}) if principal_id==principal.principal_id.as_str())
+                || plan.kind != PackageKind::App
+            {
+                return Err(error());
+            }
+        } else if upload.is_some() {
+            let context = context.ok_or_else(error)?;
             let owner = AuthenticatedTransferOwner::from_request_context(context);
             self.revalidate_package_upload(&owner, workspace, &source_id, request_id, plan.kind)
                 .await?;
@@ -1400,7 +1474,12 @@ impl MessageProcessor {
         staging.preserve();
         let reserve_trace =
             (plan.kind == PackageKind::App).then(|| AppTrace::start("install.reserve"));
-        let reserve = if upload.is_some() {
+        let reserve = if let (Some(_), Some(upload)) = (agent, upload) {
+            self.crud_store
+                .reserve_agent_app(&parent, &upload.owner, super::now_timestamp_secs(), None)
+                .await
+        } else if upload.is_some() {
+            let context = context.ok_or_else(error)?;
             self.crud_store
                 .reserve_package_installation_with_metadata(
                     &parent,
@@ -1437,7 +1516,7 @@ impl MessageProcessor {
         // The durable parent now owns package/data. Release the unused cleanup
         // reservation before native member staging needs its own scratch owner.
         drop(staging);
-        let mut parent_guard = PluginMutationGuard {
+        let parent_guard = PluginMutationGuard {
             parent: parent.clone(),
             limits: self
                 .package_delivery_context()
@@ -1464,6 +1543,146 @@ impl MessageProcessor {
         }
         self.skill_upload_owners.lock().await.remove(&source_id);
 
+        Box::pin(self.complete_fresh_install(
+            context,
+            principal,
+            request_id,
+            parent_guard,
+            app_install,
+            plan,
+            pending,
+            false,
+        ))
+        .await
+    }
+
+    /// Re-enter only the original pending first installation. Updates, removals
+    /// and later technical revisions belong to their own lifecycle operations.
+    pub(in crate::message) async fn resume_agent_install(
+        &self,
+        agent: &super::apps::tools::AppsHandler,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        workspace: &str,
+        id: &str,
+        package_id: &str,
+        fingerprint: &str,
+    ) -> anyhow::Result<()> {
+        let mut guard = self.acquire_plugin_mutation(workspace, id, 1).await?;
+        let parent = &guard.parent;
+        anyhow::ensure!(
+            parent.kind == PackageKind::App
+                && parent.source_upload_id == package_id
+                && parent.package_fingerprint == fingerprint,
+            "plugins.stale"
+        );
+        if parent.execution_committed() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            matches!(
+                parent.state.as_str(),
+                "installing" | "installed" | "interrupted"
+            ),
+            "plugins.stale"
+        );
+        let raw = parent.pending_json.as_deref().context("plugins.stale")?;
+        let pending: PendingInstall = serde_json::from_str(raw)?;
+        anyhow::ensure!(pending.target_fingerprint == fingerprint, "plugins.stale");
+        let admission = self
+            .try_app_install(workspace, app_install_key(parent))
+            .await?;
+        let limits = guard.limits;
+        let plan = guard
+            .fs_prepare(move |parent, cancel| {
+                lifecycle::verified_package(parent, cancel, limits).map(|(_, plan)| plan)
+            })
+            .await?;
+        anyhow::ensure!(
+            pending.children.len() == plan.components.len()
+                && pending
+                    .children
+                    .iter()
+                    .zip(&plan.components)
+                    .all(|(child, component)| {
+                        let key = component_preview(component);
+                        child.kind == key.kind && child.key == key.member_key
+                    }),
+            "plugins.package_changed"
+        );
+        agent.admit_install(workspace, principal).await?;
+        // A cancellation can occur after the reload checkpoint but before
+        // activation. Return to the ordinary interrupted state before continuing.
+        if guard.parent.state == "installed" {
+            self.crud_store
+                .finish_plugin_mutation(id, 1, "interrupted", Some("plugins.interrupted".into()))
+                .await?;
+            guard.parent = self
+                .crud_store
+                .find_package_installation(id)
+                .await?
+                .context("plugins.not_found")?;
+        }
+        let request =
+            RequestId::new(pioneer_protocol::generate_id(21)).expect("generated request identity");
+        Box::pin(self.complete_fresh_install(
+            None,
+            principal,
+            &request,
+            guard,
+            Some(admission),
+            plan,
+            pending,
+            true,
+        ))
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.error.message))?;
+        Ok(())
+    }
+
+    async fn complete_fresh_install(
+        &self,
+        context: Option<&RequestContext>,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        request_id: &RequestId,
+        mut parent_guard: PluginMutationGuard,
+        app_install: Option<Arc<AppInstallAdmission>>,
+        plan: PackagePlan,
+        pending: PendingInstall,
+        resuming: bool,
+    ) -> Result<PluginItem, JsonRpcErrorResponse> {
+        let error = || plugin_error(request_id, "plugins.install_failed");
+        let parent = parent_guard.parent.clone();
+        let workspace = parent.workspace_id.as_str();
+        let plugin_id = parent.id.clone();
+        let package = Path::new(&parent.package_path);
+        let data = Path::new(&parent.data_path);
+        let completed = if resuming {
+            self.crud_store
+                .list_plugin_components(&plugin_id)
+                .await
+                .map_err(|_| error())?
+        } else {
+            Vec::new()
+        };
+        // A failed component can have a link without a native row. Every
+        // existing native row must still match the journal's reserved ID.
+        for link in &completed {
+            let Some(child) = pending
+                .children
+                .iter()
+                .find(|child| child.kind == link.kind && child.key == link.member_key)
+            else {
+                return Err(plugin_error(request_id, "plugins.stale"));
+            };
+            let native = match link.kind.as_str() {
+                "skill" if link.mcp_installation_id.is_none() => link.skill_id.as_deref(),
+                "mcp" if link.skill_id.is_none() => link.mcp_installation_id.as_deref(),
+                _ => return Err(plugin_error(request_id, "plugins.stale")),
+            };
+            if native != Some(child.id.as_str()) && !(native.is_none() && link.status == "failed") {
+                return Err(plugin_error(request_id, "plugins.stale"));
+            }
+        }
         if let Err(failure) = self
             .prepare_fresh_app_storage(&parent, &pending.children)
             .await
@@ -1482,6 +1701,14 @@ impl MessageProcessor {
             trace.count("app.components", plan.components.len() as u32);
         }
         for (component, reserved) in plan.components.iter().zip(&pending.children) {
+            // Each native installation and its ownership link commit together.
+            // Preserve both successful and already recorded partial outcomes.
+            if completed
+                .iter()
+                .any(|link| link.kind == reserved.kind && link.member_key == reserved.key)
+            {
+                continue;
+            }
             let member = components.as_ref().map(|trace| {
                 trace.stage(match component {
                     ComponentPlan::Skill { .. } => "install.component.skill",
@@ -1660,13 +1887,21 @@ impl MessageProcessor {
             let catalog = AppTrace::start("install.response_catalog");
             let item = catalog
                 .correlation()
-                .scope(self.plugin_item(context, &parent))
+                .scope(self.plugin_item_with_inventory(
+                    Some(principal),
+                    &parent,
+                    &mut PluginNativeInventory::default(),
+                ))
                 .await;
             catalog.result(&item);
             item.map_err(|_| error())
         } else {
             let item = self
-                .plugin_item(context, &parent)
+                .plugin_item_with_inventory(
+                    Some(principal),
+                    &parent,
+                    &mut PluginNativeInventory::default(),
+                )
                 .await
                 .map_err(|_| error())?;
             self.send_plugin_changed_notification(&notification, parent.kind)
@@ -3393,6 +3628,61 @@ impl MessageProcessor {
 // The caller holds the delivery lock and has authenticated the persistent owner.
 // Never take a client upload lease or cache a scratch tree for an agent.
 impl MessageProcessor {
+    pub(in crate::message) async fn install_agent_package(
+        &self,
+        agent: &super::apps::tools::AppsHandler,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        upload: pioneer_crud::SkillUploadSessionRecord,
+        expected: &str,
+    ) -> Result<PluginItem, JsonRpcErrorResponse> {
+        let request =
+            RequestId::new(pioneer_protocol::generate_id(21)).expect("generated request identity");
+        super::apps::architecture().map_err(|_| {
+            plugin_error(&request, pioneer_protocol::APPS_UNSUPPORTED_HOST_PLATFORM)
+        })?;
+        let workspace = upload.workspace_id.clone();
+        let root = self.package_storage_root(&workspace, PackageKind::App);
+        let publication = root.join("0".repeat(21)).join("package");
+        let source = self
+            .materialize_verified_archive(
+                None,
+                upload,
+                &self.package_delivery_context(),
+                &request,
+                Some(&publication),
+            )
+            .await
+            .map_err(|e| match e.error.message.as_str() {
+                "apps.disk_capacity"
+                | "apps.disk_capacity_unavailable"
+                | "apps.package_root_too_long"
+                | "package_delivery.busy" => e,
+                _ => plugin_error(&request, "apps.invalid_archive"),
+            })?;
+        let (source, candidate, plan) =
+            load_uploaded_plugin(PackageKind::App, "install.verification_work", source, false)
+                .await
+                .map_err(|e| package_parse_error(&request, e))?;
+
+        if plan.tree_digest != expected {
+            return Err(plugin_error(&request, "apps.fingerprint_mismatch"));
+        }
+        self.install_package_for(
+            None,
+            Some(agent),
+            principal,
+            &request,
+            &workspace,
+            Some(&source),
+            None,
+            None,
+            None,
+            &root,
+            candidate,
+            plan,
+        )
+        .await
+    }
     pub(in crate::message) async fn preview_agent_package(
         &self,
         principal: &crate::auth::AuthenticatedSessionPrincipal,

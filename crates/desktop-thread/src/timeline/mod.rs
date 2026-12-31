@@ -7,6 +7,7 @@ mod layout;
 pub(crate) mod layout_index;
 pub(crate) mod layout_store;
 mod markdown;
+mod message_actions;
 pub(crate) mod model;
 mod row_presentation;
 pub(crate) mod row_registry;

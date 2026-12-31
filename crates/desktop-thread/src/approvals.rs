@@ -1,5 +1,5 @@
 mod questionnaire;
-use crate::buttons::{default_outline_button, default_primary_button, workflow_reply_button};
+use crate::buttons::{default_outline_button, default_primary_button, message_action_button};
 use gpui_kit::component::{
     Icon, IconName, WindowExt,
     button::*,
@@ -241,7 +241,7 @@ impl Render for PendingRequestView {
                     "text":"", "attachments":[],
                 });
                 let button =
-                    workflow_reply_button(SharedString::from(format!("workflow-action-{index}")))
+                    message_action_button(SharedString::from(format!("workflow-action-{index}")))
                         .label(action["label"].as_str().unwrap_or_default().to_owned())
                         .disabled(busy)
                         .on_click(cx.listener(move |view, _, _, cx| {

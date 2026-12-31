@@ -1,4 +1,4 @@
-use super::{Access, AppsHandler, sources};
+use super::{Access, AppsHandler, PAGE_SIZE, sources};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pioneer_apps::project::{MAX_FILE_BYTES, MAX_FILES, validate_path};
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 operations! {
     List, "apps_projects_list", "List your workspace projects, including unreleased apps. Follow next_after.";
-    Get, "apps_project_get", "Inspect a project's head, source availability and unfinished copies.";
+    Get, "apps_project_get", "Inspect a project's head, source availability, unfinished copies and linked installations. Use next_after_release as after_release for more.";
     Create, "apps_project_create", "Create a managed project or attach an existing Gateway directory or local Git checkout. Reuse request_id only on retries.";
     Open, "apps_project_open", "Open a separate draft from a revision, import selected external files, or resume by copy_id. Portable by default.";
     History, "apps_project_history", "List immutable source revisions, newest first. Follow next_after.";
@@ -207,9 +207,38 @@ impl Session<'_> {
             })
             .await
     }
-    async fn get(&self, id: &str, copy_id: Option<&str>) -> Result<Value> {
+    async fn get(&self, id: &str, copy_id: Option<&str>, after: Option<&str>) -> Result<Value> {
         let p = self.repo.get(id).await?;
         let mut result = info(&p);
+        if self.access.operations.contains(&"apps_get") {
+            let store = &self.handler.processor.crud_store;
+            let workspace = &self.handler.context.workspace_id;
+            let mut rows = store
+                .project_releases(
+                    workspace,
+                    self.access.principal.principal_id.as_str(),
+                    id,
+                    after,
+                )
+                .await?;
+            let more = rows.len() > PAGE_SIZE;
+            rows.truncate(PAGE_SIZE);
+            result["next_after_release"] = json!(rows.last().filter(|_| more).map(|(r, _)| &r.id));
+            let installations = rows
+                .into_iter()
+                .map(|(r, app)| {
+                    let current = app.source_upload_id == r.id
+                        && app.package_fingerprint == r.fingerprint
+                        && app.execution_committed();
+                    json!({
+                        "release_id": r.id, "app_id": app.id, "version": r.version,
+                        "revision_id": r.revision_id, "fingerprint": r.fingerprint,
+                        "state": app.state, "current": current
+                    })
+                })
+                .collect::<Vec<_>>();
+            result["installations"] = json!(installations);
+        }
         let copies = self.repo.copies(id).await?;
         result["copies"] = json!(copies.iter().map(draft).collect::<Vec<_>>());
         if let Some(key) = copy_id {
@@ -771,7 +800,14 @@ pub(super) async fn run(
             rows.truncate(PAGE as usize);
             json!({"revisions":rows.iter().map(saved).collect::<Vec<_>>(),"next_after":rows.last().filter(|_|more).map(|r|&r.id)})
         }
-        Request::Get(a) => s.get(&a.project_id, a.copy_id.as_deref()).await?,
+        Request::Get(a) => {
+            s.get(
+                &a.project_id,
+                a.copy_id.as_deref(),
+                a.after_release.as_deref(),
+            )
+            .await?
+        }
         Request::Read(a) => s.read(a).await?,
         Request::Create(a) => {
             let h = fingerprint(&a)?;

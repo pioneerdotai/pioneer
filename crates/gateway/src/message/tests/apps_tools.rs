@@ -253,6 +253,14 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
     assert_eq!(guide["gateway_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(guide["resources"]["postgres"]["state"], "not_configured");
     assert_eq!(guide["resources"]["kividb"]["state"], "not_configured");
+    Box::pin(exercise_install(
+        &processor,
+        &tools,
+        harness._temp.path(),
+        next_turn,
+        project,
+    ))
+    .await;
     let root = harness._temp.path().join("app-tools-inventory");
     let (app, child, _) = plugin_c2_tests::seed_owned_c2_package(
         &harness.crud_store,
@@ -269,12 +277,18 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
     )
     .await;
     let list = thread_launch_choices::call(&tools, "apps_list", "installed", json!({})).await;
-    assert_eq!(list["apps"].as_array().unwrap().len(), 1);
-    assert_eq!(list["apps"][0]["id"], app);
-    assert_eq!(list["apps"][0]["description"], "App regression");
-    assert_eq!(list["apps"][0]["version"], "1.0.0");
-    assert_eq!(list["apps"][0]["components"].as_array().unwrap().len(), 1);
-    assert_eq!(list["apps"][0]["components"][0]["kind"], "skill");
+    assert_eq!(list["apps"].as_array().unwrap().len(), 2);
+    let seeded = list["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == app)
+        .unwrap();
+    assert_eq!(seeded["id"], app);
+    assert_eq!(seeded["description"], "App regression");
+    assert_eq!(seeded["version"], "1.0.0");
+    assert_eq!(seeded["components"].as_array().unwrap().len(), 1);
+    assert_eq!(seeded["components"][0]["kind"], "skill");
     for name in ["apps_get", "apps_runtime_info"] {
         let args = json!({"app_id":app});
         let native = thread_launch_choices::call(&tools, name, name, args.clone()).await;
@@ -287,8 +301,8 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         if name == "apps_get" {
             assert_eq!(native["origin"], "package");
             assert!(native["metadata"].is_object());
-            assert_eq!(native["components"], list["apps"][0]["components"]);
-            assert_eq!(native["description"], list["apps"][0]["description"]);
+            assert_eq!(native["components"], seeded["components"]);
+            assert_eq!(native["description"], seeded["description"]);
             assert_eq!(native["components"][0]["skill_id"], json!(child));
             assert!(native.get("resource_usage").is_none());
         }
@@ -396,7 +410,13 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         .set_connection_workspace(harness.connection_id, Some(harness.workspace_id.clone()))
         .await;
     let current = thread_launch_choices::call(&tools, "apps_list", "after-switch", json!({})).await;
-    assert_eq!(current["apps"][0]["id"], app);
+    assert!(
+        current["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == app)
+    );
 
     let id = generate_test_request_id("apps", "revoke");
     let update = json!({"jsonrpc":"2.0","id":id,"method":"skills/policy/set","params":{
@@ -737,6 +757,136 @@ async fn exercise_projects(
         call(tools, "apps_list", "no-install", json!({})).await["apps"],
         json!([])
     );
+}
+
+async fn exercise_install(
+    processor: &Arc<MessageProcessor>,
+    tools: &pioneer_agent::TurnToolMaterialization,
+    root: &std::path::Path,
+    other_turn: &str,
+    project: &JsonValue,
+) {
+    use sha2::{Digest, Sha256};
+    use thread_launch_choices::call;
+    let bytes = build_test_directory_archive(&root.join("release"));
+    let secret = "c".repeat(64);
+    let start = call(
+        tools,
+        "apps_package_upload_start",
+        "stage-install",
+        json!({
+            "request_id": "stage-install",
+            "sha256": hex::encode(Sha256::digest(&bytes)),
+            "compressed_size_bytes": bytes.len(),
+            "proof_sha256": hex::encode(Sha256::digest(secret.as_bytes())),
+            "project_id": project["project_id"],
+            "revision_id": project["head_revision_id"]
+        }),
+    )
+    .await;
+    let id = start["package_id"].as_str().unwrap();
+    let mut offset = 0;
+    for chunk in bytes.chunks(start["transfer"]["chunk_bytes"].as_u64().unwrap() as usize) {
+        offset = processor
+            .receive_app_package_chunk(id, &secret, offset, axum::body::Body::from(chunk.to_vec()))
+            .await
+            .unwrap();
+    }
+    let args = json!({"package_id":id});
+    call(
+        tools,
+        "apps_package_upload_finish",
+        "finish-install",
+        args.clone(),
+    )
+    .await;
+    let preview = call(tools, "apps_preview", "check-install", args).await;
+    let row = processor
+        .crud_store
+        .find_skill_upload_session(id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mismatch = call(
+        tools,
+        "apps_install",
+        "mismatch",
+        json!({"package_id":id,"expected_fingerprint":"different"}),
+    )
+    .await;
+    assert_eq!(mismatch["code"], "apps.fingerprint_mismatch");
+    assert!(
+        processor
+            .crud_store
+            .app_release(&row.workspace_id, id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let install = json!({"package_id":id,"expected_fingerprint":preview["package"]["fingerprint"]});
+    let result = call(tools, "apps_install", "install", install.clone()).await;
+    assert_eq!(result["installed"], true, "{result}");
+    assert!(result["runtime"]["state"].is_string());
+    assert_eq!(result["app"]["components"].as_array().unwrap().len(), 1);
+    let app_id = result["app_id"].as_str().unwrap();
+    let app = json!({"app_id":app_id});
+    assert!(!std::path::Path::new(&row.payload_path).exists());
+    assert!(
+        processor
+            .crud_store
+            .app_release("another", id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let replay = invoke_cli(
+        processor,
+        other_turn,
+        "install-retry",
+        "apps_install",
+        install,
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(replay["app_id"], app_id);
+    assert_eq!(replay["replayed"], true);
+    let list = call(tools, "apps_list", "post-install", json!({})).await;
+    assert_eq!(list["apps"].as_array().unwrap().len(), 1);
+    assert_eq!(list["apps"][0]["id"], app_id);
+    let details = invoke_cli(
+        processor,
+        other_turn,
+        "release-owner",
+        "apps_get",
+        app.clone(),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(
+        details["release"]["revision_id"],
+        project["head_revision_id"]
+    );
+    assert_eq!(details["release"]["project_id"], project["project_id"]);
+    assert_eq!(details["release"]["release_id"], id);
+    assert_eq!(details["release"]["state"], "installed");
+    let linked = call(
+        tools,
+        "apps_project_get",
+        "release-project",
+        json!({"project_id":project["project_id"]}),
+    )
+    .await;
+    assert_eq!(linked["installations"][0]["app_id"], app_id);
+    assert_eq!(linked["installations"][0]["current"], true);
+    assert_eq!(
+        call(tools, "apps_open", "headless", app.clone()).await["code"],
+        "apps.no_ui"
+    );
+    assert!(call(tools, "apps_start", "start-install", app).await["runtime"]["state"].is_string());
 }
 
 async fn exercise_delivery(

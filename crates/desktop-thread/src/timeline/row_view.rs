@@ -35,7 +35,7 @@ pub(crate) struct RowPresentation {
     pub(super) terminal_height: Pixels,
     pub(super) reasoning_body: SharedString,
     pub(super) reasoning_has_body: bool,
-    workspace_id: Option<String>,
+    pub(super) workspace_id: Option<String>,
     author: TimelineAuthorPresentation,
     pub(super) plugin_images: pioneer_desktop_foundation::ImageViews,
     pub(super) catalog_input:

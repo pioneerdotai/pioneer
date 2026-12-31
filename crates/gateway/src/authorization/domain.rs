@@ -170,6 +170,7 @@ pub(crate) enum ResourceAction {
     SkillDiscover,
     SkillUse,
     SkillManage,
+    AppInstall,
     CliRuntimeDiscover,
     CliRuntimeUse,
     CliRuntimeReadOperator,
@@ -203,7 +204,7 @@ impl ResourceAction {
         )
     }
 
-    pub(crate) const ALL: [Self; 88] = [
+    pub(crate) const ALL: [Self; 89] = [
         Self::GatewayManage,
         Self::WorkspaceList,
         Self::WorkspaceRead,
@@ -269,6 +270,7 @@ impl ResourceAction {
         Self::SkillDiscover,
         Self::SkillUse,
         Self::SkillManage,
+        Self::AppInstall,
         Self::CliRuntimeDiscover,
         Self::CliRuntimeUse,
         Self::CliRuntimeReadOperator,
@@ -361,6 +363,7 @@ impl ResourceAction {
             Self::SkillDiscover => "skill_discover",
             Self::SkillUse => "skill_use",
             Self::SkillManage => "skill_manage",
+            Self::AppInstall => "app_install",
             Self::CliRuntimeDiscover => "cli_runtime_discover",
             Self::CliRuntimeUse => "cli_runtime_use",
             Self::CliRuntimeReadOperator => "cli_runtime_read_operator",

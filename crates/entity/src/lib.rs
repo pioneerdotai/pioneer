@@ -36,6 +36,7 @@ pub mod app_installation;
 pub mod app_project;
 pub mod app_project_copy;
 pub mod app_project_revision;
+pub mod app_release;
 pub mod applied_patch_change_index;
 pub mod applied_patch_record;
 pub mod artifact;

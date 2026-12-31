@@ -61,7 +61,7 @@ impl MessageProcessor {
         let connection_id = request_context.connection_id();
         let result = self
             .install_skill_source_deferred(
-                request_context,
+                Some(request_context),
                 request_id.clone(),
                 params.workspace_id,
                 params.target_source_kind,
@@ -98,7 +98,7 @@ impl MessageProcessor {
 
     pub(crate) async fn install_skill_source(
         &self,
-        request_context: &RequestContext,
+        request_context: Option<&RequestContext>,
         request_id: RequestId,
         workspace: String,
         target_kind: String,
@@ -119,28 +119,31 @@ impl MessageProcessor {
 
     async fn install_skill_source_deferred(
         &self,
-        request_context: &RequestContext,
+        request_context: Option<&RequestContext>,
         request_id: RequestId,
         workspace: String,
         target_kind: String,
         source: SkillInstallSource,
     ) -> std::result::Result<(SkillsInstallResponse, SkillChangePublication), JsonRpcErrorResponse>
     {
-        let connection_id = request_context.connection_id();
-        let authenticated_owner = AuthenticatedTransferOwner::from_request_context(request_context);
-        let workspace_id = match self
-            .validate_skills_workspace(
-                connection_id,
+        let authenticated_owner =
+            request_context.map(AuthenticatedTransferOwner::from_request_context);
+        let workspace_id = if let Some(ctx) = request_context {
+            self.validate_skills_workspace(
+                ctx.connection_id(),
                 request_id.clone(),
                 workspace,
                 methods::SKILLS_INSTALL,
             )
-            .await
+            .await?
+        } else if matches!(&source,SkillInstallSource::PackageMember(owner,..) if owner.kind==pioneer_protocol::PackageKind::App)
         {
-            Ok(workspace_id) => workspace_id,
-            Err(error) => {
-                return Err(error);
-            }
+            workspace
+        } else {
+            return Err(crate::message::packages::plugin_error(
+                &request_id,
+                "apps.invalid_component",
+            ));
         };
         let target_source_kind = match parse_installable_source_kind(target_kind.as_str()) {
             Some(kind) => kind,
@@ -259,7 +262,12 @@ impl MessageProcessor {
             if let Some(id) = materialized.upload_id() {
                 if let Err(error) = self
                     .revalidate_finalized_upload_locked(
-                        &authenticated_owner,
+                        authenticated_owner.as_ref().ok_or_else(|| {
+                            crate::message::packages::plugin_error(
+                                &request_id,
+                                "apps.invalid_component",
+                            )
+                        })?,
                         &workspace_id,
                         id,
                         &request_id,

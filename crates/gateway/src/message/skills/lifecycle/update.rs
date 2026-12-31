@@ -221,7 +221,7 @@ impl MessageProcessor {
         };
         let materialized = self
             .materialize_install_source(
-                request_context,
+                Some(request_context),
                 &workspace_id,
                 source,
                 &context,

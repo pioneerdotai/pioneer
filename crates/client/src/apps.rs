@@ -1328,3 +1328,45 @@ impl crate::core::ClientCore {
         Ok(result)
     }
 }
+
+/// A message carries only a navigation hint. Never accept a bootstrap URL
+/// or an access token from Markdown. The shell obtains a fresh view on click.
+pub fn split_message_action(text: &str) -> (&str, Option<(&str, &str)>) {
+    let trimmed = text.trim_end();
+    let (body, line) = trimmed.rsplit_once('\n').unwrap_or(("", trimmed));
+    let Some((workspace, app)) = line
+        .strip_prefix("[[pioneer-app:")
+        .and_then(|s| s.strip_suffix("]]"))
+        .and_then(|s| s.split_once(':'))
+    else {
+        return (text, None);
+    };
+    let valid = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    if !valid(workspace) || !valid(app) {
+        return (text, None);
+    }
+    (body.trim_end(), Some((workspace, app)))
+}
+
+#[test]
+fn only_standalone_final_app_references_are_actions() {
+    assert_eq!(
+        split_message_action("Ready\n\n[[pioneer-app:w_1:x-y]]\n"),
+        ("Ready", Some(("w_1", "x-y")))
+    );
+    for text in [
+        "[[pioneer-app:w:../x]]",
+        "[[pioneer-app:w:app?token=q]]",
+        "Example [[pioneer-app:w:a]]",
+        "[[pioneer-app:w:a]]\nmore",
+        "[[pioneer-app:w:]]",
+    ] {
+        assert_eq!(split_message_action(text), (text, None));
+    }
+}

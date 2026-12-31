@@ -1,4 +1,4 @@
-//! Workspace Apps inventory, source projects and package delivery for the explicitly selected skill.
+//! Workspace Apps inventory, projects, package delivery and installation for the explicitly selected skill.
 //! The turn supplies the actor and workspace. No App MCP selection is involved.
 macro_rules! operations {
     ($($variant:ident, $name:literal, $help:literal;)*)=>{
@@ -54,7 +54,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) const SKILL_ID: &str = "ApPs4mQ8xN3bV7kL9sT2w";
-pub(crate) const SKILL_VERSION: &str = "1.2.0";
+pub(crate) const SKILL_VERSION: &str = "1.3.0";
 const PAGE_SIZE: usize = 20;
 
 pub(crate) fn selected(bindings: &[TurnSkillBinding]) -> bool {
@@ -89,6 +89,22 @@ pub(in crate::message) async fn agent_allowed(
     })
 }
 
+// A turn grants use of the explicitly selected system skill. App installation
+// also requires its own agent grant and the user's live package permissions.
+// Do not add global SkillManage/McpManage privileges to execution leases.
+pub(in crate::message) async fn agent_can_install(
+    binding: &crate::message::agent_action_tools::AgentActionRuntimeBinding,
+) -> bool {
+    let facts = binding.adapter.lock().await.persistence_facts();
+    let action = ResourceAction::AppInstall;
+    crate::authorization::RoleDefinitionRegistry::new()
+        .agent_policy_allows(&facts.agent_authorization_role_key, action)
+        && facts
+            .agent_authorization_allowed_actions
+            .iter()
+            .any(|a| a == action.safe_name())
+}
+
 pub(crate) fn specs() -> Vec<ConfiguredToolSpec> {
     let id = json!({
         "type": "string", "minLength": 1,
@@ -110,7 +126,7 @@ pub(crate) fn specs() -> Vec<ConfiguredToolSpec> {
         ),
         (
             "apps_get",
-            "Read one App's revision, visible components and diagnostics. Optional resource measurements require administrative visibility.",
+            "Read one App's revision, active release, permitted source references, visible components and diagnostics. Optional resource measurements require administrative visibility.",
             json!({"app_id":id,"include_resource_usage":{"type":"boolean","default":false}}),
             vec!["app_id"],
         ),
@@ -159,7 +175,12 @@ enum Operation {
 
 impl Operation {
     fn parse(name: &str, arguments: Value) -> Result<Self, ToolError> {
-        if name.starts_with("apps_package_") || name == "apps_preview" {
+        if name.starts_with("apps_package_")
+            || matches!(
+                name,
+                "apps_preview" | "apps_install" | "apps_start" | "apps_open"
+            )
+        {
             return delivery::Request::parse(name, arguments).map(Self::Delivery);
         }
         if name.starts_with("apps_project") {
@@ -199,11 +220,29 @@ struct Access {
     operations: Vec<&'static str>,
 }
 
+// Installation and launch return the same metadata as the read tools.
+// Check their availability before initiating any side effects, including
+// when a resumed CLI turn has a narrower catalog.
+fn retain_permitted_results(operations: &mut Vec<&'static str>) {
+    let details = operations.contains(&"apps_get");
+    let runtime = operations.contains(&"apps_runtime_info");
+    operations.retain(|op| match *op {
+        "apps_install" => details && runtime,
+        "apps_start" => runtime,
+        "apps_open" => details,
+        _ => true,
+    });
+}
+
 impl MessageProcessor {
     async fn apps_access(&self, context: &TurnToolContext) -> Result<Access> {
-        if let Some(binding) = self.agent_action_binding(&context.turn_id).await {
+        let agent_manage = if let Some(binding) = self.agent_action_binding(&context.turn_id).await
+        {
             ensure!(agent_allowed(&binding).await, "apps.unavailable");
-        }
+            agent_can_install(&binding).await
+        } else {
+            true
+        };
         let auth = self
             .revalidate_tool_execution_authorization(
                 &context.workspace_id,
@@ -243,9 +282,16 @@ impl MessageProcessor {
                     r.snapshot.sandbox.filesystem.kind
                         == pioneer_protocol::TurnFilesystemSandboxKind::Unrestricted
                 });
+        let manage = agent_manage
+            && auth.principal()?.principal_id == principal.principal_id
+            && self
+                .admit_app_management(&principal, &context.workspace_id)
+                .await
+                .is_ok();
         let operations = APPS_DOMAIN_TOOL_NAMES
             .iter()
             .copied()
+            .filter(|name| manage || !matches!(*name, "apps_install" | "apps_start"))
             .filter(|name| pioneer_tools::policy_denies_tool_name(policy, name).is_none())
             .collect();
         Ok(Access {
@@ -290,8 +336,9 @@ impl MessageProcessor {
     fn apps_bundle(
         self: &Arc<Self>,
         context: TurnToolContext,
-        operations: Vec<&'static str>,
+        mut operations: Vec<&'static str>,
     ) -> Option<ToolExtensionBundle> {
+        retain_permitted_results(&mut operations);
         let specs = specs()
             .into_iter()
             .filter(|spec| operations.contains(&spec.spec.name.as_str()))
@@ -426,6 +473,10 @@ pub(in crate::message) fn details(app: AppItem, origin: &str, measure: bool) -> 
     let mut result = summary(&app);
     let metadata = &app.metadata;
     result["origin"] = json!(origin);
+    result["configuration_required"] = json!(app.components.iter().any(|component| matches!(
+        component.runtime_status.as_deref(),
+        Some("authrequired" | "auth_required" | "insufficientscope")
+    )));
     result["metadata"] = json!({
         "display_name":metadata.display_name, "developer_name":metadata.developer_name,
         "short_description":metadata.short_description, "description":metadata.description,
@@ -532,13 +583,83 @@ fn notice(raw: &str) -> Value {
     json!({"code":code,"message":message})
 }
 
-struct AppsHandler {
+pub(in crate::message) struct AppsHandler {
     processor: Arc<MessageProcessor>,
     context: TurnToolContext,
     bound: Vec<&'static str>,
 }
 
 impl AppsHandler {
+    pub(in crate::message) async fn admit_install(
+        &self,
+        workspace: &str,
+        principal: &AuthenticatedSessionPrincipal,
+    ) -> Result<()> {
+        let access = self.authorize("apps_install").await?;
+        ensure!(
+            workspace == self.context.workspace_id
+                && principal.principal_id == access.principal.principal_id,
+            "apps.unavailable"
+        );
+        Ok(())
+    }
+    async fn app_details(&self, access: &Access, app_id: &str, measure: bool) -> Result<Value> {
+        let workspace = &self.context.workspace_id;
+        let (item, origin) = self
+            .processor
+            .package_details_for(
+                &access.principal,
+                workspace,
+                PackageKind::App,
+                app_id,
+                measure,
+            )
+            .await?;
+        let revision = item.revision;
+        let mut value = details(AppItem::from_package(item), origin, measure);
+        let store = &self.processor.crud_store;
+        if let Some(parent) = store.find_package_installation(app_id).await?.filter(|p| {
+            p.revision == revision && p.workspace_id == *workspace && p.kind == PackageKind::App
+        }) && let Some(r) = store
+            .app_release(workspace, &parent.source_upload_id)
+            .await?
+            && r.app_id == app_id
+            && r.fingerprint == parent.package_fingerprint
+        {
+            let mut release = json!({"release_id":r.id,"version":r.version,"state":r.state,"fingerprint":r.fingerprint,"sha256":r.sha256,"created_at":r.created_at});
+            if r.principal_id == access.principal.principal_id.as_str()
+                || access.principal.kind == PrincipalKind::Superuser
+            {
+                release["initiated_by"] = json!(r.principal_id);
+                release["package_id"] = json!(r.id);
+            }
+            if r.principal_id == access.principal.principal_id.as_str()
+                && access.operations.contains(&"apps_project_get")
+                && access.operations.contains(&"apps_project_read")
+            {
+                release["project_id"] = json!(r.project_id);
+                release["revision_id"] = json!(r.revision_id);
+            }
+            value["release"] = release;
+        }
+        if value.get("release").is_some() {
+            let current = self.authorize("apps_get").await?;
+            ensure!(
+                current.principal.principal_id == access.principal.principal_id,
+                "apps.unavailable"
+            );
+            if !current.operations.contains(&"apps_project_read")
+                || !current.operations.contains(&"apps_project_get")
+            {
+                if let Some(release) = value["release"].as_object_mut() {
+                    release.remove("project_id");
+                    release.remove("revision_id");
+                }
+            }
+        }
+        Ok(value)
+    }
+
     async fn authorize(&self, name: &str) -> Result<Access> {
         let processor = &self.processor;
         let context = &self.context;
@@ -550,6 +671,7 @@ impl AppsHandler {
         ensure!(selected(&bindings), "apps.unavailable");
         let mut access = processor.apps_access(context).await?;
         access.operations.retain(|op| self.bound.contains(op));
+        retain_permitted_results(&mut access.operations);
         ensure!(access.operations.contains(&name), "apps.unavailable");
         Ok(access)
     }
@@ -593,16 +715,8 @@ impl AppsHandler {
                 app_id,
                 include_resource_usage,
             } => {
-                let (item, origin) = processor
-                    .package_details_for(
-                        &access.principal,
-                        workspace,
-                        PackageKind::App,
-                        &app_id,
-                        include_resource_usage,
-                    )
-                    .await?;
-                details(AppItem::from_package(item), origin, include_resource_usage)
+                self.app_details(&access, &app_id, include_resource_usage)
+                    .await?
             }
             Operation::RuntimeInfo { app_id } => {
                 let info = processor
@@ -691,6 +805,21 @@ mod tests {
     }
 
     #[test]
+    fn partial_catalog_cannot_authorize_mutations_with_hidden_results() {
+        let mut ops = vec!["apps_get", "apps_open", "apps_install", "apps_start"];
+        retain_permitted_results(&mut ops);
+        assert_eq!(ops, ["apps_get", "apps_open"]);
+        let mut ops = vec![
+            "apps_runtime_info",
+            "apps_open",
+            "apps_install",
+            "apps_start",
+        ];
+        retain_permitted_results(&mut ops);
+        assert_eq!(ops, ["apps_runtime_info", "apps_start"]);
+    }
+
+    #[test]
     fn apps_have_strict_workspace_bound_operations() {
         let definitions = specs();
         assert_eq!(
@@ -705,7 +834,10 @@ mod tests {
             assert_eq!(spec.spec.parameters["additionalProperties"], false);
             let mut args = match name.as_str() {
                 "apps_capabilities" | "apps_list" => json!({}),
-                "apps_get" | "apps_runtime_info" => json!({"app_id":"id"}),
+                "apps_install" => json!({"package_id":"id","expected_fingerprint":"expected"}),
+                "apps_start" | "apps_open" | "apps_get" | "apps_runtime_info" => {
+                    json!({"app_id":"id"})
+                }
                 "apps_package_prepare" => json!({"request_id":"r","source_path":"/path"}),
                 "apps_package_upload_start" => {
                     json!({"request_id":"r","compressed_size_bytes":1,"sha256":"a".repeat(64),"proof_sha256":"b".repeat(64)})
