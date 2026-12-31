@@ -129,7 +129,8 @@ impl AppUpdates {
             .is_none()
             .then(|| self.0.work_signal("gateway.control").changing());
         let db = self.0.begin().await?;
-        let current = Entity::find_by_id(row.sequence)
+        let current = Entity::find()
+            .filter(C::Sequence.eq(row.sequence))
             .lock_exclusive()
             .one(&db)
             .await?
