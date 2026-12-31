@@ -391,7 +391,7 @@ mod tests {
             let topic = Path::new(source).file_stem().unwrap().to_str().unwrap();
             assert_eq!(
                 digest.as_str().unwrap(),
-                format!("{:x}", Sha256::digest(topics[topic].as_bytes()))
+                hex::encode(Sha256::digest(topics[topic].as_bytes()))
             );
             assert!(topics["index"].contains(&format!("guides/{topic}.md")));
         }

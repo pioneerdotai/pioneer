@@ -3,7 +3,8 @@
 use super::*;
 use pioneer_protocol::{
     AgentExecutionProfileId, AgentExecutionProfileSelection, AgentExecutionSelection,
-    AgentIdentitySelection, AgentLaunchSelection, SkillId, TurnCapability, TurnCapabilityKind,
+    AgentIdentitySelection, AgentLaunchSelection, PackageKind, SkillId, TurnCapability,
+    TurnCapabilityKind,
 };
 
 async fn seed_owned_c2_skill(
