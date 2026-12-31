@@ -347,3 +347,63 @@ This matrix maps the contract to implementation and verification scenarios. It r
 | 7 | 1–45 | Local Dev Apps and process ownership |
 
 These matrices cover 216 conditions. Isolated release tests, managed development environments and project management UI remain separate work.
+
+## Stage 8. Private release tests
+
+This matrix maps the requirements to implementation and acceptance checks. It is not a record of executed checks. Gateway paths below are relative to `src/message/apps`. Use a disposable workspace, two authorized turns, a second principal, and a package with an observable migration. Use synthetic records for every copy exercise.
+
+| ID | Condition | Implementation and observable outcome |
+| --- | --- | --- |
+| 1 | Discovery | `tools.rs` exposes `test_installations` with the supported host, recovered runtime, endpoint and permitted create operation. |
+| 2 | Explicit selection | `selected`, native materialization and CLI binding require the current Apps skill. Omit it and check that every test tool disappears. |
+| 3 | Finalized package | `Session::package` verifies owner, expiry, size, SHA-256 and fingerprint. `stage_test_package` publishes the selected target through the normal loader. |
+| 4 | Installed source | `copy_installed` takes the revision guard. A stale, pending, foreign or Dev source fails. |
+| 5 | Clean start | `create` prepares an empty original data directory and fresh service allocations. |
+| 6 | Prepared records | `fixtures` creates bounded UTF-8 files. Reject traversal and use a test endpoint to populate structured data. |
+| 7 | File copy | `clone_data` reuses checkpoint tree copying. Change a file in the test and compare the live file. Reject symlinks. |
+| 8 | PostgreSQL | `AppDatabases::clone_for_test` clones into a new role and database. Alter a cloned table and check the original schema and contents. |
+| 9 | KiviDB | `VerifiedSnapshot::for_test` verifies source keys and rewrites only the prefix. Check binary values, expiry and the original namespace after removal. |
+| 10 | Consistency | `copy_data_and_pause` checks active agents, stops the backend under admission, copies files and services, then waits for a previously running source to become ready even on copy failure. |
+| 11 | Filesystem isolation | `Test::parent` selects private paths. Runtime mounts only the selected package, data and new bootstrap. |
+| 12 | Managed services | `resources.rs` derives a different tenant for each test and slot. Verify one test can be deleted while another keeps its data. |
+| 13 | Credentials | App Runtime issues independent Host, proxy and service grants. The test MCP resolver supplies no vault secrets or OAuth client. Inspect the copying warning for secrets embedded in user data. |
+| 14 | External effects | Runtime policy allows gateway DNS and explicit service ports. Host PTY operations and non-Pioneer MCP targets are denied. Check browser CSP and outgoing requests. |
+| 15 | Runtime | `ready` uses `admit_app_use_locked` and the regular VM launcher. A skill-only package needs no VM. |
+| 16 | Readiness | Observe the launch watch through ready, process failure and timeout. A failed candidate must never be published as active. |
+| 17 | Real view | `request_view` uses the initiating Desktop connection. Verify the native test banner and [Test] title, ordinary Open action, grant renewal and revocation on restart. |
+| 18 | UI | Use authorized interaction tools in the real view. Verify a state change and reopen it. Denying interaction access must leave that part unverified. |
+| 19 | HTTP and WebSocket | `tools/testing/probe.rs` pins a loopback runtime and stops on cancellation. Exercise HTTP status/body and WS text, reject an absolute URL and oversized reply. |
+| 20 | Host API | `authority.rs` accepts a current execution credential. Check `host_connected`, render a page and reject the old authority after restart. |
+| 21 | MCP | `tools/testing/components.rs` opens a private RMCP session. Discover then call a tool, cancel the execution and confirm the session cannot follow another backend. |
+| 22 | Skills | Parse the published snapshot, read the selected SKILL.md and compare its member digest. Confirm the skill remains absent from the workspace catalog. |
+| 23 | Diagnostics | `details` returns status, current usage, component diagnostics and bounded runtime logs. Check failed candidate output separately from restored runtime output. |
+| 24 | Version change | `transition` stages the matching slug under the next slot. Compare version and components before and after activation. |
+| 25 | Migration | Let the App change data during startup. Check migrated records using its endpoints and restart without resetting them. |
+| 26 | Failed activation | Fail readiness after a write. Check the reported restoration result, old revision and original records. Repeat with a failing recovery. |
+| 27 | Reset | `apps_test_reset` recreates the original release from its untouched baseline. Verify initial fixtures and service state. |
+| 28 | Archive reuse | Normal delivery still sees the finalized upload until consumed, discarded or expired. Use the same ID for installation. |
+| 29 | Freshness | Supply both tested fields on delivery. Reject a stale test, wrong archive, digest, fingerprint or live revision. Deferred admission retains existing package checks. |
+| 30 | Live state | Compare the source ID, package, revision, data and release history before and after rehearsal. Only ordinary delivery should append a release. |
+| 31 | Concurrent copies | Create two tests with the same slug. Compare test IDs, locks, paths, execution IDs and tenant keys. |
+| 32 | Continuation | List and inspect from a second authorized thread under the same principal. A second principal cannot list or open these tests. |
+| 33 | Authorization | `Session::check` repeats the current turn check. Revoke access during preparation and verify that activation is refused. |
+| 34 | Removal and expiry | `Test::remove` records intent before stopping and purging. Exercise explicit removal, quota, expiry and a transient purge failure. |
+| 35 | Crash and workspace cleanup | `sweep_app_tests` follows VM recovery and lifecycle changes. Interrupt before and after publication, restart, inspect the last committed release and purge after workspace deletion. |
+| 36 | Native and CLI | `tests/apps_tools.rs` shares a skill-only test across native and CLI calls and uses its archive for a real install. Compare tool catalogs and policy denials. |
+| 37 | Documentation | Compare Apps 1.7.0, the bundled article, public agent development guide, version pair and guide digest. |
+| 38 | Earlier stages | Repeat all seven earlier matrices with a test present. Compare ordinary install, update, deferred work and Dev App opening with and without tests. |
+
+### Cumulative source review after stage 8
+
+| Stage | Conditions | Scope |
+| --- | --- | --- |
+| 1 | 1–14 | Explicit discovery and permission filtering across 49 operations |
+| 2 | 1–37 | Project history and working copies |
+| 3 | 1–20 | Package delivery and preview |
+| 4 | 1–27 | Installation and Open action |
+| 5 | 1–32 | Update and recovery |
+| 6 | 1–41 | Deferred activation |
+| 7 | 1–45 | Dev Apps |
+| 8 | 1–38 | Private release tests |
+
+The eight matrices cover 254 conditions. Managed development environments and project management UI remain separate work.

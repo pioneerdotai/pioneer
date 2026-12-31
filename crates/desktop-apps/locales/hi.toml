@@ -1,6 +1,7 @@
 _version = 1
 
 [apps]
+test_installation = "परीक्षण इंस्टॉलेशन"
 title = "ऐप्स"
 
 bottom = "निचला पैनल"

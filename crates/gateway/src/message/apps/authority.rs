@@ -15,8 +15,7 @@ impl MessageProcessor {
     ) -> Result<pioneer_crud::PackageRecord> {
         anyhow::ensure!(!scope.cancel.is_cancelled(), "host.revoked");
         let parent = self
-            .crud_store
-            .find_package_installation(&scope.app_id)
+            .app_execution_parent(&scope.app_id, None)
             .await?
             .context("host.revoked")?;
         anyhow::ensure!(

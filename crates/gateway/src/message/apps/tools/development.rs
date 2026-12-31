@@ -344,7 +344,7 @@ impl Session<'_> {
         let processor = &self.handler.processor;
         let (parent, _) = self.registration(id).await?;
         let details = self.handler.app_details(&self.access, id, false).await?;
-        let mut result = delivery::open_action(self.workspace(), id, &details)?;
+        let result = delivery::open_action(self.workspace(), id, &details)?;
         if result["ok"] != true {
             return Ok(result);
         }
@@ -352,51 +352,7 @@ impl Session<'_> {
             processor.dev_server_ready(&parent).await?,
             "apps.dev_server_unavailable"
         );
-        let context = processor
-            .load_turn_execution_authorization_context(&self.handler.context.turn_id)
-            .await?;
-        let target = args::OpenRequested {
-            workspace_id: self.workspace().to_owned(),
-            app_id: id.to_owned(),
-            thread_id: context.root_thread_id().to_owned(),
-        };
-        let msg = processor
-            .serialize_notification(methods::APPS_DEV_OPEN_REQUESTED, &target)
-            .context("apps.dev_view_unavailable")?;
-        let mut targets = Vec::new();
-        for connection in processor
-            .session_manager
-            .connection_ids_for_session(context.initiating_session_id())
-            .await
-        {
-            if processor
-                .session_manager
-                .connection_workspace_id(connection)
-                .await
-                .as_deref()
-                == Some(self.workspace())
-                && processor
-                    .session_manager
-                    .connection_principal(connection)
-                    .await
-                    .is_ok_and(|p| {
-                        p.principal_id.as_str() == self.owner()
-                            && p.session_id == *context.initiating_session_id()
-                    })
-            {
-                targets.push(connection);
-            }
-        }
-        self.recheck().await?;
-        let count = processor
-            .send_serialized_notification_to_connections(
-                methods::APPS_DEV_OPEN_REQUESTED,
-                &msg,
-                targets,
-            )
-            .await;
-        result["open_requested"] = json!(count > 0);
-        Ok(result)
+        request_view(self.handler, self.name, self.owner(), id, result).await
     }
     async fn execute(&self, request: Request) -> Result<Value> {
         let processor = &self.handler.processor;
@@ -514,4 +470,60 @@ pub(super) fn sample(name: &str) -> Value {
         "apps_dev_stop" | "apps_dev_logs" => json!({"app_id":"id","run_id":"run"}),
         _ => json!({"app_id":"id"}),
     }
+}
+
+pub(super) async fn request_view(
+    handler: &AppsHandler,
+    name: &str,
+    owner: &str,
+    id: &str,
+    mut result: Value,
+) -> Result<Value> {
+    let processor = &handler.processor;
+    let workspace = handler.context.workspace_id.as_str();
+    let context = processor
+        .load_turn_execution_authorization_context(&handler.context.turn_id)
+        .await?;
+    let target = args::OpenRequested {
+        workspace_id: workspace.to_owned(),
+        app_id: id.to_owned(),
+        thread_id: context.root_thread_id().to_owned(),
+    };
+    let msg = processor
+        .serialize_notification(methods::APPS_DEV_OPEN_REQUESTED, &target)
+        .context("apps.dev_view_unavailable")?;
+    let mut targets = Vec::new();
+    for connection in processor
+        .session_manager
+        .connection_ids_for_session(context.initiating_session_id())
+        .await
+    {
+        if processor
+            .session_manager
+            .connection_workspace_id(connection)
+            .await
+            .as_deref()
+            == Some(workspace)
+            && processor
+                .session_manager
+                .connection_principal(connection)
+                .await
+                .is_ok_and(|p| {
+                    p.principal_id.as_str() == owner
+                        && p.session_id == *context.initiating_session_id()
+                })
+        {
+            targets.push(connection);
+        }
+    }
+    handler.authorize(name).await?;
+    let count = processor
+        .send_serialized_notification_to_connections(
+            methods::APPS_DEV_OPEN_REQUESTED,
+            &msg,
+            targets,
+        )
+        .await;
+    result["open_requested"] = json!(count > 0);
+    Ok(result)
 }

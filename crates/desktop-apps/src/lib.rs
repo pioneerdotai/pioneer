@@ -375,10 +375,10 @@ impl AppView {
         let changed = self
             .publication
             .as_ref()
-            .map(|p| (&p.state, &p.title, &p.url, &p.base_url))
+            .map(|p| (p.testing, &p.state, &p.title, &p.url, &p.base_url))
             != next
                 .as_ref()
-                .map(|p| (&p.state, &p.title, &p.url, &p.base_url));
+                .map(|p| (p.testing, &p.state, &p.title, &p.url, &p.base_url));
         self.publication = next;
         if let Some(publication) = &self.publication
             && publication.state != "loading"
@@ -690,6 +690,23 @@ impl Render for AppView {
             .when(self.placement == AppPlacement::Bottom, |panel| {
                 panel.pt(px(1.))
             })
+            // Keep the marker in native chrome, outside the App-controlled page.
+            .when(
+                self.publication.as_ref().is_some_and(|p| p.testing),
+                |panel| {
+                    panel.child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .py_1()
+                            .text_center()
+                            .text_size(px(12.))
+                            .bg(rgba(0xffb02030))
+                            .text_color(cx.theme().foreground)
+                            .child(t!("apps.test_installation").to_string()),
+                    )
+                },
+            )
             .child(content_region)
     }
 }

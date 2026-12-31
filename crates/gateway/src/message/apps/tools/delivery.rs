@@ -48,7 +48,7 @@ pub(in crate::message) struct UploadGrant {
     principal: String,
 }
 
-fn describe(row: &Upload) -> Value {
+pub(super) fn describe(row: &Upload) -> Value {
     let PackageUploadOwner::Agent {
         project_id,
         revision_id,
@@ -62,7 +62,7 @@ fn describe(row: &Upload) -> Value {
         "expires_at_unix":row.expires_at_unix,"project_id":project_id,"revision_id":revision_id})
 }
 
-fn owned(row: &Upload, workspace: &str, principal: &str) -> Result<()> {
+pub(super) fn owned(row: &Upload, workspace: &str, principal: &str) -> Result<()> {
     ensure!(
         row.workspace_id == workspace
             && row.purpose == "app"
@@ -71,7 +71,7 @@ fn owned(row: &Upload, workspace: &str, principal: &str) -> Result<()> {
     );
     Ok(())
 }
-async fn verify_archive(row: &Upload) -> Result<()> {
+pub(super) async fn verify_archive(row: &Upload) -> Result<()> {
     let path = PathBuf::from(&row.payload_path);
     let size = row.compressed_size_bytes;
     let hash = delivery::prepare_cancellable(move |token| {
@@ -84,7 +84,7 @@ async fn verify_archive(row: &Upload) -> Result<()> {
     Ok(())
 }
 
-fn active(row: &Upload) -> Result<()> {
+pub(super) fn active(row: &Upload) -> Result<()> {
     ensure!(
         row.expires_at_unix > now()
             && matches!(
@@ -646,6 +646,57 @@ impl Session<'_> {
             row.status == UPLOAD_STATUS_FINALIZED,
             "apps.package_incomplete"
         );
+        let proof = match &request {
+            Request::Update(a) => Some((
+                &a.tested_id,
+                a.tested_revision,
+                &a.expected_fingerprint,
+                Some((a.app_id.as_str(), a.expected_revision)),
+            )),
+            Request::Install(a) => Some((
+                &a.tested_id,
+                a.tested_revision,
+                &a.expected_fingerprint,
+                None,
+            )),
+            _ => None,
+        };
+        if let Some((test, revision, fingerprint, target)) = proof
+            && (test.is_some() || revision.is_some())
+        {
+            self.handler.authorize("apps_test_get").await?;
+            let id = test
+                .as_deref()
+                .filter(|id| super::super::testing::valid(id))
+                .context("apps.request_conflict")?;
+            // Release admission already holds the upload. A rehearsal owns its
+            // test lock first, so never wait for it here.
+            let _guard = processor
+                .plugin_mutation_lock(id)
+                .await
+                .try_lock_owned()
+                .context("plugins.busy")?;
+            let t = processor
+                .read_test(id)
+                .await?
+                .context("apps.request_conflict")?;
+            ensure!(
+                t.workspace == self.workspace()
+                    && t.owner == self.principal()
+                    && t.available()
+                    && t.candidate.is_none()
+                    && revision == Some(t.revision)
+                    && t.active
+                        .as_ref()
+                        .is_some_and(|r| r.package["package_id"] == row.upload_id
+                            && r.package["sha256"] == row.sha256
+                            && &r.fingerprint == fingerprint)
+                    && t.source
+                        .as_ref()
+                        .is_none_or(|(app, rev)| target == Some((app.as_str(), *rev))),
+                "apps.request_conflict"
+            );
+        }
         if let Request::Update(a) = &request {
             if a.apply_when_idle {
                 return Box::pin(self.enqueue(a, &row)).await;

@@ -65,11 +65,19 @@ async fn record(file: &mut fs::File, prefix: &[u8]) -> Result<Option<Record>> {
 
 /// Keep the verified file handle so a replaced path cannot change the restore input.
 pub struct VerifiedSnapshot {
+    source: String,
     id: String,
     file: fs::File,
 }
 
 impl VerifiedSnapshot {
+    pub fn for_test(mut self, target: &str) -> Result<Self> {
+        validate(target)?;
+        ensure!(self.source != target, "invalid clone target");
+        self.id = target.to_owned();
+        Ok(self)
+    }
+
     pub async fn open(id: &str, path: &Path, expected: &str) -> Result<Self> {
         validate(id)?;
         let mut file = fs::File::open(path).await?;
@@ -85,6 +93,7 @@ impl VerifiedSnapshot {
         while record(&mut file, prefix.as_bytes()).await?.is_some() {}
         file.seek(std::io::SeekFrom::Start(4)).await?;
         Ok(Self {
+            source: id.to_owned(),
             id: id.to_owned(),
             file,
         })
@@ -166,18 +175,25 @@ impl Admin {
     }
 
     pub async fn restore(&mut self, snapshot: VerifiedSnapshot) -> Result<()> {
-        let VerifiedSnapshot { id, mut file } = snapshot;
+        let VerifiedSnapshot {
+            source,
+            id,
+            mut file,
+        } = snapshot;
         self.command(&["ACL", "DELUSER", &id]).await?;
-        let prefix = format!("app:{id}:");
+        let prefix = format!("app:{source}:");
+        let destination = format!("app:{id}:");
         let mut restored = HashSet::new();
         // Keep the checkpoint on failure. Replaying a partial pass replaces the
         // same keys, and no existing keys are deleted until every write succeeded.
         while let Some(Record {
-            key,
+            mut key,
             payload,
             expiry,
         }) = record(&mut file, prefix.as_bytes()).await?
         {
+            // Both validated tenant identifiers have the same fixed width.
+            key[..prefix.len()].copy_from_slice(destination.as_bytes());
             let now = now_ms()?;
             if expiry != 0 && expiry <= now {
                 continue;

@@ -160,6 +160,30 @@ mod bundled_tests {
             execute(&mut first, "INSERT INTO records.data VALUES (1)").await?;
             apps.revoke(&a).await?;
             assert!(first.ping().await.is_err());
+            assert!(apps.clone_for_test(&a, &a).await.is_err());
+            apps.clone_for_test(&a, &b).await?;
+            let copy_pass = "3".repeat(64);
+            apps.login(&b, &copy_pass).await?;
+            let mut copy =
+                PgConnection::connect_with(&options(&b).username(&b).password(&copy_pass)).await?;
+            assert_eq!(
+                sqlx::query_scalar::<_, i32>("SELECT id FROM records.data")
+                    .fetch_one(&mut copy)
+                    .await?,
+                1
+            );
+            execute(
+                &mut copy,
+                "ALTER TABLE records.data ADD COLUMN copied boolean",
+            )
+            .await?;
+            execute(&mut copy, "DELETE FROM records.data").await?;
+            assert!(
+                PgConnection::connect_with(&options(&a).username(&b).password(&copy_pass))
+                    .await
+                    .is_err()
+            );
+            apps.revoke(&b).await?;
             apps.checkpoint(&a).await?;
             apps.upgrade(&a, &["pg_trgm".into()]).await?;
             let rotated = "2".repeat(64);

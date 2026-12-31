@@ -84,6 +84,7 @@ struct AppUpstream {
 }
 
 struct Execution {
+    test_installation: bool,
     services: Option<pioneer_app_resources::Lease>,
     activity: Arc<AppActivity>,
     reservation: Arc<Mutex<Option<VmReservation>>>,
@@ -132,8 +133,24 @@ pub(crate) struct AppRuntime {
     bootstrap_failure: RwLock<Option<String>>,
     recovered: AtomicBool,
     workflow_jobs: tokio_util::task::TaskTracker,
+    test_jobs: tokio_util::task::TaskTracker,
 }
 impl AppRuntime {
+    #[cfg(test)]
+    pub(in crate::message) fn set_test_recovery(&self, ready: bool) -> bool {
+        self.recovered.swap(ready, Ordering::AcqRel)
+    }
+    pub(super) async fn admit_test_job(
+        &self,
+    ) -> Result<tokio_util::task::task_tracker::TaskTrackerToken> {
+        let worker = self.worker.lock().await;
+        #[cfg(not(test))]
+        anyhow::ensure!(worker.is_some(), "apps.runtime_unavailable");
+        let token = self.test_jobs.token();
+        drop(worker);
+        Ok(token)
+    }
+
     /// Inspect the existing backend only. Setup and image pulls belong to
     /// launch, and the status is unknown before backend initialization.
     pub(super) async fn runtime_installed(&self) -> Option<bool> {
@@ -170,6 +187,7 @@ impl AppRuntime {
         self.executions.lock().await.insert(
             parent.id.clone(),
             Execution {
+                test_installation: super::testing::is_test(parent),
                 services: None,
                 activity: Arc::new(AppActivity::default()),
                 reservation: Arc::new(Mutex::new(None)),
@@ -388,7 +406,9 @@ impl MessageProcessor {
             if due.is_some_and(|due| due <= tokio::time::Instant::now()) {
                 // Subscribe before reading so publication between the read
                 // and the wait cannot leave an eligible App running forever.
-                if tokio::time::Instant::now() < catalog_deadline {
+                if !super::testing::is_test(parent)
+                    && tokio::time::Instant::now() < catalog_deadline
+                {
                     drop(catalogs.borrow_and_update());
                     let available = tokio::select! {
                         biased;
@@ -657,14 +677,15 @@ impl MessageProcessor {
                         runtime.image_prefetch.run(backend, preferred, cancel).await;
                     });
                 }
+                let test_deadline = owner.sweep_app_tests().await;
                 let absent: Vec<_> = owner
                     .app_runtime
                     .executions
                     .lock()
                     .await
-                    .keys()
-                    .filter(|id| !seen.contains(*id))
-                    .cloned()
+                    .iter()
+                    .filter(|(id, e)| !e.test_installation && !seen.contains(*id))
+                    .map(|(id, _)| id.clone())
                     .collect();
                 for id in absent {
                     let _ = owner.stop_app_runtime(&id).await;
@@ -685,6 +706,7 @@ impl MessageProcessor {
                 tokio::select! {
                     _ = child.cancelled() => break,
                     _ = changes.changed() => {},
+                    _ = tokio::time::sleep(test_deadline) => {},
                     // Retry while a VM or resource grant remains unconfirmed.
                     _ = tokio::time::sleep(Duration::from_secs(10)), if has_pending_stop => {}
                 }
@@ -701,6 +723,8 @@ impl MessageProcessor {
             cancel.cancel();
             let _ = task.await;
         }
+        self.app_runtime.test_jobs.close();
+        self.app_runtime.test_jobs.wait().await;
         self.app_runtime.workflow_jobs.close();
         self.app_runtime.workflow_jobs.wait().await;
         self.app_runtime.recovered.store(false, Ordering::Release);
@@ -1047,9 +1071,11 @@ impl MessageProcessor {
                 .work_signal("apps.lifecycle")
                 .notify();
         });
+        let test_installation = super::testing::is_test(&parent);
         executions.insert(
             parent.id,
             Execution {
+                test_installation,
                 services: lease,
                 activity,
                 reservation,
@@ -1459,12 +1485,15 @@ impl MessageProcessor {
                     .as_ref()
                     .context("apps.gateway_endpoint_unavailable")?
                     .port();
-                let (credential, _) = self.host_api.issue(
+                let test = super::testing::is_test(&parent);
+                let (credential, authority) = self.host_api.issue(
                     parent.id.clone(),
                     parent.workspace_id.clone(),
                     execution_id.clone(),
                     cancel.child_token(),
                 );
+                authority.test_installation.store(test, Ordering::Release);
+                let capabilities: &[&str] = if test { &["host.render"] } else {super::HOST_CAPABILITIES};
                 let lease = HostLease {
                     api: self.host_api.clone(),
                     execution: execution_id.clone(),
@@ -1472,7 +1501,7 @@ impl MessageProcessor {
                 let grant = resources::grant(services, package.resources(), &bootstrap_root)
                     .await?;
                 let secret = credential.clone();
-                let host = serde_json::json!({"endpoint":format!("ws://host.microsandbox.internal:{port}/apps/host"),"credential":credential,"capabilities":super::HOST_CAPABILITIES});
+                let host = serde_json::json!({"endpoint":format!("ws://host.microsandbox.internal:{port}/apps/host"),"credential":credential,"capabilities":capabilities});
                 let proxy_credential =
                     pioneer_protocol::AuthSecretString::new(hex::encode(rand::random::<[u8; 32]>()));
                 let bootstrap = serde_json::json!({"execution_id":execution_id,"host_api":host,"ui_base_path":"/","ui_proxy":{"credential":proxy_credential}});
@@ -1490,6 +1519,11 @@ impl MessageProcessor {
                 drop(file);
                 let mut policy =
                     microsandbox::NetworkPolicy::from_profiles([microsandbox::NetworkProfile::Public]);
+                if test {
+                    // Keep only the gateway DNS rule. Explicit host ports below
+                    // are the only other egress admitted for a test execution.
+                    policy.rules=vec![microsandbox::NetworkRule::allow_dns()];
+                }
                 let mut host_policy = microsandbox::NetworkPolicy::builder()
                     .egress(|rule| rule.tcp().port(port).allow_host())
                     .build()?;

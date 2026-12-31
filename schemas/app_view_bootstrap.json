@@ -40,6 +40,10 @@
     "relative_url": {
       "type": "string"
     },
+    "testing": {
+      "default": false,
+      "type": "boolean"
+    },
     "title": {
       "type": "string"
     }

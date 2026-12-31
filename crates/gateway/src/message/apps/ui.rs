@@ -36,8 +36,7 @@ impl MessageProcessor {
         self.admit_plugin_image(context, &scope.workspace_id)
             .await?;
         let parent = self
-            .crud_store
-            .find_package_installation(&scope.app_id)
+            .app_execution_parent(&scope.app_id, Some(context.principal()))
             .await?
             .context("apps.unavailable")?;
         anyhow::ensure!(
@@ -92,8 +91,7 @@ impl MessageProcessor {
                 "apps.invalid_request"
             );
             let find_parent = || async {
-                self.crud_store
-                    .find_package_installation(&params.app_id)
+                self.app_execution_parent(&params.app_id, Some(context.principal()))
                     .await?
                     .filter(|parent| {
                         parent.kind == pioneer_protocol::PackageKind::App
@@ -104,6 +102,7 @@ impl MessageProcessor {
                     .context("apps.unavailable")
             };
             let parent = find_parent().await?;
+            let testing = super::testing::is_test(&parent);
             let development = super::dev::is_dev(&parent);
             let lock = if development {
                 self.app_install_lock(
@@ -279,6 +278,7 @@ impl MessageProcessor {
             };
             grant.finish(Outcome::Confirmed);
             Ok(pioneer_protocol::AppViewBootstrap {
+                testing,
                 development,
                 dev_url,
                 origin_url,
@@ -288,7 +288,14 @@ impl MessageProcessor {
                 )),
                 expires_at: issued.expires_at_unix,
                 execution_id,
-                title: manifest.presentation("", &Default::default()).name,
+                title: {
+                    let title = manifest.presentation("", &Default::default()).name;
+                    if testing {
+                        format!("[Test] {title}")
+                    } else {
+                        title
+                    }
+                },
             })
         }
         .await;
@@ -462,8 +469,7 @@ impl MessageProcessor {
                 .await
                 .map_err(|_| anyhow::anyhow!("apps.invalid_view"))?;
             let parent = self
-                .crud_store
-                .find_package_installation(&app.app_id)
+                .app_execution_parent(&app.app_id, Some(context.principal()))
                 .await?
                 .context("apps.unavailable")?;
             anyhow::ensure!(

@@ -64,6 +64,25 @@ async fn two_installations_survive_queue_rollback_and_revoke() -> Result<()> {
         .restore(VerifiedSnapshot::open(a, &backup, &digest).await?)
         .await?;
     assert_eq!(admin.command(&["GET", &key]).await?, Some(b"ok".to_vec()));
+    let c = "pa_cccccccccccccccccccccccccccccccc";
+    assert!(
+        VerifiedSnapshot::open(a, &backup, &digest)
+            .await?
+            .for_test(a)
+            .is_err()
+    );
+    admin
+        .restore(
+            VerifiedSnapshot::open(a, &backup, &digest)
+                .await?
+                .for_test(c)?,
+        )
+        .await?;
+    let copy = format!("app:{c}:jobs");
+    assert_eq!(admin.command(&["GET", &copy]).await?, Some(b"ok".to_vec()));
+    admin.command(&["SET", &copy, "private"]).await?;
+    assert_eq!(admin.command(&["GET", &key]).await?, Some(b"ok".to_vec()));
+    admin.clear(c).await?;
     admin.clear(a).await?;
     assert_eq!(admin.command(&["GET", &key]).await?, None);
     assert_eq!(

@@ -10,7 +10,11 @@ use std::sync::Arc;
 pub(crate) struct AppResources(Option<Arc<Manager>>);
 
 fn installation(parent: &PackageRecord) -> Installation {
-    Installation::new(&parent.workspace_id, &parent.id)
+    if super::testing::is_test(parent) {
+        Installation::new(&parent.workspace_id, &parent.source_upload_id)
+    } else {
+        Installation::new(&parent.workspace_id, &parent.id)
+    }
 }
 
 fn request(parent: &PackageRecord) -> Result<Resources> {
@@ -23,6 +27,32 @@ fn request(parent: &PackageRecord) -> Result<Resources> {
 }
 
 impl AppResources {
+    pub(super) async fn clone_test(
+        &self,
+        source: &PackageRecord,
+        target: &PackageRecord,
+    ) -> Result<()> {
+        anyhow::ensure!(super::testing::is_test(target), "apps.invalid_test");
+        let resources = request(source)?;
+        if let Some(manager) = &self.0 {
+            manager
+                .clone_for_test(&installation(source), &installation(target), &resources)
+                .await?;
+        } else {
+            anyhow::ensure!(resources.empty(), "apps.resources_unavailable");
+        }
+        Ok(())
+    }
+
+    pub(super) async fn purge_test(&self, workspace: &str, tenant: &str) -> Result<()> {
+        if let Some(manager) = &self.0 {
+            manager
+                .purge(&Installation::new(workspace, tenant), &Resources::default())
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Discovery never starts services. A timeout is inconclusive, and a
     /// missing resource manager is distinct from a failed service probe.
     pub(super) async fn capabilities(&self) -> pioneer_protocol::AppsManagedResources {

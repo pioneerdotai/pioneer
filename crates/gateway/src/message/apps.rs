@@ -17,6 +17,7 @@ pub(crate) mod runtime;
 #[path = "apps/unsupported.rs"]
 pub(crate) mod runtime;
 pub(super) mod storage;
+pub(in crate::message) mod testing;
 pub(crate) mod tools;
 mod ui;
 use super::packages::plugin_error;
@@ -312,6 +313,14 @@ impl MessageProcessor {
         let parent = processor
             .pioneer_mcp_app_parent(installation_id, installation)
             .await?;
+        self.app_mcp_target(&parent, installation).await
+    }
+    async fn app_mcp_target(
+        &self,
+        parent: &pioneer_crud::PackageRecord,
+        installation: &pioneer_mcp::McpServerInstallation,
+    ) -> anyhow::Result<pioneer_mcp::McpHttpTarget> {
+        anyhow::ensure!(installation.is_pioneer(), "apps.invalid_mcp_target");
         let app_id = parent.id.as_str();
         let pioneer_mcp::McpTransportConfig::StreamableHttp { url, .. } = &installation.transport
         else {
@@ -321,8 +330,8 @@ impl MessageProcessor {
         // the destination authority always comes from the App runtime owner.
         let url = url::Url::parse(url)?;
         anyhow::ensure!(url.path().starts_with('/'), "apps.invalid_mcp_path");
-        let (address, credential, cancellation) = if dev::is_dev(&parent) {
-            let upstream = processor.dev_upstream(&parent).await?;
+        let (address, credential, cancellation) = if dev::is_dev(parent) {
+            let upstream = self.dev_upstream(parent).await?;
             (upstream.address, upstream.credential, upstream.cancellation)
         } else {
             let upstream = self

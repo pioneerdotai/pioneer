@@ -267,6 +267,8 @@ impl Session<'_> {
 
 fn request(q: &Update) -> args::Update {
     args::Update {
+        tested_id: None,
+        tested_revision: None,
         package_id: q.id.clone(),
         app_id: q.app_id.clone(),
         expected_fingerprint: q.fingerprint.clone(),

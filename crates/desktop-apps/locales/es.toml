@@ -1,6 +1,7 @@
 _version = 1
 
 [apps]
+test_installation = "Instalación de prueba"
 title = "Aplicaciones"
 
 bottom = "Panel inferior"

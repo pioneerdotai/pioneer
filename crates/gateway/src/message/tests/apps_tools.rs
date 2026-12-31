@@ -859,11 +859,28 @@ async fn exercise_install(
             .is_none()
     );
     let install = json!({"package_id":id,"expected_fingerprint":preview["package"]["fingerprint"]});
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    let install = if crate::message::apps::architecture().is_ok() {
+        Box::pin(exercise_test_release(processor, tools, other_turn, install)).await
+    } else {
+        install
+    };
     let result = call(tools, "apps_install", "install", install.clone()).await;
     assert_eq!(result["installed"], true, "{result}");
     assert!(result["runtime"]["state"].is_string());
     assert_eq!(result["app"]["components"].as_array().unwrap().len(), 1);
     let app_id = result["app_id"].as_str().unwrap();
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    if install.get("tested_id").is_some() {
+        let previous = processor.app_runtime.set_test_recovery(true);
+        let remove =
+            json!({"test_id":install["tested_id"],"expected_revision":install["tested_revision"]});
+        assert_eq!(
+            call(tools, "apps_test_remove", "remove-test", remove).await["removed"],
+            install["tested_id"]
+        );
+        processor.app_runtime.set_test_recovery(previous);
+    }
     let app = json!({"app_id":app_id});
     let found = invoke_cli(
         processor,
@@ -1873,4 +1890,161 @@ async fn exercise_delivery(
         .as_str()
         .unwrap()
         .into()
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+async fn exercise_test_release(
+    processor: &Arc<MessageProcessor>,
+    tools: &pioneer_agent::TurnToolMaterialization,
+    turn: &str,
+    mut install: JsonValue,
+) -> JsonValue {
+    use thread_launch_choices::call;
+    // This release only contains a skill, so no VM or service is required.
+    let previous = processor.app_runtime.set_test_recovery(true);
+    let mut create = install.clone();
+    create["request_id"] = json!("private-test");
+    create["fixtures"] = json!({"nested/fixture.txt":"initial"});
+    let first = call(tools, "apps_test_create", "private-1", create.clone()).await;
+    assert_eq!(first["ok"], true, "{first}");
+    let id = first["test_id"].as_str().unwrap();
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["fingerprint"], install["expected_fingerprint"]);
+    assert_eq!(first["package"]["package_id"], install["package_id"]);
+    assert_eq!(
+        call(tools, "apps_test_create", "private-retry", create.clone()).await["test_id"],
+        id
+    );
+    let cli = invoke_cli(
+        processor,
+        turn,
+        "test-read",
+        "apps_test_get",
+        json!({"test_id":id}),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(cli["fingerprint"], first["fingerprint"]);
+    let skill = call(
+        tools,
+        "apps_test_component",
+        "test-skill",
+        json!({"test_id":id,"expected_revision":1,"component":"skill:contacts"}),
+    )
+    .await;
+    assert!(
+        skill["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Read contacts.")
+    );
+    create["request_id"] = json!("parallel-test");
+    let parallel = call(tools, "apps_test_create", "private-2", create).await;
+    assert_eq!(parallel["ok"], true);
+    assert_ne!(parallel["test_id"], id);
+    assert_eq!(
+        call(tools, "apps_list", "hidden-tests", json!({})).await["apps"],
+        json!([])
+    );
+    assert_eq!(
+        call(tools, "apps_test_list", "visible-tests", json!({})).await["tests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // Recover an interrupted activation from the disk journal. The candidate
+    // is disposable, while the last committed slot must survive the sweep.
+    let private_root = processor
+        .artifact_runtime_home
+        .join("app-tests")
+        .join(parallel["test_id"].as_str().unwrap());
+    let journal = private_root.join("state.json");
+    let mut state: JsonValue = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+    let mut pending = state["active"].clone();
+    pending["slot"] = json!("B");
+    state["candidate"] = pending;
+    std::fs::create_dir_all(private_root.join("b/data")).unwrap();
+    std::fs::write(&journal, serde_json::to_vec(&state).unwrap()).unwrap();
+    processor.sweep_app_tests().await;
+    let recovered = call(
+        tools,
+        "apps_test_get",
+        "recovered-copy",
+        json!({"test_id":parallel["test_id"]}),
+    )
+    .await;
+    assert_eq!(recovered["last_failure"], "apps.test_interrupted");
+    assert_eq!(recovered["revision"], 1);
+    assert!(private_root.join("a/data/nested/fixture.txt").is_file());
+    assert!(!private_root.join("b").exists());
+    let remove = json!({"test_id":parallel["test_id"],"expected_revision":1});
+    assert_eq!(
+        call(tools, "apps_test_remove", "parallel-delete", remove).await["ok"],
+        true
+    );
+    assert!(!private_root.exists());
+    let mut expiring = install.clone();
+    expiring["request_id"] = json!("expiring");
+    let expired = call(tools, "apps_test_create", "expiring-copy", expiring).await;
+    let expired_root = processor
+        .artifact_runtime_home
+        .join("app-tests")
+        .join(expired["test_id"].as_str().unwrap());
+    let journal = expired_root.join("state.json");
+    let mut state: JsonValue = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+    state["expires"] = json!(0);
+    std::fs::write(&journal, serde_json::to_vec(&state).unwrap()).unwrap();
+    processor.sweep_app_tests().await;
+    assert!(!expired_root.exists());
+    let root = processor.artifact_runtime_home.join("app-tests").join(id);
+    let data = root.join("a/data/nested/fixture.txt");
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), "initial");
+    std::fs::write(&data, "edited").unwrap();
+    let mut update = install.clone();
+    update["test_id"] = json!(id);
+    update["expected_revision"] = json!(1);
+    #[cfg(unix)]
+    {
+        // A failed data checkpoint must preserve the active version and never
+        // follow a symlink out of the private installation.
+        let link = root.join("a/data/broken-link");
+        std::os::unix::fs::symlink("../package", &link).unwrap();
+        let failure = call(tools, "apps_test_update", "test-rollback", update.clone()).await;
+        assert_eq!(failure["ok"], false);
+        assert_eq!(failure["restored"], true);
+        assert_eq!(failure["revision"], 1);
+        assert_eq!(std::fs::read_to_string(&data).unwrap(), "edited");
+        std::fs::remove_file(link).unwrap();
+    }
+    let updated = call(tools, "apps_test_update", "test-update", update.clone()).await;
+    assert_eq!(updated["revision"], 2, "{updated}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/data/nested/fixture.txt")).unwrap(),
+        "edited"
+    );
+    assert_eq!(
+        call(tools, "apps_test_update", "stale-update", update).await["code"],
+        "apps.test_conflict"
+    );
+    let reset = call(
+        tools,
+        "apps_test_reset",
+        "test-reset",
+        json!({"test_id":id,"expected_revision":2}),
+    )
+    .await;
+    assert_eq!(reset["revision"], 3, "{reset}");
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), "initial");
+    install["tested_id"] = json!(id);
+    install["tested_revision"] = json!(2);
+    assert_eq!(
+        call(tools, "apps_install", "stale-test", install.clone()).await["code"],
+        "apps.request_conflict"
+    );
+    install["tested_revision"] = json!(3);
+    processor.app_runtime.set_test_recovery(previous);
+    install
 }

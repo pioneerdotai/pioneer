@@ -40,6 +40,16 @@ pub const APPS_DOMAIN_TOOL_NAMES: &[&str] = &[
     "apps_dev_logs",
     "apps_dev_open",
     "apps_dev_remove",
+    "apps_test_create",
+    "apps_test_list",
+    "apps_test_get",
+    "apps_test_update",
+    "apps_test_reset",
+    "apps_test_remove",
+    "apps_test_restart",
+    "apps_test_open",
+    "apps_test_component",
+    "apps_test_request",
 ];
 pub fn apps_mutation(name: &str) -> bool {
     matches!(
@@ -64,6 +74,14 @@ pub fn apps_mutation(name: &str) -> bool {
             | "apps_dev_restart"
             | "apps_dev_open"
             | "apps_dev_remove"
+            | "apps_test_create"
+            | "apps_test_update"
+            | "apps_test_reset"
+            | "apps_test_remove"
+            | "apps_test_restart"
+            | "apps_test_component"
+            | "apps_test_request"
+            | "apps_test_open"
             | "apps_start"
     )
 }

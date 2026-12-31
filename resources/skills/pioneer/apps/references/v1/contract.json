@@ -1,8 +1,8 @@
 {
   "gateway": "1.15.0",
-  "skill": "1.6.0",
+  "skill": "1.7.0",
   "guides": {
-    "develop-apps/agent-development.mdx": "b97f6ceef52457aa8318838c3235ad5ca6ee4eede9d6506316cdfaed5c94e40a",
+    "develop-apps/agent-development.mdx": "c7601102df97fe6d4dc5988f3a9b22c56eb6e416032c166f490db5dac681a6cd",
     "develop-apps/manifest.mdx": "2fd358b1512926c115277d75989f3fc2e1cff8cbfbf46bd9d1cc7924a3a81376",
     "develop-apps/other-runtimes.mdx": "770418e03fe58d17ba4cfb6d042861b43ecff099afb34427e84ca2042f42755d",
     "develop-apps/sdk.mdx": "7a2d0e7393f431a589af64a28acd0a3dc4e945582226ca5ed50d475def9c0962",

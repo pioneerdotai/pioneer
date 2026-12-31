@@ -35,6 +35,8 @@ pub struct AppsCapabilities {
     pub managed_runtime: AppsManagedRuntime,
     pub resources: AppsManagedResources,
     pub host_api: AppsHostApi,
+    #[serde(default)]
+    pub test_installations: bool,
     pub development: AppsDevelopment,
     pub projects: AppProjectCapabilities,
     #[serde(default)]
@@ -535,6 +537,8 @@ pub struct AppViewParams {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AppViewBootstrap {
+    #[serde(default)]
+    pub testing: bool,
     #[serde(default)]
     pub development: bool,
     /// Verified local authoring URL. The relative URL remains a native-only

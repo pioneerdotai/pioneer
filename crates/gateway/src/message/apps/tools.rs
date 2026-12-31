@@ -37,6 +37,7 @@ macro_rules! operations {
 
 mod delivery;
 mod development;
+mod testing;
 pub(in crate::message) use delivery::UploadGrant;
 mod projects;
 mod releases;
@@ -56,7 +57,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) const SKILL_ID: &str = "ApPs4mQ8xN3bV7kL9sT2w";
-pub(crate) const SKILL_VERSION: &str = "1.6.0";
+pub(crate) const SKILL_VERSION: &str = "1.7.0";
 const PAGE_SIZE: usize = 20;
 
 pub(crate) fn selected(bindings: &[TurnSkillBinding]) -> bool {
@@ -148,7 +149,7 @@ pub(crate) fn specs() -> Vec<ConfiguredToolSpec> {
             ExecutionClass::Shared,
             pioneer_protocol::ToolOutputPolicySnapshot::for_tool_name(name),
         )
-    }).chain(projects::specs()).chain(delivery::specs()).chain(development::specs()).collect()
+    }).chain(projects::specs()).chain(delivery::specs()).chain(development::specs()).chain(testing::specs()).collect()
 }
 
 #[derive(Deserialize, Debug)]
@@ -160,6 +161,8 @@ enum Operation {
     Delivery(delivery::Request),
     #[serde(skip)]
     Development(development::Request),
+    #[serde(skip)]
+    Test(testing::Request),
     #[serde(rename = "apps_capabilities")]
     Capabilities { topic: Option<String> },
     #[serde(rename = "apps_list")]
@@ -197,6 +200,9 @@ impl Operation {
         {
             return delivery::Request::parse(name, arguments).map(Self::Delivery);
         }
+        if name.starts_with("apps_test_") {
+            return testing::Request::parse(name, arguments).map(Self::Test);
+        }
         if name.starts_with("apps_dev_") {
             return development::Request::parse(name, arguments).map(Self::Development);
         }
@@ -223,6 +229,7 @@ impl Operation {
             Self::Capabilities { .. }
             | Self::Project(_)
             | Self::Delivery(_)
+            | Self::Test(_)
             | Self::Development(_) => None,
             Self::List { after } => after.as_ref(),
             Self::Get { app_id, .. } | Self::RuntimeInfo { app_id } => Some(app_id),
@@ -251,7 +258,16 @@ fn retain_permitted_results(operations: &mut Vec<&'static str>) {
     let can_open = operations.contains(&"apps_open");
     let can_replace =
         operations.contains(&"apps_dev_start") && operations.contains(&"apps_dev_stop");
+    let test_read = operations.contains(&"apps_test_get");
+    let test_remove = operations.contains(&"apps_test_remove");
     operations.retain(|op| match *op {
+        "apps_test_create" => test_read && test_remove,
+        "apps_test_update"
+        | "apps_test_reset"
+        | "apps_test_restart"
+        | "apps_test_component"
+        | "apps_test_request" => test_read,
+        "apps_test_open" => test_read && can_open && details,
         "apps_install" | "apps_update" => details && runtime,
         "apps_update_resume" => update && details && runtime,
         "apps_update_get" | "apps_updates_list" => details,
@@ -365,7 +381,10 @@ impl MessageProcessor {
         let operations = APPS_DOMAIN_TOOL_NAMES
             .iter()
             .copied()
-            .filter(|name| !name.starts_with("apps_dev_") || (local_access && manage))
+            .filter(|name| {
+                !(name.starts_with("apps_dev_") || name.starts_with("apps_test_"))
+                    || (local_access && manage)
+            })
             .filter(|name| {
                 manage
                     || !matches!(
@@ -506,6 +525,10 @@ impl MessageProcessor {
             activation_recovery: true,
             release_history: access.operations.contains(&"apps_releases_list")
                 && access.operations.contains(&"apps_release_get"),
+            test_installations: target.is_some()
+                && endpoint_configured
+                && recovery == "recovered"
+                && access.operations.contains(&"apps_test_create"),
             development: AppsDevelopment {
                 local_dev_app: endpoint_configured && access.operations.contains(&"apps_dev_add"),
                 managed_dev_server: endpoint_configured
@@ -823,6 +846,9 @@ impl AppsHandler {
         let workspace = &self.context.workspace_id;
         let access = self.authorize(name).await?;
         Ok(match request {
+            Operation::Test(request) => {
+                return Box::pin(testing::run(self, name, access, request)).await;
+            }
             Operation::Development(request) => {
                 return Box::pin(development::run(self, name, access, request)).await;
             }
@@ -1070,6 +1096,7 @@ mod tests {
                 | "apps_package_get"
                 | "apps_package_discard"
                 | "apps_package_upload_finish" => json!({"package_id":"id"}),
+                _ if name.starts_with("apps_test_") => testing::sample(name),
                 _ if name.starts_with("apps_dev_") => development::sample(name),
                 _ => projects::sample(name),
             };

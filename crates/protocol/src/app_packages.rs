@@ -53,6 +53,10 @@ pub struct Preview {
 pub struct Install {
     pub package_id: String,
     pub expected_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_revision: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -74,6 +78,10 @@ pub struct Update {
     pub expected_revision: i64,
     pub package_id: String,
     pub expected_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_revision: Option<i64>,
     #[serde(default)]
     pub confirm_changes: bool,
     #[serde(default)]

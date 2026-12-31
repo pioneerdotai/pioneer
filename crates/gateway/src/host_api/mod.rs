@@ -35,6 +35,7 @@ pub(crate) struct ExecutionAuthority {
     pub(crate) workspace_id: String,
     pub(crate) execution_id: String,
     pub(crate) cancel: CancellationToken,
+    pub(crate) test_installation: std::sync::atomic::AtomicBool,
     ptys: Mutex<pty::PtyOwner>,
     output: Arc<tokio::sync::Notify>,
     changes: tokio::sync::watch::Sender<()>,
@@ -53,6 +54,12 @@ impl ExecutionAuthority {
         if self.cancel.is_cancelled() {
             bail!("host.revoked");
         }
+        if self
+            .test_installation
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            bail!("host.revoked");
+        }
         owner.call(method, params)
     }
 }
@@ -61,6 +68,14 @@ pub(crate) struct HostApi {
     executions: Mutex<HashMap<String, Arc<ExecutionAuthority>>>,
 }
 impl HostApi {
+    pub(crate) fn has_backend(&self, app: &str) -> bool {
+        self.executions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|a| a.app_id == app && a.has_connection())
+    }
+
     pub(crate) fn issue(
         &self,
         app_id: String,
@@ -96,6 +111,7 @@ impl HostApi {
             workspace_id,
             execution_id,
             cancel,
+            test_installation: Default::default(),
             ptys: Mutex::new(pty::PtyOwner::with_output(output.clone())),
             output,
             changes,

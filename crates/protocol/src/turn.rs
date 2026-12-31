@@ -4698,6 +4698,7 @@ impl ToolOutputPolicySnapshot {
         match tool_name {
             name if name.starts_with("apps_project")
                 || name.starts_with("apps_dev_")
+                || name.starts_with("apps_test_")
                 || name.starts_with("apps_package_")
                 || matches!(
                     name,
@@ -4734,6 +4735,7 @@ impl ToolOutputPolicySnapshot {
         match tool_name {
             name if name.starts_with("apps_project")
                 || name.starts_with("apps_dev_")
+                || name.starts_with("apps_test_")
                 || name.starts_with("apps_package_")
                 || matches!(
                     name,

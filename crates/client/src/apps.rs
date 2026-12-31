@@ -82,6 +82,7 @@ use std::{collections::BTreeMap, sync::Arc};
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, serde::Serialize)]
 pub struct AppViewPublication {
+    pub testing: bool,
     pub development: bool,
     pub state: String,
     pub url: Option<pioneer_protocol::AuthSecretString>,
@@ -215,6 +216,7 @@ impl crate::core::ClientCore {
                 app: app.clone(),
                 epoch,
                 publication: AppViewPublication {
+                    testing: false,
                     development: false,
                     state: "loading".into(),
                     url: None,
@@ -850,6 +852,7 @@ fn view_publication(
         );
         let root = format!("{}/", url.origin().ascii_serialization());
         return Ok(AppViewPublication {
+            testing: bootstrap.testing,
             development: false,
             state: "ready".into(),
             url: Some(origin_url.clone()),
@@ -884,6 +887,7 @@ fn view_publication(
         proxied.expose_url().to_owned()
     };
     Ok(AppViewPublication {
+        testing: bootstrap.testing,
         development: bootstrap.development,
         state: "ready".into(),
         url: Some(pioneer_protocol::AuthSecretString::new(url)),
@@ -945,6 +949,7 @@ mod view_tests {
 
     fn bootstrap() -> pioneer_protocol::AppViewBootstrap {
         pioneer_protocol::AppViewBootstrap {
+            testing: false,
             development: true,
             dev_url: Some("http://localhost:3000".into()),
             origin_url: None,
@@ -1003,12 +1008,18 @@ mod view_tests {
         let mut response = bootstrap();
         response.development = false;
         response.dev_url = None;
+        response.testing = true;
         for host in ["app.apps.getpioneer.dev", "app.legacy.apps.getpioneer.dev"] {
             response.origin_url = Some(pioneer_protocol::AuthSecretString::new(format!(
                 "https://{host}{}{}",
                 pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH,
                 "A".repeat(43),
             )));
+            assert!(
+                view_publication(&gateway, false, None, true, "app", &response)
+                    .unwrap()
+                    .testing
+            );
             assert!(
                 view_publication(&gateway, false, None, true, "app", &response)
                     .unwrap()

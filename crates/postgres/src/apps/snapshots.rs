@@ -3,6 +3,38 @@
 use super::*;
 
 impl AppDatabases {
+    /// Both tenants are offline. The admin owns all databases and tablespaces.
+    /// Only objects inside the cloned database belong to the app role.
+    pub async fn clone_for_test(&self, source: &str, target: &str) -> Result<()> {
+        validate(source)?;
+        validate(target)?;
+        ensure!(source != target, "invalid clone target");
+        let mut admin = self.connect("postgres").await?;
+        ensure!(
+            has_role(&mut admin, target).await? && exists(&mut admin, source).await?,
+            "apps.database_missing"
+        );
+        revoke(&mut admin, target).await?;
+        replace_from_template(&mut admin, target, source, target).await?;
+        configure(&mut admin, target).await?;
+        let mut clone = self.connect(target).await?;
+        execute(
+            &mut clone,
+            &format!("REASSIGN OWNED BY {source} TO {target}"),
+        )
+        .await?;
+        execute(
+            &mut clone,
+            &format!("REVOKE ALL ON SCHEMA public FROM {source}"),
+        )
+        .await?;
+        execute(
+            &mut clone,
+            &format!("GRANT USAGE, CREATE ON SCHEMA public TO {target}"),
+        )
+        .await
+    }
+
     pub async fn checkpoint(&self, id: &str) -> Result<()> {
         validate(id)?;
         let mut admin = self.connect("postgres").await?;

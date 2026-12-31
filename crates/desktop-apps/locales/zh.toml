@@ -1,6 +1,7 @@
 _version = 1
 
 [apps]
+test_installation = "测试安装"
 title = "应用"
 
 bottom = "底部面板"

@@ -609,11 +609,22 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
 
     Some(PermissionIntent {
         action: match tool_name {
-            "apps_install" | "apps_update" | "apps_update_resume" | "apps_dev_add"
-            | "apps_dev_start" | "apps_dev_restart" | "apps_dev_stop" | "apps_dev_remove" => {
-                PermissionActionKind::FileWrite
-            }
-            "apps_start" | "apps_dev_open" => PermissionActionKind::ShellCommand,
+            "apps_install"
+            | "apps_update"
+            | "apps_update_resume"
+            | "apps_dev_add"
+            | "apps_dev_start"
+            | "apps_dev_restart"
+            | "apps_dev_stop"
+            | "apps_dev_remove"
+            | "apps_test_create"
+            | "apps_test_update"
+            | "apps_test_reset"
+            | "apps_test_remove"
+            | "apps_test_restart"
+            | "apps_test_component"
+            | "apps_test_request" => PermissionActionKind::FileWrite,
+            "apps_start" | "apps_dev_open" | "apps_test_open" => PermissionActionKind::ShellCommand,
             _ => PermissionActionKind::Internal,
         },
         scope,
@@ -1873,6 +1884,13 @@ impl ToolPermissionEvaluator for ProfileToolPermissionEvaluator {
                 | "apps_dev_restart"
                 | "apps_dev_stop"
                 | "apps_dev_remove"
+                | "apps_test_create"
+                | "apps_test_update"
+                | "apps_test_reset"
+                | "apps_test_remove"
+                | "apps_test_restart"
+                | "apps_test_component"
+                | "apps_test_request"
         ) {
             behavior = most_restrictive_behavior(
                 behavior,
@@ -2077,8 +2095,16 @@ pub fn policy_denies_tool_name(
             | "apps_dev_restart"
             | "apps_dev_stop"
             | "apps_dev_remove"
+            | "apps_test_create"
+            | "apps_test_update"
+            | "apps_test_reset"
+            | "apps_test_remove"
+            | "apps_test_restart"
+            | "apps_test_component"
+            | "apps_test_request"
             | "apps_start"
             | "apps_dev_open"
+            | "apps_test_open"
     ) && policy.shell_command == pioneer_protocol::PermissionBehavior::Deny)
         || (matches!(
             normalized.as_str(),
@@ -2090,6 +2116,13 @@ pub fn policy_denies_tool_name(
                 | "apps_dev_restart"
                 | "apps_dev_stop"
                 | "apps_dev_remove"
+                | "apps_test_create"
+                | "apps_test_update"
+                | "apps_test_reset"
+                | "apps_test_remove"
+                | "apps_test_restart"
+                | "apps_test_component"
+                | "apps_test_request"
         ) && [policy.file_write, policy.mcp_write_or_unknown]
             .contains(&pioneer_protocol::PermissionBehavior::Deny))
     {
@@ -2097,7 +2130,7 @@ pub fn policy_denies_tool_name(
             "tool `{tool_name}` requires App execution permissions"
         ));
     }
-    if normalized.starts_with("apps_dev_")
+    if (normalized.starts_with("apps_dev_") || normalized.starts_with("apps_test_"))
         && (policy.file_read != pioneer_protocol::PermissionBehavior::Allow
             || policy.allowed_paths_restricted
             || !policy.allowed_paths.is_empty())
@@ -2407,6 +2440,16 @@ mod tests {
             ("apps_dev_logs", PermissionActionKind::Internal),
             ("apps_dev_open", PermissionActionKind::ShellCommand),
             ("apps_dev_remove", PermissionActionKind::FileWrite),
+            ("apps_test_create", PermissionActionKind::FileWrite),
+            ("apps_test_list", PermissionActionKind::Internal),
+            ("apps_test_get", PermissionActionKind::Internal),
+            ("apps_test_update", PermissionActionKind::FileWrite),
+            ("apps_test_reset", PermissionActionKind::FileWrite),
+            ("apps_test_remove", PermissionActionKind::FileWrite),
+            ("apps_test_restart", PermissionActionKind::FileWrite),
+            ("apps_test_open", PermissionActionKind::ShellCommand),
+            ("apps_test_component", PermissionActionKind::FileWrite),
+            ("apps_test_request", PermissionActionKind::FileWrite),
             ("apps_release_get", PermissionActionKind::Internal),
             ("apps_releases_list", PermissionActionKind::Internal),
             ("read_skill", PermissionActionKind::Internal),
@@ -2488,6 +2531,13 @@ mod tests {
                                 | "apps_dev_restart"
                                 | "apps_dev_stop"
                                 | "apps_dev_remove"
+                                | "apps_test_create"
+                                | "apps_test_update"
+                                | "apps_test_reset"
+                                | "apps_test_remove"
+                                | "apps_test_restart"
+                                | "apps_test_component"
+                                | "apps_test_request"
                         ) =>
                         {
                             PermissionBehavior::Ask
@@ -2512,8 +2562,16 @@ mod tests {
                                 | "apps_dev_restart"
                                 | "apps_dev_stop"
                                 | "apps_dev_remove"
+                                | "apps_test_create"
+                                | "apps_test_update"
+                                | "apps_test_reset"
+                                | "apps_test_remove"
+                                | "apps_test_restart"
+                                | "apps_test_component"
+                                | "apps_test_request"
                                 | "apps_start"
                                 | "apps_dev_open"
+                                | "apps_test_open"
                         ) =>
                         {
                             PermissionBehavior::Ask

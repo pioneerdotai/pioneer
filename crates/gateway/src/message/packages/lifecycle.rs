@@ -1,4 +1,4 @@
-pub(super) mod recovery;
+pub(in crate::message) mod recovery;
 use super::super::package_delivery::{remove_owned_package_tree, remove_unpublished_app_root};
 use super::*;
 use crate::message::apps::storage::{AppInstallAdmission, AppStorage};

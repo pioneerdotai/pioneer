@@ -8,6 +8,7 @@ use pioneer_observability::app_startup::{TimedIo, measure, profile};
 use pioneer_observability::scenario::Outcome as AppTraceOutcome;
 mod lifecycle;
 pub(crate) use lifecycle::app_oauth_activation_pending;
+pub(in crate::message) use lifecycle::recovery::copy_tree as copy_app_test_data;
 pub(super) use lifecycle::retained_app;
 pub(super) use lifecycle::validating_app_update;
 #[cfg(test)]
@@ -467,7 +468,7 @@ pub(in crate::message) fn sync_app_native_journal_dir(root: &Path) -> anyhow::Re
 }
 
 // Publish the validated regular-file snapshot without changing bytes or modes.
-fn publish_package(snapshot: &Snapshot, root: &Path) -> anyhow::Result<()> {
+pub(in crate::message) fn publish_package(snapshot: &Snapshot, root: &Path) -> anyhow::Result<()> {
     publish_package_cancellable(snapshot, root, &tokio_util::sync::CancellationToken::new())
 }
 fn publish_package_cancellable(
@@ -2461,7 +2462,7 @@ impl PluginMutationGuard {
 }
 
 pub(super) fn app_install_key(parent: &pioneer_crud::PackageRecord) -> &str {
-    if super::apps::dev::is_dev(parent) {
+    if super::apps::dev::is_dev(parent) || super::apps::testing::is_test(parent) {
         &parent.source_upload_id
     } else {
         &parent.name
@@ -3611,6 +3612,10 @@ impl MessageProcessor {
         parent: &pioneer_crud::PackageRecord,
         execution_id: Option<String>,
     ) {
+        if super::apps::testing::is_test(parent) {
+            // Private tests must not trigger a workspace-wide catalog refresh.
+            return;
+        }
         let candidates = self.session_manager.connection_ids().await;
         let recipients = self
             .plugin_notification_recipients(&parent.workspace_id, candidates)
@@ -3693,6 +3698,36 @@ impl MessageProcessor {
         )
         .await
     }
+    /// The upload stays finalized. Use the exact release projection and
+    /// publication path used by normal Apps, without consuming the artifact.
+    pub(in crate::message) async fn stage_test_package(
+        &self,
+        upload: pioneer_crud::SkillUploadSessionRecord,
+        path: std::path::PathBuf,
+        expected: &str,
+    ) -> anyhow::Result<()> {
+        let id = RequestId::new(pioneer_protocol::generate_id(21))?;
+        let source = self
+            .materialize_verified_archive(
+                None,
+                upload,
+                &self.package_delivery_context(),
+                &id,
+                Some(&path),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("apps.invalid_archive"))?;
+        let (source, snapshot, plan) =
+            load_uploaded_plugin(PackageKind::App, "preview.verification_work", source, false)
+                .await?;
+        anyhow::ensure!(plan.tree_digest == expected, "apps.package_changed");
+        super::package_delivery::prepare_cancellable(move |cancel| {
+            let _keep_archive = source;
+            publish_package_cancellable(&snapshot, &path, cancel)
+        })
+        .await
+    }
+
     pub(in crate::message) async fn preview_agent_package(
         &self,
         principal: &crate::auth::AuthenticatedSessionPrincipal,
