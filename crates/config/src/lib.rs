@@ -25,7 +25,7 @@ static RUNTIME_ENVIRONMENT: OnceLock<RuntimeEnvironment> = OnceLock::new();
 impl RuntimeEnvironment {
     pub fn current() -> Self {
         *RUNTIME_ENVIRONMENT.get_or_init(|| {
-            if cfg!(debug_assertions) {
+            if cfg!(debug_assertions) && !cfg!(feature = "os") {
                 Self::Development
             } else {
                 Self::Production
@@ -3238,6 +3238,11 @@ impl InstallState {
 
 impl AppConfig {
     pub fn load() -> Result<Self, ConfigError> {
+        #[cfg(feature = "os")]
+        {
+            return Self::load_system_config("/etc/pioneer/gateway.toml".into());
+        }
+        #[cfg(not(feature = "os"))]
         load_profile_config(
             RuntimeEnvironment::current() == RuntimeEnvironment::Development,
             workspace_local_config_path(),
@@ -3310,7 +3315,17 @@ impl AppConfig {
         Ok(())
     }
 
+    #[cfg(feature = "os")]
+    fn load_system_config(path: PathBuf) -> Result<Self, ConfigError> {
+        let mut config = load_profile_config(false, PathBuf::new(), None, Some(path))?;
+        config.gateway.service_name = "pioneer-gateway".into();
+        Ok(config)
+    }
+
     pub fn runtime_home_dir(&self) -> Result<PathBuf> {
+        if cfg!(feature = "os") {
+            return Ok(PathBuf::from("/var/lib/pioneer"));
+        }
         let home_dir = dirs::home_dir().context("failed to resolve current user home directory")?;
         let configured = self.home_directory.trim();
 
@@ -5728,4 +5743,21 @@ mod outbound_policy_tests {
             assert!(config.gateway.validate_outbound().is_err());
         }
     }
+}
+
+#[cfg(all(test, feature = "os"))]
+#[test]
+fn os_contract_config_requires_system_file_and_pins_service_and_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("gateway.toml");
+    assert!(AppConfig::load_system_config(path.clone()).is_err());
+    std::fs::write(
+        &path,
+        "home_directory = 'redirect'\n[gateway]\nservice_name = 'other'\nlisten_addr = '127.0.0.1:31000'\n",
+    )?;
+    let config = AppConfig::load_system_config(path)?;
+    assert_eq!(config.runtime_home_dir()?, Path::new("/var/lib/pioneer"));
+    assert_eq!(config.gateway.service_name, "pioneer-gateway");
+    assert_eq!(config.gateway.listen_addr, "127.0.0.1:31000");
+    Ok(())
 }

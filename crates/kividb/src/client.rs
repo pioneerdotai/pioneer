@@ -32,6 +32,38 @@ impl Admin {
         })
         .await?
     }
+    pub async fn wait_closed(mut self) {
+        let _ = self.0.read_u8().await;
+    }
+
+    /// A dedicated OS instance outlives the Gateway. Retire grants left by a
+    /// previous process before any new app is admitted. Leave other ACLs alone.
+    pub async fn retire_leases(&mut self) -> Result<()> {
+        timeout(Duration::from_secs(30), async {
+            self.send(&[b"ACL", b"USERS"]).await?;
+            let (kind, count) = self.header().await?;
+            let count = count.parse::<usize>()?;
+            ensure!(kind == b'*' && count <= 65536, "invalid KiviDB ACL list");
+            let mut ids = Vec::new();
+            for _ in 0..count {
+                let bytes = self
+                    .scalar()
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("missing KiviDB user"))?;
+                if let Ok(id) = std::str::from_utf8(&bytes)
+                    && super::validate(id).is_ok()
+                {
+                    ids.push(id.to_owned());
+                }
+            }
+            for id in ids {
+                self.command(&["ACL", "DELUSER", &id]).await?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
     fn encode(data: &mut Vec<u8>, args: &[&[u8]]) {
         data.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
         for arg in args {

@@ -629,9 +629,12 @@ pub fn spawn_prepared_cli_agent_process(
         wrapped.wrap(JobObject);
     }
 
-    let mut child = wrapped
-        .spawn()
-        .with_context(|| format!("failed to spawn CLI process `{}`", prepared.executable))?;
+    #[cfg(feature = "os")]
+    let result = pioneer_os_policy::spawn(|| wrapped.spawn());
+    #[cfg(not(feature = "os"))]
+    let result = wrapped.spawn();
+    let mut child =
+        result.with_context(|| format!("failed to spawn CLI process `{}`", prepared.executable))?;
     let observation = pioneer_observability::resources::ChildRegistration::register(
         child.id(),
         pioneer_observability::resources::ChildRole::CliAgent,

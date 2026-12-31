@@ -70,6 +70,9 @@ jobs:
               const roles = Object.keys(platforms).flatMap(target => [
                 {target, product: 'gateway', variant: 'default'},
                 {target, product: 'gateway', variant: 'computer-use'},
+                ...(target.endsWith('-linux-gnu') && artifacts.some(row =>
+                    /^symbol-mapping-gateway-.+-os-run-/.test(row.name))
+                    ? [{target, product: 'gateway', variant: 'os'}] : []),
                 {target, product: 'desktop', variant: ''}]);
               for (const role of roles) {
                 const base = `${role.product}-${role.target}${role.variant ? '-' + role.variant : ''}`;

@@ -7,6 +7,11 @@
 // Portable payload observation adds nested futures to Gateway's database paths.
 #![recursion_limit = "256"]
 
+#[cfg(all(feature = "os", not(target_os = "linux")))]
+compile_error!("Gateway OS is supported only on Linux");
+#[cfg(all(feature = "os", feature = "computer-use"))]
+compile_error!("Gateway OS and Computer Use must be built separately");
+
 mod administrative_audit;
 mod artifact_delivery;
 mod artifact_prompt_refs;
@@ -24,6 +29,8 @@ pub(crate) mod compaction;
 #[cfg(feature = "computer-use")]
 mod computer_use;
 mod database;
+#[cfg(feature = "os")]
+mod system_services;
 #[cfg(windows)]
 mod windows_shutdown;
 #[cfg(windows)]
@@ -223,6 +230,8 @@ async fn run_gateway_until_shutdown_inner(
 
     let runtime_stage = startup.stage(pioneer_observability::GatewayStartupStage::RuntimePrepare);
     let runtime_home = config.ensure_runtime_home_dir()?;
+    #[cfg(feature = "os")]
+    system_services::prepare(&runtime_home)?;
     let _database_owner = database::lock_gateway_database_owner(&runtime_home)?;
     #[cfg(windows)]
     let shutdown_event = windows_shutdown::ShutdownEvent::listen(&runtime_home)
@@ -308,13 +317,28 @@ async fn run_gateway_until_shutdown_inner(
         }
     };
 
+    #[cfg(feature = "os")]
+    let index_maintenance = if config.gateway.database.index_maintenance {
+        Some((system_services::postgres(1)?.0, database.clone()))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "os"))]
     let index_maintenance = postgres
         .as_ref()
         .filter(|_| config.gateway.database.index_maintenance)
         .map(|pg| (pg.connect_options(1), database.clone()));
 
     // Retire previous executions before any package recovery or network admission.
+    #[cfg(feature = "os")]
+    let mut resources = system_services::resources(
+        &runtime_home,
+        config.gateway.database.max_connections,
+        config.gateway.database.index_maintenance,
+    )?;
+    #[cfg(not(feature = "os"))]
     let secrets = gateway_secrets.clone();
+    #[cfg(not(feature = "os"))]
     let mut resources = pioneer_app_resources::Manager::new(
         runtime_home.join("app-services"),
         postgres.as_ref().map(|pg| {
@@ -326,6 +350,12 @@ async fn run_gateway_until_shutdown_inner(
         move || secrets.kividb_admin_key(),
     );
     resources.recover_postgres().await?;
+    #[cfg(feature = "os")]
+    resources
+        .recover_kividb()
+        .await
+        .context("recover system KiviDB app leases")?;
+    #[cfg(not(feature = "os"))]
     if resources.recover_kividb().await.is_err() {
         // The first KiviDB operation retries retirement before launching a replacement.
         tracing::warn!("KiviDB recovery pending");
@@ -905,6 +935,9 @@ async fn run_gateway_until_shutdown_inner(
             .await
         {
             Ok(calls) => message_processor.thread_calls = Some(Arc::new(calls)),
+            #[cfg(feature = "os")]
+            Err(error) => return Err(error.context("configure Pioneer OS LiveKit")),
+            #[cfg(not(feature = "os"))]
             Err(_) => warn!(
                 "Gateway calling is unavailable. Check the bundled LiveKit executable, ports, and signaling configuration."
             ),
@@ -2190,7 +2223,11 @@ async fn prepare_thread_calls(
     store: &pioneer_crud::CrudStore,
 ) -> anyhow::Result<crate::message::Calls> {
     let settings = &config.calls;
+    #[cfg(feature = "os")]
+    let _ = home;
+    #[cfg(not(feature = "os"))]
     let gateway = std::env::current_exe()?;
+    #[cfg(not(feature = "os"))]
     let executable = match &settings.livekit_executable {
         Some(executable) => executable.clone(),
         None => pioneer_calls::livekit::LiveKit::bundled_executable(&gateway)?,
@@ -2200,12 +2237,16 @@ async fn prepare_thread_calls(
             settings.signaling_url.is_none() && settings.livekit_node_ip.is_none(),
             "relayed calls use the authenticated remote access URL and loopback LiveKit"
         );
-        pioneer_calls::livekit::LiveKit::new_relay(
+        #[cfg(feature = "os")]
+        let media = system_services::livekit(config, None)?;
+        #[cfg(not(feature = "os"))]
+        let media = pioneer_calls::livekit::LiveKit::new_relay(
             executable,
             home,
             settings.livekit_http_port,
             settings.livekit_udp_port,
-        )?
+        )?;
+        media
     } else {
         let url = match &settings.signaling_url {
             Some(url) => url::Url::parse(url)?,
@@ -2218,15 +2259,21 @@ async fn prepare_thread_calls(
                 url::Url::parse(&format!("ws://127.0.0.1:{port}"))?
             }
         };
-        pioneer_calls::livekit::LiveKit::new(
+        #[cfg(feature = "os")]
+        let media = system_services::livekit(config, Some(url))?;
+        #[cfg(not(feature = "os"))]
+        let media = pioneer_calls::livekit::LiveKit::new(
             executable,
             home,
             settings.livekit_http_port,
             settings.livekit_udp_port,
             settings.livekit_node_ip,
             url,
-        )?
+        )?;
+        media
     };
+    #[cfg(feature = "os")]
+    media.ensure_running().await?;
     let calls = crate::message::Calls::new(media);
     calls.close_inherited(store).await?;
     Ok(calls)

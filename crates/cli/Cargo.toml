@@ -8,6 +8,7 @@ default-run = "pioneer"
 
 [features]
 default = []
+os = ["pioneer-gateway/os"]
 computer-use = ["pioneer-gateway/computer-use"]
 dev = []
 
