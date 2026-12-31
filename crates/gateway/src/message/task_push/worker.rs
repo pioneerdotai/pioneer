@@ -291,6 +291,65 @@ impl PushService {
     }
 }
 
+const BODY_CHARS: usize = 200;
+const TITLE_CHARS: usize = 80;
+const SUBTITLE_CHARS: usize = 48;
+// Leave room for the relay's localized fallback and the provider envelope.
+const MAX_GATEWAY_BYTES: usize = 3072;
+
+fn preview(text: &str, limit: usize) -> String {
+    let mut space = true;
+    let mut chars = text.chars().filter_map(|ch| {
+        let separator = ch.is_whitespace() || ch.is_control();
+        let skip = space && separator;
+        space = separator;
+        (!skip).then_some(if separator { ' ' } else { ch })
+    });
+    let mut result: String = chars.by_ref().take(limit).collect();
+    let truncated = chars.any(|ch| ch != ' ');
+    if truncated {
+        result.pop();
+    }
+    result.truncate(result.trim_end().len());
+    if truncated {
+        result.push('…');
+    }
+    result
+}
+
+fn with_preview(
+    mut message: Value,
+    title: &str,
+    body: Option<&str>,
+    subtitle: Option<&str>,
+) -> Value {
+    let title = preview(title, TITLE_CHARS);
+    let title = if title.is_empty() { "Pioneer" } else { &title };
+    let body = preview(body.unwrap_or_default(), BODY_CHARS);
+    if body.is_empty() {
+        // The relay supplies a localized description for this event type.
+        message["context"] = json!(title);
+    } else {
+        message["title"] = json!(title);
+        message["body"] = Value::String(body);
+    }
+    if let Some(author) = subtitle {
+        let author = preview(author, SUBTITLE_CHARS);
+        if !author.is_empty() {
+            message["subtitle"] = Value::String(author);
+        }
+    }
+    // Unusually long external request IDs can exceed the budget on their own.
+    // The app uses data only to suppress a banner for an already visible item.
+    // Taps resolve the full target via subscriptionId and eventId.
+    if message.to_string().len() > MAX_GATEWAY_BYTES
+        && let Some(fields) = message.as_object_mut()
+    {
+        fields.remove("data");
+    }
+    message
+}
+
 #[allow(clippy::too_many_arguments)]
 fn task_message(
     title: &str,
@@ -303,8 +362,7 @@ fn task_message(
     task: &str,
     run: &str,
 ) -> Value {
-    // Relay renders a localized fallback only when a public result has no text.
-    let mut message = json!({
+    let message = json!({
         "subscriptionId": sub,
         "eventId": event,
         "expiresAt": expires,
@@ -314,13 +372,7 @@ fn task_message(
         "channelId": "default",
         "data": { "workspaceId": workspace, "taskId": task, "runId": run }
     });
-    if let Some(body) = summary.filter(|s| !s.is_empty()) {
-        message["title"] = json!(title);
-        message["body"] = json!(body);
-    } else {
-        message["context"] = json!(title);
-    }
-    message
+    with_preview(message, title, summary, None)
 }
 
 // Use the real pre-send checks and payload builder, with an isolated sender
@@ -368,7 +420,65 @@ mod tests {
         assert_eq!(retry_at(12, 0, 100, 200, true), 200);
     }
     #[test]
-    fn push_notification_preserves_result_and_route_without_credentials() {
+    fn push_preview_keeps_short_text_and_counts_the_ellipsis_in_the_limit() {
+        assert_eq!(preview("  Hello\r\n\t  world!  ", 12), "Hello world!");
+        assert_eq!(preview(" \n\0\t", 10), "");
+        assert_eq!(preview("你好🚀", 3), "你好🚀");
+        assert_eq!(preview("你好🚀！", 3), "你好…");
+        assert_eq!(preview("abc def", 5), "abc…");
+        let exact = "я".repeat(200);
+        assert_eq!(preview(&format!("{exact}   "), BODY_CHARS), exact);
+        assert_eq!(
+            preview(&format!("{exact} x"), BODY_CHARS),
+            "я".repeat(199) + "…"
+        );
+    }
+
+    #[test]
+    fn push_preview_preserves_task_fallback_and_bounds_failure_text() {
+        let title = "🚀".repeat(500);
+        let build = |body: &str| {
+            task_message(
+                &title,
+                Some(body),
+                true,
+                "sub",
+                "event",
+                100,
+                "ws",
+                "task",
+                "run",
+            )
+        };
+        let fallback = build("  \n ");
+        assert_eq!(fallback["context"], "🚀".repeat(79) + "…");
+        assert!(fallback.get("body").is_none());
+        assert!(fallback.get("title").is_none());
+        let failure = build(&"ошибка".repeat(5000));
+        assert_eq!(failure["type"], "task.failed");
+        assert_eq!(failure["title"], fallback["context"]);
+        assert_eq!(failure["body"].as_str().unwrap().chars().count(), 200);
+        assert_eq!(failure["data"]["taskId"], "task");
+    }
+
+    #[test]
+    fn oversized_push_hints_never_truncate_the_event_identity() {
+        let message = with_preview(
+            json!({"subscriptionId":"sub","eventId":"event","type":"input.requested",
+                   "data":{"requestId":"界".repeat(2000)}}),
+            "Project",
+            Some("Continue?"),
+            None,
+        );
+        assert!(message.to_string().len() <= MAX_GATEWAY_BYTES);
+        assert!(message.get("data").is_none());
+        assert_eq!(message["eventId"], "event");
+        assert_eq!(message["subscriptionId"], "sub");
+        assert_eq!(message["body"], "Continue?");
+    }
+
+    #[test]
+    fn push_notification_previews_result_and_preserves_route_without_credentials() {
         let summary = "полный результат".repeat(20);
         let value = task_message(
             "Report",
@@ -381,7 +491,9 @@ mod tests {
             "task",
             "run",
         );
-        assert_eq!(value["body"].as_str(), Some(summary.as_str()));
+        let prefix = summary.chars().take(199).collect::<String>();
+        assert_eq!(value["body"], format!("{}…", prefix.trim_end()));
+        assert!(value.to_string().len() <= MAX_GATEWAY_BYTES);
         assert_eq!(value["data"]["runId"], "run");
         assert_eq!(value["type"], "task.completed");
         assert_eq!(value["title"], "Report");
