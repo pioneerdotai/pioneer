@@ -138,7 +138,8 @@ fn prepare(
                     !matches!(
                         lower.as_str(),
                         ".git" | ".hg" | ".svn" | ".env" | ".ssh" | ".aws" | ".npmrc"
-                    ) && !lower.starts_with(".env."),
+                    ) && !lower.starts_with(".env.")
+                        && !pioneer_apps::project::dev_private_component(&lower),
                     "apps.source_unavailable"
                 );
                 let child = if name.is_empty() {
@@ -242,6 +243,24 @@ mod tests {
         assert_eq!(data, "original");
         let (_copy, meta) = stage(&tmp.path().join("copy"), Some(path), None, &token)?;
         assert_eq!(meta, (size, digest));
+        for name in [
+            "credential.json",
+            "dev-credentials.json",
+            ".dev-bootstrap-123",
+            ".pioneer-data",
+        ] {
+            fs::write(root.join(name), b"private")?;
+            assert!(
+                stage(
+                    &tmp.path().join(format!("reject-{name}")),
+                    Some(root.clone()),
+                    None,
+                    &token
+                )
+                .is_err()
+            );
+            fs::remove_file(root.join(name))?;
+        }
         symlink(&executable, root.join("alias"))?;
         assert!(stage(&tmp.path().join("link"), Some(root.clone()), None, &token).is_err());
         fs::remove_file(root.join("alias"))?;

@@ -36,6 +36,7 @@ macro_rules! operations {
 }
 
 mod delivery;
+mod development;
 pub(in crate::message) use delivery::UploadGrant;
 mod projects;
 mod releases;
@@ -55,7 +56,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) const SKILL_ID: &str = "ApPs4mQ8xN3bV7kL9sT2w";
-pub(crate) const SKILL_VERSION: &str = "1.5.0";
+pub(crate) const SKILL_VERSION: &str = "1.6.0";
 const PAGE_SIZE: usize = 20;
 
 pub(crate) fn selected(bindings: &[TurnSkillBinding]) -> bool {
@@ -147,7 +148,7 @@ pub(crate) fn specs() -> Vec<ConfiguredToolSpec> {
             ExecutionClass::Shared,
             pioneer_protocol::ToolOutputPolicySnapshot::for_tool_name(name),
         )
-    }).chain(projects::specs()).chain(delivery::specs()).collect()
+    }).chain(projects::specs()).chain(delivery::specs()).chain(development::specs()).collect()
 }
 
 #[derive(Deserialize, Debug)]
@@ -157,6 +158,8 @@ enum Operation {
     Project(projects::Request),
     #[serde(skip)]
     Delivery(delivery::Request),
+    #[serde(skip)]
+    Development(development::Request),
     #[serde(rename = "apps_capabilities")]
     Capabilities { topic: Option<String> },
     #[serde(rename = "apps_list")]
@@ -194,6 +197,9 @@ impl Operation {
         {
             return delivery::Request::parse(name, arguments).map(Self::Delivery);
         }
+        if name.starts_with("apps_dev_") {
+            return development::Request::parse(name, arguments).map(Self::Development);
+        }
         if name.starts_with("apps_project") {
             return projects::Request::parse(name, arguments).map(Self::Project);
         }
@@ -214,7 +220,10 @@ impl Operation {
         let read: Self = serde_json::from_value(json!({"tool":name,"arguments":arguments}))
             .map_err(|_| invalid())?;
         let id = match &read {
-            Self::Capabilities { .. } | Self::Project(_) | Self::Delivery(_) => None,
+            Self::Capabilities { .. }
+            | Self::Project(_)
+            | Self::Delivery(_)
+            | Self::Development(_) => None,
             Self::List { after } => after.as_ref(),
             Self::Get { app_id, .. } | Self::RuntimeInfo { app_id } => Some(app_id),
         };
@@ -238,10 +247,18 @@ fn retain_permitted_results(operations: &mut Vec<&'static str>) {
     let details = operations.contains(&"apps_get");
     let update = operations.contains(&"apps_update");
     let runtime = operations.contains(&"apps_runtime_info");
+    let dev_status = operations.contains(&"apps_dev_status");
+    let can_open = operations.contains(&"apps_open");
+    let can_replace =
+        operations.contains(&"apps_dev_start") && operations.contains(&"apps_dev_stop");
     operations.retain(|op| match *op {
         "apps_install" | "apps_update" => details && runtime,
         "apps_update_resume" => update && details && runtime,
         "apps_update_get" | "apps_updates_list" => details,
+        "apps_dev_status" => details && runtime,
+        "apps_dev_open" => details && runtime && can_open,
+        "apps_dev_restart" => details && runtime && dev_status && can_replace,
+        "apps_dev_add" | "apps_dev_start" => details && runtime && dev_status,
         "apps_start" => runtime,
         "apps_open" | "apps_releases_list" | "apps_release_get" => details,
         _ => true,
@@ -318,8 +335,7 @@ impl MessageProcessor {
         self.admit_package_discovery(&principal, &context.workspace_id)
             .await?;
         let policy = &auth.effective_permission_profile().effective_policy;
-        let local = cfg!(unix)
-            && principal.kind == PrincipalKind::Superuser
+        let local_access = principal.kind == PrincipalKind::Superuser
             && auth.principal()?.principal_id == principal.principal_id
             && auth.effective_permission_profile().mode
                 == pioneer_protocol::TurnPermissionMode::FullAccess
@@ -339,6 +355,7 @@ impl MessageProcessor {
                     r.snapshot.sandbox.filesystem.kind
                         == pioneer_protocol::TurnFilesystemSandboxKind::Unrestricted
                 });
+        let local = cfg!(unix) && local_access;
         let manage = agent_manage
             && auth.principal()?.principal_id == principal.principal_id
             && self
@@ -348,6 +365,7 @@ impl MessageProcessor {
         let operations = APPS_DOMAIN_TOOL_NAMES
             .iter()
             .copied()
+            .filter(|name| !name.starts_with("apps_dev_") || (local_access && manage))
             .filter(|name| {
                 manage
                     || !matches!(
@@ -489,8 +507,15 @@ impl MessageProcessor {
             release_history: access.operations.contains(&"apps_releases_list")
                 && access.operations.contains(&"apps_release_get"),
             development: AppsDevelopment {
-                local_dev_app: endpoint_configured
-                    && access.principal.kind == PrincipalKind::Superuser,
+                local_dev_app: endpoint_configured && access.operations.contains(&"apps_dev_add"),
+                managed_dev_server: endpoint_configured
+                    && access.operations.contains(&"apps_dev_start"),
+                desktop_open_request: endpoint_configured
+                    && access.operations.contains(&"apps_dev_open"),
+                local_project_copy: access.local
+                    && access.operations.contains(&"apps_dev_add")
+                    && access.operations.contains(&"apps_project_read")
+                    && access.operations.contains(&"apps_project_edit"),
                 requires_gateway_loopback: true,
             },
             package_limits: AppsPackageLimits {
@@ -669,6 +694,7 @@ fn notice(raw: &str) -> Value {
     json!({"code":code,"message":message})
 }
 
+#[derive(Clone)]
 pub(in crate::message) struct AppsHandler {
     processor: Arc<MessageProcessor>,
     context: TurnToolContext,
@@ -677,6 +703,22 @@ pub(in crate::message) struct AppsHandler {
 }
 
 impl AppsHandler {
+    pub(in crate::message) async fn admit_dev(
+        &self,
+        operation: &str,
+        workspace: &str,
+        principal: &AuthenticatedSessionPrincipal,
+    ) -> Result<()> {
+        let current = self.authorize(operation).await?;
+        ensure!(
+            workspace == self.context.workspace_id
+                && current.principal.principal_id == principal.principal_id
+                && current.principal.session_id == principal.session_id,
+            "apps.unavailable"
+        );
+        Ok(())
+    }
+
     pub(in crate::message) fn deferred_grant(&self, confirm_changes: bool) -> Option<(&str, bool)> {
         self.post_turn
             .then_some((self.context.turn_id.as_str(), confirm_changes))
@@ -781,6 +823,9 @@ impl AppsHandler {
         let workspace = &self.context.workspace_id;
         let access = self.authorize(name).await?;
         Ok(match request {
+            Operation::Development(request) => {
+                return Box::pin(development::run(self, name, access, request)).await;
+            }
             Operation::Delivery(request) => {
                 return Box::pin(delivery::run(self, name, access, request)).await;
             }
@@ -970,6 +1015,25 @@ mod tests {
     }
 
     #[test]
+    fn development_respects_partial_catalogs() {
+        let mut ops = vec![
+            "apps_dev_status",
+            "apps_dev_restart",
+            "apps_dev_start",
+            "apps_dev_open",
+            "apps_get",
+            "apps_runtime_info",
+        ];
+        retain_permitted_results(&mut ops);
+        assert!(ops.contains(&"apps_dev_start"));
+        assert!(!ops.contains(&"apps_dev_restart"));
+        assert!(!ops.contains(&"apps_dev_open"));
+        ops.retain(|op| *op != "apps_get");
+        retain_permitted_results(&mut ops);
+        assert_eq!(ops, ["apps_runtime_info"]);
+    }
+
+    #[test]
     fn apps_have_strict_workspace_bound_operations() {
         let definitions = specs();
         assert_eq!(
@@ -1006,6 +1070,7 @@ mod tests {
                 | "apps_package_get"
                 | "apps_package_discard"
                 | "apps_package_upload_finish" => json!({"package_id":"id"}),
+                _ if name.starts_with("apps_dev_") => development::sample(name),
                 _ => projects::sample(name),
             };
             assert!(Operation::parse(name, args.clone()).is_ok());

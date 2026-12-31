@@ -14,27 +14,41 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod server;
+pub(super) use server::Launch;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DevCopy {
+    pub project_id: String,
+    pub copy_id: String,
+}
+
 pub(in crate::message) fn is_dev(parent: &pioneer_crud::PackageRecord) -> bool {
     parent.kind == PackageKind::App && parent.source_upload_id.starts_with("dev:")
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::message) struct DevSource {
-    project: PathBuf,
-    url: String,
+    pub(super) project: PathBuf,
+    pub(super) url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) copy: Option<DevCopy>,
     gateway: GatewayId,
-    principal: PrincipalId,
+    pub(super) principal: PrincipalId,
     device: DeviceId,
     session: AuthSessionId,
 }
+pub(super) fn source_identity(workspace: &str, project: &Path) -> String {
+    let mut hash = Sha256::new();
+    hash.update(workspace.as_bytes());
+    hash.update([0]);
+    hash.update(project.to_string_lossy().as_bytes());
+    format!("dev:{}", hex::encode(hash.finalize()))
+}
 impl DevSource {
     pub(in crate::message) fn identity(&self, workspace: &str) -> String {
-        let mut hash = Sha256::new();
-        hash.update(workspace.as_bytes());
-        hash.update([0]);
-        hash.update(self.project.to_string_lossy().as_bytes());
-        format!("dev:{}", hex::encode(hash.finalize()))
+        source_identity(workspace, &self.project)
     }
-    fn address(&self) -> Result<SocketAddr> {
+    pub(super) fn address(&self) -> Result<SocketAddr> {
         address(&self.url)
     }
     fn context(&self) -> RequestContext {
@@ -58,7 +72,7 @@ impl DevSource {
         )
     }
 }
-fn address(value: &str) -> Result<SocketAddr> {
+pub(super) fn address(value: &str) -> Result<SocketAddr> {
     let url = url::Url::parse(value)?;
     ensure!(
         value.trim() == value
@@ -82,7 +96,7 @@ fn address(value: &str) -> Result<SocketAddr> {
     ensure!(port != 0, "apps.dev_invalid_port");
     Ok(SocketAddr::new(host, port))
 }
-fn read_source(parent: &pioneer_crud::PackageRecord) -> Result<DevSource> {
+pub(super) fn read_source(parent: &pioneer_crud::PackageRecord) -> Result<DevSource> {
     ensure!(is_dev(parent), "apps.not_dev");
     let path = Path::new(&parent.package_path)
         .parent()
@@ -149,6 +163,7 @@ impl DevCredentials {
 }
 
 pub(super) struct DevUpstream {
+    pub(super) host_connected: bool,
     pub(super) origin: url::Origin,
     pub(super) address: SocketAddr,
     pub(super) credential: AuthSecretString,
@@ -157,6 +172,7 @@ pub(super) struct DevUpstream {
 
 #[derive(Default)]
 pub(in crate::message) struct DevApps {
+    pub(in crate::message) servers: server::Servers,
     views: Mutex<BTreeMap<String, ViewState>>,
     worker: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
     probe: std::sync::OnceLock<reqwest::Client>,
@@ -194,6 +210,7 @@ impl DevApps {
 }
 
 pub(in crate::message) struct DevInstall {
+    pub(in crate::message) agent: Option<super::tools::AppsHandler>,
     source: DevSource,
     credentials: Option<Arc<DevApps>>,
 }
@@ -222,6 +239,8 @@ impl MessageProcessor {
                 &id,
                 request.params.unwrap_or(serde_json::Value::Null),
                 false,
+                None,
+                None,
             )
             .await;
         match result {
@@ -239,13 +258,15 @@ impl MessageProcessor {
             }
         }
     }
-    async fn execute_dev_apps(
+    pub(super) async fn execute_dev_apps(
         &self,
         context: &RequestContext,
         method: &str,
         id: &RequestId,
         params: serde_json::Value,
         issue_credentials: bool,
+        copy: Option<DevCopy>,
+        agent: Option<&super::tools::AppsHandler>,
     ) -> Result<serde_json::Value> {
         async {
             ensure!(
@@ -281,6 +302,7 @@ impl MessageProcessor {
                     let principal = context.principal();
                     let source = DevSource {
                         project: prepared.project.clone(),
+                        copy,
                         url: params.url,
                         gateway: principal.gateway_id.clone(),
                         principal: principal.principal_id.clone(),
@@ -297,6 +319,9 @@ impl MessageProcessor {
                             parent.state
                         );
                         let old = read_source(&parent)?;
+                        if source.copy.is_some() {
+                            ensure!(old.copy == source.copy && old.principal == source.principal, "apps.dev_copy_conflict");
+                        }
                         ensure!(
                             old.url == source.url,
                             "apps.dev_already_added_with_other_url_remove_first"
@@ -312,6 +337,7 @@ impl MessageProcessor {
                             &workspace,
                             None,
                             Some(DevInstall {
+                                agent: agent.cloned(),
                                 source,
                                 credentials: issue_credentials.then(|| self.dev_apps.clone()),
                             }),
@@ -351,26 +377,6 @@ impl MessageProcessor {
                             }
                             Err(error) => return Err(error),
                         };
-                        let views = self.dev_apps.views.lock().await;
-                        let mut diagnostic = views.get(&parent.id).and_then(|v| v.diagnostic.clone());
-                        if diagnostic.is_none() && parent.state == "interrupted" {
-                            diagnostic = Some(
-                                dev_update_wait_reason(&parent)
-                                    .unwrap_or("apps.dev_operation_interrupted; source or component change not applied")
-                                    .into(),
-                            );
-                        }
-                        let state = if diagnostic.as_deref().is_some_and(|error| error.starts_with("apps.dev_component_failed")) {
-                            "component_error"
-                        } else if diagnostic.is_some() {
-                            "change_not_applied"
-                        } else if parent.state != "installed" {
-                            &parent.state
-                        } else {
-                            "connected"
-                        }
-                        .to_owned();
-                        drop(views);
                         let manifest = pioneer_apps::AppManifest::parse(
                             parent
                                 .app_manifest_json
@@ -379,16 +385,13 @@ impl MessageProcessor {
                                 .as_bytes(),
                         )?;
                         let reachable = self.probe_dev_server(&parent, &source, &manifest).await?;
+                        let (state,diagnostic) = self.dev_connection_state(&parent,reachable).await;
                         items.push(AppDevConnection {
                             id: parent.id,
                             name: manifest.presentation("", &Default::default()).name,
                             project: source.project.to_string_lossy().into(),
                             url: source.url,
-                            state: if !reachable && diagnostic.is_none() {
-                                "server_unavailable".into()
-                            } else {
-                                state
-                            },
+                            state,
                             diagnostic,
                         });
                     }
@@ -407,6 +410,9 @@ impl MessageProcessor {
                         parent.workspace_id == workspace && is_dev(&parent),
                         "apps.not_dev"
                     );
+                    if let Some(agent) = agent {
+                        agent.admit_dev("apps_dev_remove",&workspace,context.principal()).await?;
+                    }
                     let result = self
                         .mutate_plugin(
                             context,
@@ -448,6 +454,7 @@ impl MessageProcessor {
         };
         let source = DevSource {
             project: PathBuf::new(),
+            copy: None,
             url: String::new(),
             gateway: identity.gateway.id.clone(),
             principal: identity.superuser.id.clone(),
@@ -461,12 +468,18 @@ impl MessageProcessor {
                 &RequestId::new(generate_id(21))?,
                 params,
                 true,
+                None,
+                None,
             )
             .await?;
         if method != constants::methods::APPS_DEV_ADD {
             return Ok(result);
         }
         let id = result["id"].as_str().context("apps.dev_invalid_id")?;
+        self.dev_bootstrap(id).await
+    }
+
+    pub(super) async fn dev_bootstrap(&self, id: &str) -> Result<serde_json::Value> {
         let address = self
             .gateway_listen_addr
             .read()
@@ -528,8 +541,7 @@ impl MessageProcessor {
             None => error,
         })?;
         if let Some(credentials) = &credentials {
-            // A dev server is started by the developer, so its execution ID
-            // follows the durable registration rather than the native view.
+            // Dev servers share the durable registration ID across view reloads.
             self.host_api.register(
                 credentials.host.expose_secret(),
                 parent.id.clone(),
@@ -553,6 +565,10 @@ impl MessageProcessor {
         );
         let source = read_source(parent)?;
         let address = source.address()?;
+        ensure!(
+            !self.dev_apps.servers.inactive(&parent.id).await,
+            "apps.dev_server_unavailable"
+        );
         let origin = url::Url::parse(&source.url)?.origin();
         let data = PathBuf::from(&parent.data_path);
         let credentials = tokio::task::spawn_blocking(move || {
@@ -571,6 +587,7 @@ impl MessageProcessor {
             })
             .context("apps.dev_unavailable")?;
         Ok(DevUpstream {
+            host_connected: authority.has_connection(),
             address,
             origin,
             credential: credentials.proxy,
@@ -578,7 +595,10 @@ impl MessageProcessor {
         })
     }
 
-    async fn dev_server_ready(&self, parent: &pioneer_crud::PackageRecord) -> Result<bool> {
+    pub(super) async fn dev_server_ready(
+        &self,
+        parent: &pioneer_crud::PackageRecord,
+    ) -> Result<bool> {
         let source = read_source(parent)?;
         let manifest = pioneer_apps::AppManifest::parse(
             parent
@@ -597,6 +617,9 @@ impl MessageProcessor {
         manifest: &pioneer_apps::AppManifest,
     ) -> Result<bool> {
         let address = source.address()?;
+        if self.dev_apps.servers.inactive(&parent.id).await {
+            return Ok(false);
+        }
         let path = manifest
             .runtime()
             .map(|runtime| runtime.readiness.path.as_str())
@@ -644,6 +667,49 @@ impl MessageProcessor {
     pub(in crate::message) async fn stop_dev_view(&self, app: &str) {
         self.host_api.revoke_execution(app);
         self.invalidate_dev_view(app).await;
+    }
+
+    pub(super) async fn dev_connection_state(
+        &self,
+        parent: &pioneer_crud::PackageRecord,
+        reachable: bool,
+    ) -> (String, Option<String>) {
+        let views = self.dev_apps.views.lock().await;
+        let mut diagnostic = views.get(&parent.id).and_then(|v| v.diagnostic.clone());
+        if diagnostic.is_none() && parent.state == "interrupted" {
+            diagnostic = Some(
+                dev_update_wait_reason(parent)
+                    .unwrap_or(
+                        "apps.dev_operation_interrupted; source or component change not applied",
+                    )
+                    .into(),
+            );
+        }
+        let state = if diagnostic
+            .as_deref()
+            .is_some_and(|error| error.starts_with("apps.dev_component_failed"))
+        {
+            "component_error"
+        } else if diagnostic.is_some() {
+            "change_not_applied"
+        } else if parent.state != "installed" {
+            &parent.state
+        } else {
+            "connected"
+        }
+        .to_owned();
+        drop(views);
+        if !reachable && diagnostic.is_none() {
+            ("server_unavailable".into(), None)
+        } else {
+            (state, diagnostic)
+        }
+    }
+
+    pub(super) fn invalidate_dev_leases(&self, workspace: &str, id: &str) {
+        if let Some(grants) = self.view_grant_service() {
+            grants.invalidate_app_views(workspace, Some(id), None);
+        }
     }
 
     async fn invalidate_dev_view(&self, app: &str) {
@@ -738,6 +804,7 @@ impl MessageProcessor {
                     tokio::select! { _ = stop.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
                     continue;
                 }
+                let observed = owner.dev_apps.servers.ids().await;
                 let discovery: Result<Vec<pioneer_crud::PackageRecord>> = async {
                     let through = owner
                         .crud_store
@@ -747,7 +814,7 @@ impl MessageProcessor {
                     let mut after = String::new();
                     let mut found = Vec::new();
                     loop {
-                        let page = owner.crud_store.app_runtime_page(&after, &through).await?;
+                        let page = owner.crud_store.dev_app_page(&after, &through).await?;
                         if page.is_empty() {
                             break;
                         }
@@ -775,6 +842,7 @@ impl MessageProcessor {
                 .await;
                 if let Ok(parents) = discovery {
                     let seen: BTreeSet<_> = parents.iter().map(|p| p.id.clone()).collect();
+                    owner.dev_apps.servers.reconcile(observed, &seen).await;
                     let removed: Vec<_> = workers
                         .keys()
                         .filter(|id| !seen.contains(*id))
@@ -826,6 +894,11 @@ impl MessageProcessor {
                 }
                 tokio::select! { _ = stop.cancelled() => break, _ = changes.changed() => {} }
             }
+            owner
+                .dev_apps
+                .servers
+                .reconcile(owner.dev_apps.servers.ids().await, &BTreeSet::new())
+                .await;
             for (id, (cancel, task, _, _, _)) in workers {
                 cancel.cancel();
                 let _ = task.await;
@@ -839,6 +912,10 @@ impl MessageProcessor {
             cancel.cancel();
             let _ = task.await;
         }
+        let servers = &self.dev_apps.servers;
+        servers
+            .reconcile(servers.ids().await, &BTreeSet::new())
+            .await;
     }
     async fn watch_dev_app(
         &self,

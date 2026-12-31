@@ -29,6 +29,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+const MAX_HOST_CONNECTIONS: usize = 2;
 pub(crate) struct ExecutionAuthority {
     pub(crate) app_id: String,
     pub(crate) workspace_id: String,
@@ -41,6 +42,10 @@ pub(crate) struct ExecutionAuthority {
     connections: Arc<tokio::sync::Semaphore>,
 }
 impl ExecutionAuthority {
+    pub(crate) fn has_connection(&self) -> bool {
+        !self.cancel.is_cancelled() && self.connections.available_permits() < MAX_HOST_CONNECTIONS
+    }
+
     fn operate(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let mut owner = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
         // Final admission shares revocation's resource lock. Dropping an async
@@ -95,7 +100,7 @@ impl HostApi {
             output,
             changes,
             activity: tokio::sync::Notify::new(),
-            connections: Arc::new(tokio::sync::Semaphore::new(2)),
+            connections: Arc::new(tokio::sync::Semaphore::new(MAX_HOST_CONNECTIONS)),
         });
         if let Some(previous) = executions.insert(digest, authority.clone()) {
             previous

@@ -281,3 +281,69 @@ The implementation references below describe a source review. The new regression
 | 6 | 1–41 | Durable handoff, current authorization and original-thread results. |
 
 The six matrices cover 171 conditions. Managed development servers and isolated test environments remain outside stage 6.
+
+## Stage 7. Dev Apps from an authorized turn
+
+This matrix maps the contract to implementation and verification scenarios. It records source review only. Runtime results require a separate run. Use the Gateway fixtures in `message/tests/apps_tools.rs` and `message/plugin_c2_tests.rs`, process tests in `message/apps/dev/server.rs` and a local Desktop session for interactive checks.
+
+| # | Requirement | Implementation and check |
+| --- | --- | --- |
+| 1 | Discover support | Inspect `apps_capabilities.development` and the filtered operations in an empty workspace. |
+| 2 | Explicit selection | `tools::selected` requires the bundled Apps identity, current version and explicit capability. Repeat without selection. |
+| 3 | Local working copy | `Session::directory` resolves the scoped project and open or kept local copy. Try a portable copy and a foreign owner. |
+| 4 | Local directory | `Session::add` canonicalizes an absolute directory and excludes Gateway storage and its ancestors. |
+| 5 | Existing server | `exercise_dev_registration` connects to a loopback fixture without starting a child. |
+| 6 | List | `apps_dev_list` filters by workspace, owner and Dev source. Continue past a page of ordinary releases. |
+| 7 | Inspect | `apps_dev_status` joins the current revision, diagnostics, components, readiness and managed process state. |
+| 8 | Retry | Repeat the native registration through CLI. Compare IDs and ensure one registration remains. |
+| 9 | Conflicts | Source identity and origin locks protect registration. Try another URL, a different source on that port and a busy listener. |
+| 10 | Project association | `DevSource.copy` stores project and copy IDs in dev.json. Reopen from a new turn and verify both IDs. |
+| 11 | Agent choice | The launch schema accepts a program selected by the agent. It has no language or framework switch. |
+| 12 | Start | `Servers::launch` owns the child and returns a run ID. Repeat the same request and compare run IDs. |
+| 13 | Stop | `Servers::stop` checks run identity and keeps the registration and last output. |
+| 14 | Restart | Replace the current run with a complete launch. Retry, then send a stop for the stale ID. |
+| 15 | Arguments, cwd, environment | `command` passes individual arguments and limited environment variables. Check cwd containment, duplicate keys and reserved variables. |
+| 16 | Launch failures | Check an occupied address, missing executable, invalid cwd and a process exiting with 17. |
+| 17 | Bootstrap delivery | `dev_bootstrap` uses the existing developer contract. The child reads the private file through PIONEER_BOOTSTRAP. |
+| 18 | Secret handling | Test split credentials on both streams, private file cleanup and exclusions in project selection, local staging and App archive extraction. |
+| 19 | Output | `apps_dev_logs` requires the run ID. Verify channel labels, page cursors and truncation after buffer rollover. |
+| 20 | Readiness | `probe_dev_server` uses the manifest or a TCP fallback. Change the fixture response from 503 to 204. Reuse a stopped child's port and verify readiness stays false. |
+| 21 | Agent opens view | `apps_dev_open` targets the initiating session. ClientCore checks connection generation, local Gateway, workspace and thread. Desktop calls `open_app_view`. Check a thread switch before delivery. |
+| 22 | User opens view | Render the returned `message_action` in an ordinary thread, reload it and click Open. |
+| 23 | Shared message controls | `delivery::open_action` feeds the existing `message_actions::footer` and `row` shared with workflow messages. |
+| 24 | UI interaction | Use separately permitted client interaction tools in that view. Verify a real user action and its result. A queued event alone cannot verify rendering. |
+| 25 | HTTP and WebSocket | Use the App's scoped routes in the real view. Check an authenticated request and socket upgrade through `app_ui_endpoint`, then invalidate the lease. |
+| 26 | Host API | Compare `host_registered` and `host_connected` before and during an authenticated Host connection. Exercise a Host call and stop the process. |
+| 27 | MCP | Inspect the component installation ID, runtime state and sanitized diagnostics. Select the Dev App independently to exercise its MCP. |
+| 28 | Skills | Inspect skill IDs and component states. Break and repair a nested skill as in the existing watcher fixture. |
+| 29 | Component refresh | `watch_dev_app` applies source changes through the package lifecycle. Verify the revision or a change-not-applied diagnostic. |
+| 30 | Iterate | Edit the project repeatedly and reload or restart the server. Preserve the registration ID. |
+| 31 | Concurrent work | Register distinct sources on different ports. Compare process IDs, output, data roots and scope after stopping just one. |
+| 32 | Turn boundary | The Gateway Dev Apps service owns the handles. End the initiating turn and query the same run from a new selected turn. |
+| 33 | Thread boundary | Resume via list and status in another authorized thread. Check denial with a different principal or workspace. |
+| 34 | Gateway restart | Durable dev.json and credentials restore the connection and watcher. Commands and process handles are never reconstructed from stored arguments or PIDs. |
+| 35 | Unexpected exit | Observe failed state, exit code and retained output. Check Host revocation, view invalidation and a fresh launch. |
+| 36 | Cleanup | Stop or remove a managed server. Verify group or job cleanup, temporary file removal and release of the port. Gateway shutdown reconciles all handles. |
+| 37 | External ownership | `exercise_dev_registration` attempts stop and removal and then sends another request to the external listener. |
+| 38 | Keep sources | Dev removal purges its installation data. Inspect the original manifest and the linked draft after removal. |
+| 39 | Copy, project, workspace | Discard refuses a registered copy. Detaching an external source retains project history and drafts. Workspace invalidation revokes Host scopes and lifecycle reconciliation retires absent or inactive owners. |
+| 40 | Reauthorization | Check explicit projection, frozen tool catalog, principal, management rights and local execution policy. Recheck before reserve, launch, stop, remove, navigation and returning results. |
+| 41 | Release isolation | Compare a same-slug installed release before and after Dev edits, restart and purge. Dev uses a distinct source identity and data directory. |
+| 42 | Native and CLI | Both paths use the same nine schemas and handlers. The selected Apps fixture compares native and CLI calls. |
+| 43 | Skill and documentation | Apps 1.6.0 includes the Dev workflow, bundled guide and digest. Compare the public agent development guide. |
+| 44 | Developer compatibility | Existing CLI and RPC keep their Dev Apps methods. Older dev.json files deserialize with no project link. |
+| 45 | Earlier stages | Repeat the preceding six matrices, including recovery and deferred activation while a Dev App exists. |
+
+### Cumulative source review after stage 7
+
+| Stage | Conditions | Scope |
+| --- | --- | --- |
+| 1 | 1–14 | Explicit Apps selection and discovery, now with 39 operations |
+| 2 | 1–37 | On-disk gix history and independent working copies |
+| 3 | 1–20 | Package transfer, validation and preview |
+| 4 | 1–27 | Installation and shared Open action |
+| 5 | 1–32 | Updates and recovery |
+| 6 | 1–41 | Deferred activation in ordinary threads |
+| 7 | 1–45 | Local Dev Apps and process ownership |
+
+These matrices cover 216 conditions. Isolated release tests, managed development environments and project management UI remain separate work.

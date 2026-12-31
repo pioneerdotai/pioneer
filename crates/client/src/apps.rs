@@ -5,6 +5,28 @@ use pioneer_protocol::PluginsListResponse;
 pub use pioneer_protocol::{APP_VIEW_BOOTSTRAP_PATH, AppContextAttachment, AppContextData};
 
 impl crate::core::ClientCore {
+    /// A request is ephemeral. Never replay an old navigation on reconnect.
+    pub fn dev_open_requests(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(u64, pioneer_protocol::app_development::OpenRequested)>
+    {
+        self.dev_open_requests.subscribe()
+    }
+    pub fn accept_dev_open(
+        &self,
+        generation: u64,
+        target: &pioneer_protocol::app_development::OpenRequested,
+    ) -> bool {
+        let route = self.navigation_snapshot();
+        self.authorization_connection_generation() == generation
+            && self
+                .active_gateway_endpoint()
+                .is_some_and(|ep| ep.kind == crate::gateway::types::GatewayEndpointKind::Local)
+            && route.workspace_id() == Some(target.workspace_id.as_str())
+            && route.active_thread_id() == Some(target.thread_id.as_str())
+            && !target.app_id.is_empty()
+    }
+
     pub fn read_apps(&self, workspace: &str) -> anyhow::Result<PluginsListResponse> {
         let epoch = self.provider_runtime_epoch();
         let bound = self

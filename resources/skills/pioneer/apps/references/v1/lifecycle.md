@@ -1,6 +1,6 @@
 # Development, testing and lifecycle v1
 
-A local Dev App uses an absolute project path on the Gateway and a loopback HTTP origin. The developer runs the backend. The existing developer command is `pioneer dev app add`. Registration requires superuser access and returns sensitive bootstrap data. Follow the [local development guide](https://docs.getpioneer.dev/develop-apps/local-development) for private storage and cleanup. Never print or commit the credentials. The agent discovery tools perform no registration.
+A local Dev App uses a project directory on the Gateway and a loopback HTTP origin. The existing `pioneer dev app add` command returns a sensitive bootstrap for the developer's server. Follow the [local development guide](https://docs.getpioneer.dev/develop-apps/local-development) for private storage and cleanup. With Apps explicitly selected, an authorized agent can also [register and run a Dev App](guides/agent-development.md#run-a-dev-app). Gateway supplies the bootstrap directly to the managed child. Never print, commit or package it.
 
 Choose tests appropriate to the change. Useful boundaries include authenticated readiness, scoped asset paths and socket upgrades, cross-user isolation, component discovery, restart persistence, upgrade from the previous schema and recovery after interrupted migration. Exercise the exact archive on its intended target when release testing is authorized. Distinguish checks performed on source, a local Dev App and a managed installation.
 

@@ -272,6 +272,7 @@ pub fn reduce_gateway_notification(
         GatewayNotification::WorkspacePush(_)
         | GatewayNotification::McpOAuthChanged(_)
         | GatewayNotification::PluginsChanged(_)
+        | GatewayNotification::AppsDevOpenRequested(_)
         | GatewayNotification::AppsChanged(_) => None,
         GatewayNotification::AccessChanged(notification) => {
             Some(ClientRuntimeNotification::AccessChanged(notification))

@@ -6,6 +6,15 @@ pub const MAX_FILES: usize = 100_000;
 pub const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_PATH: usize = 512;
 
+/// Gateway development state must stay out of both history and releases.
+pub fn dev_private_component(part: &str) -> bool {
+    let name = part.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "credential.json" | "dev-credentials.json" | ".pioneer-data"
+    ) || name.starts_with(".dev-bootstrap-")
+}
+
 /// Project history only contains explicitly selected, portable regular files.
 /// Never traverse a working directory to infer the user's selection.
 pub fn validate_path(path: &str) -> Result<()> {
@@ -32,27 +41,29 @@ pub fn validate_path(path: &str) -> Result<()> {
             "apps.invalid_path"
         );
         ensure!(
-            !matches!(
-                lower.as_str(),
-                ".git"
-                    | ".ssh"
-                    | ".aws"
-                    | ".gnupg"
-                    | ".netrc"
-                    | ".npmrc"
-                    | ".pypirc"
-                    | ".env"
-                    | ".pgpass"
-                    | "id_rsa"
-                    | "id_ed25519"
-                    | "credentials.json"
-                    | "secrets.json"
-                    | ".pioneer"
-            ) && (!lower.starts_with(".env.")
-                || matches!(
+            !dev_private_component(part)
+                && !matches!(
                     lower.as_str(),
-                    ".env.example" | ".env.sample" | ".env.template"
-                ))
+                    ".git"
+                        | ".ssh"
+                        | ".aws"
+                        | ".gnupg"
+                        | ".netrc"
+                        | ".npmrc"
+                        | ".pypirc"
+                        | ".env"
+                        | ".pgpass"
+                        | "id_rsa"
+                        | "id_ed25519"
+                        | "credentials.json"
+                        | "secrets.json"
+                        | ".pioneer"
+                )
+                && (!lower.starts_with(".env.")
+                    || matches!(
+                        lower.as_str(),
+                        ".env.example" | ".env.sample" | ".env.template"
+                    ))
                 && ![
                     ".key",
                     ".p12",
@@ -109,6 +120,10 @@ mod tests {
             "C:\\data",
             "x/.Git/config",
             "env/.env.local",
+            "app/Credential.json",
+            "dev-credentials.json",
+            "sub/.pioneer-data/state",
+            ".dev-bootstrap-xyz",
             "a.sqlite",
             "id_ed25519",
             "file:stream",

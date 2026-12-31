@@ -203,7 +203,7 @@ fn app_marker(workspace: &str, id: &str) -> String {
     format!("[[pioneer-app:{workspace}:{id}]]")
 }
 
-fn open_action(workspace: &str, id: &str, app: &Value) -> Result<Value> {
+pub(super) fn open_action(workspace: &str, id: &str, app: &Value) -> Result<Value> {
     if app["metadata"]["app"]["has_ui"] != true {
         return Ok(json!({"ok":false,"code":"apps.no_ui","app_id":id}));
     }

@@ -41,6 +41,7 @@ impl MessageProcessor {
         };
         if !workspace_active {
             for app in self.host_api.revoke_workspace(signal.workspace_id.as_str()) {
+                self.dev_apps.servers.forget(&app).await;
                 if self.stop_app_runtime(&app).await.is_err() {
                     warn!("App cleanup remains fenced after workspace invalidation");
                 }

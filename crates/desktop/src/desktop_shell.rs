@@ -144,6 +144,7 @@ pub(crate) struct DesktopShellView {
     _activation_subscription: Subscription,
     route_task: Option<Task<()>>,
     _review_alerts: Task<()>,
+    _dev_open_requests: Task<()>,
     close_task: Option<Task<()>>,
     mounted_route: Arc<DesktopRouteSnapshot>,
 }
@@ -642,6 +643,28 @@ impl DesktopShellView {
         } else {
             WindowRoute::Main
         });
+        let mut requests = client.dev_open_requests();
+        let dev_client = client.clone();
+        let dev_open_requests = cx.spawn_in(window, async move |shell, cx| {
+            loop {
+                let (generation, target) = match requests.recv().await {
+                    Ok(message) => message,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if shell
+                    .update_in(cx, |shell, window, cx| {
+                        if !shell.setup_required && dev_client.accept_dev_open(generation, &target)
+                        {
+                            shell.open_app_view(target.workspace_id, target.app_id, window, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let app_catalog_events = cx.subscribe_in(
             &plugins,
             window,
@@ -764,6 +787,7 @@ impl DesktopShellView {
             parent_positions: MainThreadPositions::default(),
             thread_events: None,
             _review_alerts: review_alerts,
+            _dev_open_requests: dev_open_requests,
             file_viewer: None,
             main_app_contexts: MainAppContexts::default(),
             floating_chats: Vec::new(),

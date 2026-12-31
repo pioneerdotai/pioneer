@@ -1392,8 +1392,25 @@ impl PackageStore {
         after: &str,
         through: &str,
     ) -> Result<Vec<(String, Option<PackageRecord>)>> {
+        self.runtime_page(after, through, false).await
+    }
+
+    pub async fn dev_app_page(
+        &self,
+        after: &str,
+        through: &str,
+    ) -> Result<Vec<(String, Option<PackageRecord>)>> {
+        self.runtime_page(after, through, true).await
+    }
+
+    async fn runtime_page(
+        &self,
+        after: &str,
+        through: &str,
+        dev_only: bool,
+    ) -> Result<Vec<(String, Option<PackageRecord>)>> {
         let db = self.connection.begin_read().await?;
-        let rows = plugins::app_runtime_page(&db, after, through, 64).await?;
+        let rows = plugins::runtime_page(&db, after, through, 64, dev_only).await?;
         db.commit().await?;
         // Authored JSON parsing happens after releasing reader capacity. A
         // rejected row advances the raw frontier without blocking later Apps.

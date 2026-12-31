@@ -2362,6 +2362,9 @@ async fn app_runtime_discovery_has_a_finite_frontier_and_advances_past_a_poison_
         for index in 0..66 {
             let id = format!("app-{index:03}");
             let mut row = app_parent(&id, "ws-runtime");
+            if index == 65 {
+                row.source_upload_id = format!("dev:{}", "1".repeat(64));
+            }
             row.name = id.clone();
             let mut manifest: serde_json::Value =
                 serde_json::from_str(row.app_manifest_json.as_deref().unwrap()).unwrap();
@@ -2385,6 +2388,9 @@ async fn app_runtime_discovery_has_a_finite_frontier_and_advances_past_a_poison_
         let maintenance = store.with_maintenance_access();
         let frontier = maintenance.app_runtime_frontier().await.unwrap().unwrap();
         assert_eq!(frontier, "app-065");
+        let dev = maintenance.dev_app_page("", &frontier).await.unwrap();
+        assert_eq!(dev.len(), 1);
+        assert_eq!(dev[0].0, "app-065");
         let mut later = app_parent("zzz-app", "ws-runtime");
         later.name = "later-app".into();
         let mut manifest: serde_json::Value =

@@ -4697,6 +4697,7 @@ impl ToolOutputPolicySnapshot {
     pub fn for_tool_name(tool_name: &str) -> Self {
         match tool_name {
             name if name.starts_with("apps_project")
+                || name.starts_with("apps_dev_")
                 || name.starts_with("apps_package_")
                 || matches!(
                     name,
@@ -4732,6 +4733,7 @@ impl ToolOutputPolicySnapshot {
     pub fn for_external_runtime_tool_name(tool_name: &str) -> Self {
         match tool_name {
             name if name.starts_with("apps_project")
+                || name.starts_with("apps_dev_")
                 || name.starts_with("apps_package_")
                 || matches!(
                     name,

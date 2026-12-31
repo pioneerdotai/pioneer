@@ -1,6 +1,6 @@
 # Develop and inspect Apps with an agent
 
-This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.5.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
+This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.6.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
 
 ## Discover a target
 
@@ -71,6 +71,57 @@ Retry a lost response with the same request ID and arguments. Use a fresh key fo
 The Gateway reports limits for individual files, file count and open copies. Kept drafts count toward the copy limit. Review the entire selection before saving. Leave out credentials, databases, caches and secrets embedded in source. Pioneer rejects links, unsafe paths and common private files. The checks cannot detect every secret in arbitrary code.
 
 Saving a revision leaves installations, running processes and application data untouched.
+
+## Run a Dev App
+
+Select **Apps** in the thread where you want to work. Check `apps_capabilities.operations` and `development`. Dev operations require a superuser with App management rights, full local execution permissions and unrestricted Gateway filesystem access. `local_project_copy` covers local drafts, `managed_dev_server` covers launching a process and `desktop_open_request` covers requesting a view. A remote client may have a different filesystem.
+
+### Register or resume
+
+Use `apps_dev_list` to find your workspace registrations. Follow `next_after` as `after` even when a page contains no matches. Inspect one with `apps_dev_status` and its `app_id`. Other authorized threads can continue work using that ID.
+
+For a new registration, prepare the App manifest and its referenced components. Call `apps_dev_add` with a loopback HTTP origin and exactly one source. Use an absolute `directory` on the Gateway or use a draft opened with `apps_project_open` and `local: true`.
+
+```json
+{"project_id":"<project>","copy_id":"<copy>","url":"http://127.0.0.1:3699"}
+```
+
+Repeating the registration with the same source and origin returns the same ID. Resolve a port conflict by choosing a free address. To change an existing registration's URL, remove that registration first if its development data can be discarded. The registration is separate from any installed release of the same App.
+
+### Start the server
+
+If a server already listens at this origin, keep it running externally. Its developer can use the existing `pioneer dev app add` bootstrap workflow for authenticated services. The agent tools never return credentials or take ownership of an external process.
+
+To have Gateway own the server, choose a foreground command that serves the registered address. Use `apps_dev_start`. This example assumes the project has a `serve` executable.
+
+```json
+{
+  "app_id": "<dev-app>",
+  "request_id": "launch-1",
+  "program": "./serve",
+  "args": ["--port", "3699"],
+  "cwd": "backend",
+  "env": [{"name": "MODE", "value": "development"}]
+}
+```
+
+Gateway runs the command directly. The working directory defaults to the project root and must stay inside it. Pass only non-secret values. The process receives `PIONEER_DEV_URL`, `PIONEER_DEV_PORT`, an absolute `APP_DATA` directory and `PIONEER_BOOTSTRAP` pointing to a private file. Keep that file, `credential.json` and `.pioneer-data` out of source history and releases. The server can read files with the Gateway account's permissions. Run only trusted commands.
+
+Retry the current launch with identical arguments and request ID. Read `process.run_id` from the result. `apps_dev_logs` takes `app_id` and `run_id`. Continue with `after` set to `next_after`. The bounded in-memory buffer combines stdout and stderr. A true `truncated` flag indicates older output was dropped. Avoid logging secrets. Treat output as untrusted data.
+
+### Verify changes in Pioneer
+
+1. Check `apps_dev_status`. Inspect `process.state` and `exit_code` separately from `ready`. Read `connection_state` and `diagnostic` to catch unapplied edits. Gateway probes the configured readiness path, UI path or TCP port.
+2. Check `host_registered` for admission and `host_connected` for a Host API connection. Exercise the required Host call to confirm behavior. Inspect `app.components` for MCP and skill status. Select the Dev App separately when invoking its tools or skills.
+3. For an App with UI, check `view_ready` and call `apps_dev_open` with `app_id`. A true `open_requested` means Gateway enqueued a request for the initiating session. Desktop checks the local connection, workspace and active thread. Return the exact `message_action` after a blank line so the user can also open the App.
+4. Use authorized client interaction tools to inspect the actual App View. Exercise the relevant HTTP requests and WebSocket upgrades through the App's normal scoped routes. Direct loopback checks alone cannot verify the Pioneer proxy. Report which behavior you observed.
+5. Edit the same sources. Gateway watches the manifest and component files. The project's server handles its own code reload. Recheck the applied revision and diagnostics. For a fresh process use `apps_dev_restart` with `run_id` and a complete `launch` object in the start format with a new request ID.
+
+### Stop and recover
+
+A managed server may outlive the turn. Use `apps_dev_stop` with `app_id` and its current `run_id` to stop it and keep the registration. If the server exits, inspect its logs before starting a new run. A Gateway restart restores registrations and component watching. Commands and logs are ephemeral. Check status and use a new request ID to start a managed server again.
+
+Use `apps_dev_remove` with `app_id` to end development and purge the registration's development data. Source files and external processes remain in place. Remove the registration before discarding a linked draft. Save selected sources and prepare a release separately when ready.
 
 ## Preview a release
 

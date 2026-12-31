@@ -1291,8 +1291,22 @@ pub async fn app_runtime_page<C: ConnectionTrait>(
     through: &str,
     limit: u64,
 ) -> Result<Vec<(package_installation::Model, Option<app_installation::Model>)>> {
-    let rows = package_installation::Entity::find()
-        .filter(package_installation::Column::Kind.eq("app"))
+    runtime_page(db, after, through, limit, false).await
+}
+
+pub(crate) async fn runtime_page<C: ConnectionTrait>(
+    db: &C,
+    after: &str,
+    through: &str,
+    limit: u64,
+    dev_only: bool,
+) -> Result<Vec<(package_installation::Model, Option<app_installation::Model>)>> {
+    let mut query =
+        package_installation::Entity::find().filter(package_installation::Column::Kind.eq("app"));
+    if dev_only {
+        query = query.filter(package_installation::Column::SourceUploadId.like("dev:%"));
+    }
+    let rows = query
         .filter(package_installation::Column::Id.gt(after))
         .filter(package_installation::Column::Id.lte(through))
         .order_by_asc(package_installation::Column::Id)

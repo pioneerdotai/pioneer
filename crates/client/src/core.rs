@@ -1098,6 +1098,8 @@ pub struct ClientCore {
     pub(crate) agents_documents: Mutex<crate::agents_doc::runtime::DocumentRuntime>,
     pub(crate) plugins_controller: Mutex<crate::packages::runtime::PluginController>,
     pub(crate) app_views: Mutex<crate::apps::AppViews>,
+    pub(crate) dev_open_requests:
+        tokio::sync::broadcast::Sender<(u64, pioneer_protocol::app_development::OpenRequested)>,
     pub(crate) apps_controller: Mutex<crate::packages::runtime::PluginController>,
     pub(crate) capability_operations:
         Mutex<crate::package_delivery::operations::CapabilityOperations>,
@@ -1401,6 +1403,7 @@ impl ClientCore {
             plugins_controller: Mutex::default(),
             apps_controller: Mutex::default(),
             app_views: Mutex::default(),
+            dev_open_requests: tokio::sync::broadcast::channel(16).0,
             capability_operations: Mutex::new(
                 crate::package_delivery::operations::CapabilityOperations::default(),
             ),
@@ -2128,6 +2131,15 @@ impl ClientCore {
             _ => {}
         }
         if let crate::transport::ws::GatewayWsEvent::Notification { notification, .. } = event {
+            if let pioneer_protocol::GatewayNotification::AppsDevOpenRequested(target) =
+                notification
+            {
+                let generation = self.authorization_connection_generation();
+                if self.accept_dev_open(generation, target) {
+                    let _ = self.dev_open_requests.send((generation, target.clone()));
+                }
+                return None;
+            }
             if let pioneer_protocol::GatewayNotification::AppsChanged(event) = notification {
                 self.invalidate_app_views(event);
                 if event.runtime_only {

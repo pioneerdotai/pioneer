@@ -70,6 +70,12 @@ pub struct AppsHostApi {
 pub struct AppsDevelopment {
     pub local_dev_app: bool,
     pub requires_gateway_loopback: bool,
+    #[serde(default)]
+    pub managed_dev_server: bool,
+    #[serde(default)]
+    pub desktop_open_request: bool,
+    #[serde(default)]
+    pub local_project_copy: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

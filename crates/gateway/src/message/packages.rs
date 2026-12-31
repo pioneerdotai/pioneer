@@ -1248,6 +1248,7 @@ impl MessageProcessor {
         let package = root.join("package");
         let data = root.join("data");
         let new_root = root.clone();
+        let dev_agent = dev.as_ref().and_then(|source| source.agent.clone());
         let source_id = match (upload, dev.as_ref()) {
             (Some(upload), None) => upload.upload_id.clone(),
             (None, Some(source)) if plan.kind == PackageKind::App => source.identity(workspace),
@@ -1452,6 +1453,12 @@ impl MessageProcessor {
             created_at: now,
             updated_at: now,
         };
+        if let Some(agent) = dev_agent {
+            agent
+                .admit_dev("apps_dev_add", workspace, principal)
+                .await
+                .map_err(|_| plugin_error(request_id, "apps.unavailable"))?;
+        }
         // Authentication ownership (not just connection ID) is rechecked through
         // the existing upload contract immediately before the atomic DB reserve.
         if let Some(agent) = agent {
@@ -2652,6 +2659,9 @@ impl MessageProcessor {
     ) -> anyhow::Result<()> {
         let parent = &guard.parent;
         if parent.kind == PackageKind::App {
+            if parent.state == "removing" && super::apps::dev::is_dev(parent) {
+                self.dev_apps.servers.forget(&parent.id).await;
+            }
             self.stop_app_runtime(&parent.id).await?;
         }
         let cli_owners = self

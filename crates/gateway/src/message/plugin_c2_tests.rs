@@ -1973,7 +1973,7 @@ async fn app_update_preserves_native_mcp_secret_override() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-async fn dev_fixture_endpoint(
+pub(super) async fn dev_fixture_endpoint(
     readiness: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
     use std::sync::atomic::Ordering;

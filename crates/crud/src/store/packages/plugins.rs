@@ -600,6 +600,14 @@ impl CrudStore {
         self.package_store().app_runtime_page(after, through).await
     }
 
+    pub async fn dev_app_page(
+        &self,
+        after: &str,
+        through: &str,
+    ) -> Result<Vec<(String, Option<PackageRecord>)>> {
+        self.package_store().dev_app_page(after, through).await
+    }
+
     pub async fn app_runtime_frontier(&self) -> Result<Option<String>> {
         self.package_store().app_runtime_frontier().await
     }

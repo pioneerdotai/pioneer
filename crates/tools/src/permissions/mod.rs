@@ -609,10 +609,11 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
 
     Some(PermissionIntent {
         action: match tool_name {
-            "apps_install" | "apps_update" | "apps_update_resume" => {
+            "apps_install" | "apps_update" | "apps_update_resume" | "apps_dev_add"
+            | "apps_dev_start" | "apps_dev_restart" | "apps_dev_stop" | "apps_dev_remove" => {
                 PermissionActionKind::FileWrite
             }
-            "apps_start" => PermissionActionKind::ShellCommand,
+            "apps_start" | "apps_dev_open" => PermissionActionKind::ShellCommand,
             _ => PermissionActionKind::Internal,
         },
         scope,
@@ -1864,7 +1865,14 @@ impl ToolPermissionEvaluator for ProfileToolPermissionEvaluator {
         let mut behavior = behavior_for_action(policy, intent.action);
         if matches!(
             invocation.tool_name.as_str(),
-            "apps_install" | "apps_update" | "apps_update_resume"
+            "apps_install"
+                | "apps_update"
+                | "apps_update_resume"
+                | "apps_dev_add"
+                | "apps_dev_start"
+                | "apps_dev_restart"
+                | "apps_dev_stop"
+                | "apps_dev_remove"
         ) {
             behavior = most_restrictive_behavior(
                 behavior,
@@ -2061,17 +2069,40 @@ pub fn policy_denies_tool_name(
     let normalized = name.to_ascii_lowercase();
     if (matches!(
         normalized.as_str(),
-        "apps_install" | "apps_update" | "apps_update_resume" | "apps_start"
+        "apps_install"
+            | "apps_update"
+            | "apps_update_resume"
+            | "apps_dev_add"
+            | "apps_dev_start"
+            | "apps_dev_restart"
+            | "apps_dev_stop"
+            | "apps_dev_remove"
+            | "apps_start"
+            | "apps_dev_open"
     ) && policy.shell_command == pioneer_protocol::PermissionBehavior::Deny)
         || (matches!(
             normalized.as_str(),
-            "apps_install" | "apps_update" | "apps_update_resume"
+            "apps_install"
+                | "apps_update"
+                | "apps_update_resume"
+                | "apps_dev_add"
+                | "apps_dev_start"
+                | "apps_dev_restart"
+                | "apps_dev_stop"
+                | "apps_dev_remove"
         ) && [policy.file_write, policy.mcp_write_or_unknown]
             .contains(&pioneer_protocol::PermissionBehavior::Deny))
     {
         return Some(format!(
             "tool `{tool_name}` requires App execution permissions"
         ));
+    }
+    if normalized.starts_with("apps_dev_")
+        && (policy.file_read != pioneer_protocol::PermissionBehavior::Allow
+            || policy.allowed_paths_restricted
+            || !policy.allowed_paths.is_empty())
+    {
+        return Some(format!("tool `{tool_name}` requires local Dev App access"));
     }
     if (normalized.starts_with("apps_project")
         || normalized.starts_with("apps_package_")
@@ -2367,6 +2398,15 @@ mod tests {
             ("apps_update_cancel", PermissionActionKind::Internal),
             ("apps_update_get", PermissionActionKind::Internal),
             ("apps_updates_list", PermissionActionKind::Internal),
+            ("apps_dev_add", PermissionActionKind::FileWrite),
+            ("apps_dev_list", PermissionActionKind::Internal),
+            ("apps_dev_status", PermissionActionKind::Internal),
+            ("apps_dev_start", PermissionActionKind::FileWrite),
+            ("apps_dev_stop", PermissionActionKind::FileWrite),
+            ("apps_dev_restart", PermissionActionKind::FileWrite),
+            ("apps_dev_logs", PermissionActionKind::Internal),
+            ("apps_dev_open", PermissionActionKind::ShellCommand),
+            ("apps_dev_remove", PermissionActionKind::FileWrite),
             ("apps_release_get", PermissionActionKind::Internal),
             ("apps_releases_list", PermissionActionKind::Internal),
             ("read_skill", PermissionActionKind::Internal),
@@ -2440,7 +2480,14 @@ mod tests {
                     match expected_action {
                         _ if matches!(
                             tool_name,
-                            "apps_install" | "apps_update" | "apps_update_resume"
+                            "apps_install"
+                                | "apps_update"
+                                | "apps_update_resume"
+                                | "apps_dev_add"
+                                | "apps_dev_start"
+                                | "apps_dev_restart"
+                                | "apps_dev_stop"
+                                | "apps_dev_remove"
                         ) =>
                         {
                             PermissionBehavior::Ask
@@ -2457,7 +2504,16 @@ mod tests {
                     match expected_action {
                         _ if matches!(
                             tool_name,
-                            "apps_install" | "apps_update" | "apps_update_resume" | "apps_start"
+                            "apps_install"
+                                | "apps_update"
+                                | "apps_update_resume"
+                                | "apps_dev_add"
+                                | "apps_dev_start"
+                                | "apps_dev_restart"
+                                | "apps_dev_stop"
+                                | "apps_dev_remove"
+                                | "apps_start"
+                                | "apps_dev_open"
                         ) =>
                         {
                             PermissionBehavior::Ask

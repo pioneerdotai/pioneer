@@ -66,6 +66,9 @@ pub(super) fn capabilities(access: &Access) -> AppProjectCapabilities {
 }
 
 pub(super) fn diagnostic(code: &str) -> Option<&'static str> {
+    if code == "apps.dev_copy_registered" {
+        return Some("Remove the Dev App registration before discarding this working copy.");
+    }
     Some(match code {
         "apps.invalid_project" | "apps.invalid_copy" | "apps.invalid_revision" => {
             "Check the project, revision, request key and draft fields."
@@ -713,6 +716,21 @@ impl Session<'_> {
             return Ok(draft(&c));
         }
         self.recheck(local).await?;
+        if a.discard && local && c.state != "discarding" {
+            let identity = super::super::dev::source_identity(
+                &self.handler.context.workspace_id,
+                &self.root.canonicalize()?.join(&c.id),
+            );
+            ensure!(
+                self.handler
+                    .processor
+                    .crud_store
+                    .find_plugin_by_upload(&identity)
+                    .await?
+                    .is_none(),
+                "apps.dev_copy_registered"
+            );
+        }
         if c.state != "discarding" {
             ensure!(a.generation == c.generation, "apps.copy_changed");
             c = self
@@ -737,6 +755,12 @@ impl Session<'_> {
 }
 fn conflict(p: &Project, c: &CopyRow) -> Value {
     json!({"saved":false,"code":"apps.head_conflict","project_id":p.id,"head_revision_id":p.head_revision_id,"base_revision_id":c.base_revision_id,"copy_id":c.id})
+}
+
+pub(super) async fn project_guard(id: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCKS: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
+    let stripe = id.bytes().fold(0usize, |n, b| (n * 31 + b as usize) % 64);
+    LOCKS[stripe].lock().await
 }
 
 pub(super) async fn run(
@@ -767,7 +791,7 @@ pub(super) async fn run(
     };
     // Serialize filesystem lifecycle transitions for a copy. Unrelated projects
     // share only bounded stripes. PostgreSQL fences publication across writers.
-    static LOCKS: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
+
     let lock = match &request {
         Request::Open(a) => Some(&a.project_id),
         Request::Edit(a) => Some(&a.project_id),
@@ -777,8 +801,7 @@ pub(super) async fn run(
         _ => None,
     };
     let _guard = if let Some(id) = lock {
-        let stripe = id.bytes().fold(0usize, |n, b| (n * 31 + b as usize) % 64);
-        Some(LOCKS[stripe].lock().await)
+        Some(project_guard(id).await)
     } else {
         None
     };

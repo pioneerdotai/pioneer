@@ -2143,6 +2143,12 @@ fn extract_archive_with_purpose_cancellable(
             let normalized = measure("archive.normalize_path", || {
                 if app_depth.is_some() {
                     let path = normalize_path(&entry.path_bytes()).map_err(anyhow::Error::msg)?;
+                    anyhow::ensure!(
+                        !path
+                            .split('/')
+                            .any(pioneer_apps::project::dev_private_component),
+                        "apps.private_file"
+                    );
                     Ok(PathBuf::from(path))
                 } else {
                     let path = entry.path().context("failed to read archive entry path")?;

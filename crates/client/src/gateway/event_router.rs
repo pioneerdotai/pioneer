@@ -49,9 +49,11 @@ impl GatewayEventRoute {
             | McpChanged(_)
             | McpServerStatusChanged(_)
             | McpServerCatalogChanged(_) => Self::Mcp,
-            SkillsChanged(_) | SkillsUploadChunkAck(_) | PluginsChanged(_) | AppsChanged(_) => {
-                Self::Skills
-            }
+            SkillsChanged(_)
+            | SkillsUploadChunkAck(_)
+            | PluginsChanged(_)
+            | AppsChanged(_)
+            | AppsDevOpenRequested(_) => Self::Skills,
             TaskCreated(_)
             | TaskScheduled(_)
             | TaskQueued(_)

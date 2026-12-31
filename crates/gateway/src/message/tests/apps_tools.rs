@@ -1556,6 +1556,129 @@ async fn exercise_deferred_updates(
     );
 }
 
+async fn exercise_dev_registration(
+    processor: &Arc<MessageProcessor>,
+    turn: &str,
+    tools: &pioneer_agent::TurnToolMaterialization,
+    source: &std::path::Path,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use thread_launch_choices::call;
+    let endpoint_ready = Arc::new(AtomicBool::new(false));
+    let (url, server) = plugin_c2_tests::dev_fixture_endpoint(endpoint_ready.clone()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut manifest: JsonValue =
+        serde_json::from_slice(&std::fs::read(source.join("app.json")).unwrap()).unwrap();
+    manifest["slug"] = json!("development-example");
+    manifest["runtime"] = json!({"environment":"node","cwd":"not-built","command":["node","main.js"],"port":3000,"readiness":{"path":"/"}});
+    manifest["ui"] = json!({"path":"/"});
+    manifest.as_object_mut().unwrap().remove("skills");
+    std::fs::write(root.join("app.json"), manifest.to_string()).unwrap();
+    std::fs::copy(source.join("icon.png"), root.join("icon.png")).unwrap();
+    processor.set_gateway_listen_addr("127.0.0.1:17878".parse().unwrap());
+    let add = json!({"directory":root,"url":url});
+    let result = call(tools, "apps_dev_add", "dev-add", add.clone()).await;
+    let id = result["app_id"].as_str().expect("Dev registration");
+    let retry = invoke_cli(processor, turn, "dev-retry", "apps_dev_add", add)
+        .await
+        .unwrap();
+    assert_cli_matches(retry.structured_content.unwrap(), &result);
+    let args = json!({"app_id":id});
+    let list = call(tools, "apps_dev_list", "dev-list", json!({})).await;
+    assert_eq!(list["apps"][0]["app_id"], id);
+    let status = call(tools, "apps_dev_status", "dev-status", args.clone()).await;
+    assert_eq!(status["ready"], false);
+    assert_eq!(status["process"]["managed"], false);
+    assert!(!status.to_string().contains("credential"));
+    endpoint_ready.store(true, Ordering::Release);
+    let status = call(tools, "apps_dev_status", "dev-ready", args.clone()).await;
+    assert_eq!(status["ready"], true);
+    let conflict = call(
+        tools,
+        "apps_dev_start",
+        "busy",
+        json!({"app_id":id,"program":"server","request_id":"attempt"}),
+    )
+    .await;
+    assert_eq!(conflict["code"], "apps.dev_port_in_use");
+    let stop = call(
+        tools,
+        "apps_dev_stop",
+        "external",
+        json!({"app_id":id,"run_id":"external"}),
+    )
+    .await;
+    assert_eq!(stop["code"], "apps.dev_not_managed");
+    let open = call(tools, "apps_dev_open", "open-dev", args.clone()).await;
+    assert!(
+        open["message_action"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(":{id}]]"))
+    );
+    let claimed = call(
+        tools,
+        "apps_dev_add",
+        "dev-other",
+        json!({"directory":source.canonicalize().unwrap(),"url":url}),
+    )
+    .await;
+    assert_eq!(claimed["code"], "apps.dev_port_in_use");
+    let remove = call(tools, "apps_dev_remove", "remove-dev", args).await;
+    assert_eq!(remove["removed"], true);
+    assert!(root.join("app.json").is_file());
+    assert!(reqwest::get(&url).await.unwrap().status().is_success());
+    #[cfg(unix)]
+    {
+        let projects = call(tools, "apps_projects_list", "dev-projects", json!({})).await;
+        let project = &projects["projects"][0]["project_id"];
+        let draft = call(
+            tools,
+            "apps_project_open",
+            "dev-draft",
+            json!({"project_id":project,"local":true,"request_id":"dev-source"}),
+        )
+        .await;
+        let folder = std::path::Path::new(draft["gateway_directory"].as_str().unwrap());
+        for file in ["icon.png", "app.json"] {
+            std::fs::copy(root.join(file), folder.join(file)).unwrap();
+        }
+        let linked = call(
+            tools,
+            "apps_dev_add",
+            "dev-linked",
+            json!({"project_id":project,"copy_id":draft["copy_id"],"url":url}),
+        )
+        .await;
+        assert_eq!(linked["project_id"], *project);
+        assert_eq!(linked["copy_id"], draft["copy_id"]);
+        assert!(linked.get("directory").is_none());
+        let discard = json!({"project_id":project,"copy_id":draft["copy_id"],"generation":draft["generation"],"discard":true});
+        let blocked = invoke_cli(
+            processor,
+            turn,
+            "dev-protected",
+            "apps_project_close",
+            discard.clone(),
+        )
+        .await;
+        assert!(blocked.is_err() || blocked.unwrap().is_error);
+        let unlinked = call(
+            tools,
+            "apps_dev_remove",
+            "dev-unlink",
+            json!({"app_id":linked["app_id"]}),
+        )
+        .await;
+        assert_eq!(unlinked["removed"], true);
+        assert!(folder.join("app.json").is_file());
+        let closed = call(tools, "apps_project_close", "dev-cleanup", discard).await;
+        assert_eq!(closed["state"], "discarded");
+    }
+    server.abort();
+}
+
 async fn exercise_delivery(
     processor: &Arc<MessageProcessor>,
     turn: &str,
@@ -1576,6 +1699,7 @@ async fn exercise_delivery(
     )
     .unwrap();
     std::fs::write(source.join("app.json"),json!({"slug":"contacts","name":"Contacts","version":"1.0.0","shortDescription":"Manage contacts","developer":{"name":"Author"},"icon":{"light":"icon.png","dark":"icon.png"},"skills":"skills"}).to_string()).unwrap();
+    Box::pin(exercise_dev_registration(processor, turn, tools, &source)).await;
     let bytes = build_test_directory_archive(&source);
     let secret = "a".repeat(64);
     let start = json!({"request_id":"release","sha256":hex::encode(Sha256::digest(&bytes)),"compressed_size_bytes":bytes.len(),"proof_sha256":hex::encode(Sha256::digest(secret.as_bytes()))});

@@ -5427,6 +5427,7 @@ impl MessageProcessor {
         // Apply the same workspace disclosure gate before advertising reads
         // and when executing them, including resumed collaborative turns.
         let mut apps_manage = false;
+        let mut dev_local = false;
         let apps_selected = if apps_selected {
             let (workspace, principal) = match authority {
                 TurnExecutionAuthority::Fresh(admission) => (
@@ -5441,6 +5442,14 @@ impl MessageProcessor {
                     revalidation.initiating_principal(&self.crud_store).await?,
                 ),
             };
+            dev_local = principal.kind == pioneer_protocol::PrincipalKind::Superuser
+                && permission.mode == pioneer_protocol::TurnPermissionMode::FullAccess
+                && ["read_file", "apply_patch", "exec_command"]
+                    .iter()
+                    .all(|op| {
+                        pioneer_tools::policy_denies_tool_name(&permission.effective_policy, op)
+                            .is_none()
+                    });
             apps_manage = self
                 .admit_app_management(&principal, workspace)
                 .await
@@ -5469,6 +5478,9 @@ impl MessageProcessor {
                 .into_iter()
                 .map(move |spec| (family, spec))
         }) {
+            if spec.spec.name.starts_with("apps_dev_") && !(dev_local && apps_manage) {
+                continue;
+            }
             if !apps_manage
                 && matches!(
                     spec.spec.name.as_str(),

@@ -114,6 +114,7 @@ pub enum GatewayNotification {
     SkillsChanged(SkillsChangedNotification),
     PluginsChanged(crate::PluginsChangedNotification),
     AppsChanged(crate::AppsChangedNotification),
+    AppsDevOpenRequested(crate::app_development::OpenRequested),
     SkillsUploadChunkAck(SkillsUploadChunkAckNotification),
     McpOAuthChanged(crate::McpOAuthNotification),
     McpChanged(McpChangedNotification),
@@ -471,6 +472,9 @@ impl GatewayNotification {
                     .ok()
                     .map(Self::ContextCompressed)
             }
+            crate::constants::methods::APPS_DEV_OPEN_REQUESTED => serde_json::from_value(params)
+                .ok()
+                .map(Self::AppsDevOpenRequested),
             crate::constants::methods::APPS_CHANGED => {
                 serde_json::from_value::<crate::AppsChangedNotification>(params)
                     .ok()
