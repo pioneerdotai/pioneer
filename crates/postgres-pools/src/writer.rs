@@ -309,6 +309,7 @@ struct PostgresWritePermit {
     // Nested transactions clone this lease so dropping the root wrapper
     // cannot expose the physical writer while a savepoint is still alive.
     _reservation: Arc<Reservation>,
+    _snapshot: Option<Arc<crate::physical::Snapshot>>,
 }
 
 impl PostgresWritePermit {
@@ -316,6 +317,7 @@ impl PostgresWritePermit {
         reservation.start();
         Self {
             _reservation: Arc::new(reservation),
+            _snapshot: None,
         }
     }
 
@@ -583,6 +585,7 @@ impl AdmissionInner {
 /// a classed reservation.
 #[derive(Clone)]
 pub struct PostgresWriteExecutor {
+    pub(crate) snapshots: Arc<crate::physical::Snapshots>,
     connection: DatabaseConnection,
     admission: Arc<AdmissionInner>,
     work_signals: Arc<Mutex<std::collections::BTreeMap<&'static str, crate::WorkSignal>>>,
@@ -630,6 +633,7 @@ impl PostgresWriteExecutor {
         };
         Self {
             connection,
+            snapshots: Default::default(),
             work_signals: Default::default(),
             settlement: Default::default(),
             admission: Arc::new(AdmissionInner {
@@ -1107,25 +1111,19 @@ impl TransactionTrait for PostgresWriteConnection {
         isolation_level: Option<IsolationLevel>,
         access_mode: Option<AccessMode>,
     ) -> Result<Self::Transaction, DbErr> {
-        let permit = self.executor.acquire(self.class).await;
-        let _db_execute = RequestStageGuard::db_execute();
-        let effective_class = permit.class();
-        let transaction = observe_control(
-            self.executor
-                .connection
-                .begin_with_config(isolation_level, access_mode),
-            "begin",
-        )
-        .in_pool(writer_pool_context(effective_class))
-        .await?;
-        Ok(PostgresTransaction::root(transaction, permit))
+        self.begin_with_options(TransactionOptions {
+            isolation_level,
+            access_mode,
+            ..Default::default()
+        })
+        .await
     }
 
     async fn begin_with_options(
         &self,
         options: TransactionOptions,
     ) -> Result<Self::Transaction, DbErr> {
-        let permit = self.executor.acquire(self.class).await;
+        let mut permit = self.executor.acquire(self.class).await;
         let _db_execute = RequestStageGuard::db_execute();
         let effective_class = permit.class();
         let transaction = observe_control(
@@ -1134,6 +1132,20 @@ impl TransactionTrait for PostgresWriteConnection {
         )
         .in_pool(writer_pool_context(effective_class))
         .await?;
+        if matches!(
+            options.isolation_level,
+            Some(IsolationLevel::RepeatableRead | IsolationLevel::Serializable)
+        ) {
+            // Savepoints clone the permit, keeping the snapshot registered
+            // even if the outer transaction wrapper is dropped first.
+            let snapshot = self
+                .executor
+                .snapshots
+                .register(&transaction)
+                .in_pool(writer_pool_context(effective_class))
+                .await?;
+            permit._snapshot = Some(Arc::new(snapshot));
+        }
         Ok(PostgresTransaction::root(transaction, permit))
     }
 

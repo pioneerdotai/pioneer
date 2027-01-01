@@ -1,5 +1,5 @@
 //! Administrative operations on Gateway's private postmaster. No application
-//! SQL is admitted here. SeaORM has no pgstatindex or concurrent REINDEX API,
+//! SQL is admitted here. SeaORM has no pgstatindex, REPACK or concurrent REINDEX API,
 //! and the advisory lock and autocommit DDL must use the same physical session.
 use crate::PostgresDatabase;
 use anyhow::{Result, ensure};
@@ -12,8 +12,11 @@ use tokio_util::sync::CancellationToken;
 
 mod command;
 mod repack;
+mod snapshots;
 use command::LongCommand;
 pub use repack::Table;
+pub use repack::protect_operator;
+pub(crate) use snapshots::{Snapshot, Snapshots};
 
 const MIN_GAIN: i64 = 1024 * 1024;
 const CATALOG: &str = include_str!("catalog.sql");
@@ -75,7 +78,7 @@ pub enum Outcome {
 }
 
 impl PhysicalMaintenance {
-    /// Only constructed from BundledPostgres options by Gateway or its offline updater.
+    /// Gateway opens this pool only for its bundled PostgreSQL instance.
     pub async fn open(
         mut options: ConnectOptions,
         control: PostgresDatabase,
@@ -114,6 +117,18 @@ impl PhysicalMaintenance {
     /// disables this pass without changing reader grants or blocking startup.
     pub async fn prepare(&self) -> Result<i64> {
         let mut tx = self.pool.begin().await?;
+        // Recover from a lost reply even if the previous swap succeeded and
+        // no table qualifies anymore. Its session must have released key 1.
+        let snapshots = self.control.snapshots();
+        if snapshots.protecting() {
+            ensure!(
+                sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(1885957998, 1)")
+                    .fetch_one(&mut *tx)
+                    .await?,
+                "previous physical maintenance still active"
+            );
+            snapshots.finish();
+        }
         ensure!(
             sqlx::query_scalar::<_, bool>(
                 "SELECT current_setting('temp_tablespaces') = '' AND NOT pg_is_in_recovery()

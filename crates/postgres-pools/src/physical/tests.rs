@@ -278,7 +278,7 @@ fn admission_uses_absolute_bytes_even_for_large_indexes_and_empty_trees() {
 }
 
 #[tokio::test]
-async fn offline_repack_includes_toast_revalidates_and_keeps_constraints() -> Result<()> {
+async fn concurrent_repack_includes_toast_revalidates_and_keeps_constraints() -> Result<()> {
     with_empty_database(async |db| {
         let connection = db.connection();
         connection
@@ -288,6 +288,9 @@ async fn offline_repack_includes_toast_revalidates_and_keeps_constraints() -> Re
                INSERT INTO "odd ; table" SELECT n,repeat('a',5000) FROM generate_series(1,2000) n;
                DELETE FROM "odd ; table" WHERE id % 10 <> 0"#,
             )
+            .await?;
+        connection
+            .execute_unprepared("CREATE TABLE no_identity (id int)")
             .await?;
         let pool = open(db).await?;
         pool.prepare().await?;
@@ -321,6 +324,169 @@ async fn offline_repack_includes_toast_revalidates_and_keeps_constraints() -> Re
                 .await
                 .is_err()
         );
+        pool.close().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn snapshots_and_live_operators_defer_repack_without_blocking_application_writes()
+-> Result<()> {
+    use sea_orm::{IsolationLevel, TransactionTrait};
+
+    with_empty_database(async |db| {
+        sparse(db).await?;
+        let app = PostgresDatabase::new(db.connect_read_only().await?, db.connect().await?);
+        let pool = PhysicalMaintenance::open(
+            ConnectOptions::new(db.url().to_string()),
+            app.clone(),
+            CancellationToken::new(),
+        )
+        .await?;
+        pool.prepare().await?;
+        let tables = pool.tables(0, 0).await?;
+        assert_eq!(tables.len(), 1); // refs has no replica identity
+        let table = &tables[0];
+        let read = app.maintenance().begin_read().await?;
+        assert!(matches!(
+            pool.repack(table, u64::MAX).await?,
+            Outcome::Deferred("active_snapshot")
+        ));
+        read.commit().await?;
+        let write = app
+            .begin_with_config(Some(IsolationLevel::Serializable), None)
+            .await?;
+        assert!(matches!(
+            pool.repack(table, u64::MAX).await?,
+            Outcome::Deferred("active_snapshot")
+        ));
+        write.rollback().await?;
+
+        let operator = db.connect_with_options(protect_operator).await?;
+        operator.ping().await?;
+        assert!(matches!(
+            pool.repack(table, u64::MAX).await?,
+            Outcome::Deferred("maintenance_busy")
+        ));
+        operator.close().await?;
+
+        // A different session can still delay the final swap. The lock
+        // timeout must leave the old file and its constraints usable.
+        let observer = db.connection().get_postgres_connection_pool();
+        let mut blocker = observer.begin().await?;
+        sqlx::query("LOCK TABLE items IN ACCESS SHARE MODE")
+            .execute(&mut *blocker)
+            .await?;
+        assert!(matches!(
+            pool.repack(table, u64::MAX).await?,
+            Outcome::Deferred("lock_timeout")
+        ));
+        assert!(!app.snapshots().protecting());
+        app.execute_unprepared("INSERT INTO items VALUES (1, 'retained')")
+            .await?;
+        blocker.rollback().await?;
+        assert!(matches!(
+            pool.repack(table, u64::MAX).await?,
+            Outcome::Rebuilt { .. }
+        ));
+        let retained: bool = sqlx::query_scalar("SELECT label='retained' FROM items WHERE id=1")
+            .fetch_one(observer)
+            .await?;
+        assert!(retained);
+        pool.close().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn new_fixed_snapshots_lock_the_target_before_the_first_query() -> Result<()> {
+    use sea_orm::{DbBackend, IsolationLevel, Statement, TransactionOptions, TransactionTrait};
+
+    with_empty_database(async |db| {
+        db.connection()
+            .execute_unprepared(
+                "CREATE TABLE items (id int PRIMARY KEY); CREATE TABLE unrelated (id int)",
+            )
+            .await?;
+        let app = PostgresDatabase::new(db.connect_read_only().await?, db.connect().await?);
+        let snapshots = app.snapshots();
+        assert!(snapshots.try_start("public.items"));
+        let reader = app.begin_read().await?;
+        let writer = app
+            .maintenance()
+            .begin_with_options(TransactionOptions {
+                isolation_level: Some(IsolationLevel::Serializable),
+                ..Default::default()
+            })
+            .await?;
+        let unrelated = Statement::from_string(DbBackend::Postgres, "SELECT id FROM unrelated");
+        reader.query_all_raw(unrelated.clone()).await?;
+        writer.query_all_raw(unrelated).await?;
+        let observer = db.connection().get_postgres_connection_pool();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE database=(SELECT oid FROM pg_database
+              WHERE datname=current_database()) AND relation='items'::regclass
+              AND mode='AccessShareLock' AND granted",
+        )
+        .fetch_one(observer)
+        .await?;
+        assert_eq!(count, 2);
+        app.execute_unprepared("INSERT INTO items VALUES (1)")
+            .await?;
+        writer.rollback().await?;
+        drop(reader);
+        snapshots.finish();
+        assert!(snapshots.try_start("public.items"));
+        snapshots.finish();
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cancelled_reader_releases_registration_and_unknown_swap_stays_protected() -> Result<()> {
+    with_empty_database(async |db| {
+        let observer = db.connection().get_postgres_connection_pool();
+        db.connection()
+            .execute_unprepared("CREATE TABLE items(id int PRIMARY KEY)")
+            .await?;
+        let pool = open(db).await?;
+        let snapshots = pool.control.snapshots();
+        let mut owner = observer.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(1885957998, 1)")
+            .execute(&mut *owner)
+            .await?;
+        sqlx::query("LOCK TABLE items IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *owner)
+            .await?;
+        assert!(snapshots.try_start("public.items"));
+        {
+            let read = pool.control.begin_read();
+            tokio::pin!(read);
+            let waiting = async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE database=(SELECT oid FROM pg_database
+                        WHERE datname=current_database()) AND relation='items'::regclass
+                        AND mode='AccessShareLock' AND NOT granted)"
+                ).fetch_one(observer).await? {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, sqlx::Error>(())
+            };
+            tokio::select! {
+                _ = &mut read => panic!("reader bypassed swap"),
+                result = tokio::time::timeout(Duration::from_secs(5), waiting) => result??,
+            }
+        }
+        assert!(pool.prepare().await.is_err());
+        assert!(snapshots.protecting());
+        owner.rollback().await?;
+        pool.prepare().await?;
+        assert!(!snapshots.protecting());
+        assert!(snapshots.try_start("public.items"));
+        snapshots.finish();
         pool.close().await;
         Ok(())
     })

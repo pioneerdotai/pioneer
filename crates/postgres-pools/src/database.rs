@@ -193,7 +193,11 @@ impl PostgresReadPool {
         }
     }
 
-    async fn begin(&self, class: PostgresReadClass) -> Result<PostgresReadTransaction, DbErr> {
+    async fn begin(
+        &self,
+        class: PostgresReadClass,
+        snapshots: &Arc<crate::physical::Snapshots>,
+    ) -> Result<PostgresReadTransaction, DbErr> {
         let mut operation = PostgresReadOperation::start(self.observer.clone(), class);
         let result = async {
             let permit = self.acquire(class).await?;
@@ -206,12 +210,17 @@ impl PostgresReadPool {
             )
             .in_pool(reader_pool_context(class))
             .await?;
-            Ok((transaction, permit))
+            let snapshot = snapshots
+                .register(&transaction)
+                .in_pool(reader_pool_context(class))
+                .await?;
+            Ok((transaction, permit, snapshot))
         }
         .await;
         match result {
-            Ok((transaction, permit)) => Ok(PostgresReadTransaction::new(
+            Ok((transaction, permit, snapshot)) => Ok(PostgresReadTransaction::new(
                 transaction,
+                snapshot,
                 permit,
                 operation,
                 class,
@@ -231,6 +240,7 @@ impl PostgresReadPool {
 /// commit, rollback, or drop.
 pub struct PostgresReadTransaction {
     inner: Option<DatabaseTransaction>,
+    _snapshot: crate::physical::Snapshot,
     _maintenance_permit: Option<PostgresMaintenanceReadPermit>,
     operation: Option<PostgresReadOperation>,
     class: PostgresReadClass,
@@ -245,12 +255,14 @@ impl std::fmt::Debug for PostgresReadTransaction {
 impl PostgresReadTransaction {
     fn new(
         inner: DatabaseTransaction,
+        snapshot: crate::physical::Snapshot,
         maintenance_permit: Option<PostgresMaintenanceReadPermit>,
         operation: PostgresReadOperation,
         class: PostgresReadClass,
     ) -> Self {
         Self {
             inner: Some(inner),
+            _snapshot: snapshot,
             _maintenance_permit: maintenance_permit,
             operation: Some(operation),
             class,
@@ -527,7 +539,11 @@ impl PostgresDatabase {
     /// workflows which need transaction-level consistency must use this API;
     /// [`TransactionTrait::begin`] intentionally remains the write boundary.
     pub async fn begin_read(&self) -> Result<PostgresReadTransaction, DbErr> {
-        self.reader.begin(self.read_class).await
+        self.reader.begin(self.read_class, self.snapshots()).await
+    }
+
+    pub(crate) fn snapshots(&self) -> &Arc<crate::physical::Snapshots> {
+        &self.writer.snapshots
     }
 
     fn writer_connection(&self) -> PostgresWriteConnection {

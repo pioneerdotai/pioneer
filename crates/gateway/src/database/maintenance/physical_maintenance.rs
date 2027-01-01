@@ -103,7 +103,7 @@ pub(crate) async fn run(
     stop: CancellationToken,
 ) {
     let Ok(pool) = PhysicalMaintenance::open(options, control, stop.clone()).await else {
-        warn!("index maintenance pool unavailable");
+        warn!("physical maintenance pool unavailable");
         return;
     };
     let mut previous = None;
@@ -137,10 +137,10 @@ pub(crate) async fn run(
         }
         let start = Instant::now();
         // Record a fallback before the first SQL call so short-lived processes
-        // do not repeatedly scan the same indexes on startup.
+        // do not repeatedly scan the same tables and indexes on startup.
         next = Utc::now().timestamp() + RETRY;
         if save(root.clone(), next, generation).await.is_err() {
-            warn!(next, "cannot persist index maintenance deadline");
+            warn!(next, "cannot persist physical maintenance deadline");
             continue;
         }
         let mut stats = Stats::default();
@@ -152,7 +152,7 @@ pub(crate) async fn run(
                 warn!(
                     review = stats.review,
                     errors = stats.errors,
-                    "index maintenance interrupted during shutdown"
+                    "physical maintenance interrupted during shutdown"
                 );
             }
             break;
@@ -163,24 +163,26 @@ pub(crate) async fn run(
         }
         next = Utc::now().timestamp() + stats.delay(failed);
         if save(root.clone(), next, generation).await.is_err() {
-            warn!(next, "cannot persist index maintenance deadline");
+            warn!(next, "cannot persist physical maintenance deadline");
         }
         if failed || stats.review > 0 || stats.errors > 0 || stats.deferred > 0 {
             warn!(
                 failed,
                 review = stats.review,
                 errors = stats.errors,
-                "index maintenance incomplete"
+                "physical maintenance incomplete"
             );
         }
         info!(
+            tables_checked = stats.tables_checked,
+            repacked = stats.repacked,
             checked = stats.checked,
             rebuilt = stats.rebuilt,
             deferred = stats.deferred,
             saved_bytes = stats.saved_bytes,
             elapsed_ms = start.elapsed().as_millis() as u64,
             next,
-            "index maintenance pass finished"
+            "physical maintenance pass finished"
         );
     }
     pool.close().await;
@@ -188,6 +190,8 @@ pub(crate) async fn run(
 
 #[derive(Default)]
 struct Stats {
+    tables_checked: usize,
+    repacked: usize,
     checked: usize,
     rebuilt: usize,
     deferred: usize,
@@ -208,8 +212,11 @@ async fn pass(
         return Ok(());
     }
     let through = pool.prepare().await.inspect_err(|_| {
-        warn!("index maintenance setup failed, check bundled storage and pgstattuple");
+        warn!("physical maintenance setup failed, check bundled storage and pgstattuple");
     })?;
+    // REPACK also replaces the table's indexes. Estimate index savings only
+    // after table maintenance, using the original finite catalog frontier.
+    repack_tables(pool, root, stop, stats, payloads).await?;
     let mut cursor = 0;
     while !stop.is_cancelled() && !payloads.has_changed().unwrap_or(true) {
         let page = pool.page(cursor, through).await?;
@@ -323,7 +330,11 @@ impl Stats {
         let elapsed_ms = start.elapsed().as_millis() as u64;
         match result {
             Ok(Outcome::Rebuilt { before, after }) => {
-                self.rebuilt += 1;
+                if operation == "repack" {
+                    self.repacked += 1;
+                } else {
+                    self.rebuilt += 1;
+                }
                 self.saved_bytes += before - after;
                 info!(
                     operation,
@@ -355,28 +366,25 @@ impl Stats {
     }
 }
 
-pub(crate) async fn repack(
-    options: ConnectOptions,
-    control: PostgresDatabase,
-    root: PathBuf,
+async fn repack_tables(
+    pool: &PhysicalMaintenance,
+    root: &Path,
+    stop: &CancellationToken,
+    stats: &mut Stats,
+    payloads: &watch::Receiver<Option<i64>>,
 ) -> Result<()> {
-    let pool = PhysicalMaintenance::open(options, control, CancellationToken::new()).await?;
-    let result = repack_tables(&pool, &root).await;
-    pool.close().await;
-    result
-}
-
-async fn repack_tables(pool: &PhysicalMaintenance, root: &Path) -> Result<()> {
-    pool.prepare().await?;
-    let mut stats = Stats::default();
+    let interrupted = || stop.is_cancelled() || payloads.has_changed().unwrap_or(true);
     let mut cursor = 0;
     let mut ranked = Vec::new();
-    loop {
+    while !interrupted() {
         let page = pool.tables(cursor, MIN_REPACK).await?;
         if page.is_empty() {
             break;
         }
         for table in page {
+            if interrupted() {
+                return Ok(());
+            }
             cursor = table.oid;
             if !table.clean {
                 stats.review += 1;
@@ -387,6 +395,7 @@ async fn repack_tables(pool: &PhysicalMaintenance, root: &Path) -> Result<()> {
                 );
                 continue;
             }
+            stats.tables_checked += 1;
             let started = Instant::now();
             match pool.table_gain(&table).await {
                 Ok(gain) if gain >= MIN_REPACK => ranked.push((gain, table)),
@@ -403,6 +412,9 @@ async fn repack_tables(pool: &PhysicalMaintenance, root: &Path) -> Result<()> {
     }
     ranked.sort_unstable_by_key(|(gain, _)| std::cmp::Reverse(*gain));
     for (_, table) in ranked {
+        if interrupted() {
+            return Ok(());
+        }
         let free = free_space(root).await.inspect_err(|_| {
             warn!(
                 relation = table.name,
@@ -410,27 +422,13 @@ async fn repack_tables(pool: &PhysicalMaintenance, root: &Path) -> Result<()> {
                 "repack deferred"
             );
         })?;
+        if interrupted() {
+            return Ok(());
+        }
         let start = Instant::now();
         let result = pool.repack(&table, free).await;
-        let first = stats.rebuilt == 0;
         stats.record("repack", &table.name, start, result);
-        if first && stats.rebuilt == 1 {
-            // The offline owner has exclusive access to the schedule.
-            save(root.to_owned(), 0, 0).await?;
-        }
     }
-    info!(
-        rebuilt = stats.rebuilt,
-        deferred = stats.deferred,
-        review = stats.review,
-        errors = stats.errors,
-        saved_bytes = stats.saved_bytes,
-        "offline repack finished"
-    );
-    anyhow::ensure!(
-        stats.errors == 0 && stats.review == 0 && stats.deferred == 0,
-        "offline repack incomplete"
-    );
     Ok(())
 }
 

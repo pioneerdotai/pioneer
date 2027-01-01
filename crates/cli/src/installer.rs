@@ -241,25 +241,6 @@ enum DownloadAttemptFailure {
     Fatal(anyhow::Error),
 }
 
-fn installer_database<T: Send>(
-    operation: impl FnOnce(&pioneer_observability::runtime::ObservedRuntime) -> Result<T> + Send,
-) -> Result<T> {
-    thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                let runtime = pioneer_observability::runtime::ObservedRuntime::new(
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?,
-                    pioneer_observability::runtime::RuntimeRole::CliHelper,
-                );
-                operation(&runtime)
-            })
-            .join()
-            .map_err(|_| anyhow::anyhow!("installer database worker failed"))?
-    })
-}
-
 pub fn run_install(options: InstallOptions) -> Result<InstallReport> {
     let install_started = Instant::now();
     let mut stage_timings = Vec::new();
@@ -405,11 +386,20 @@ pub fn run_install(options: InstallOptions) -> Result<InstallReport> {
                     && candidate.computer_use == Some(cfg!(feature = "computer-use")),
                 "candidate target or release variant mismatch; installation unchanged"
             );
-            let applied = installer_database(|runtime| {
+            let config = config.clone();
+            let applied = thread::spawn(move || {
+                let runtime = pioneer_observability::runtime::ObservedRuntime::new(
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?,
+                    pioneer_observability::runtime::RuntimeRole::CliHelper,
+                );
                 runtime.block_on(pioneer_gateway::inspect_applied_database_migrations(
                     &home, &config,
                 ))
-            })?;
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("schema inspection worker failed"))??;
             let applied = match applied {
                 Some(applied) => applied,
                 None if !existing => Vec::new(),
@@ -624,27 +614,6 @@ pub fn run_install(options: InstallOptions) -> Result<InstallReport> {
         return Err(InstallRecoveryFailure::error(
             error.context("failed to persist install-state"),
             recover(RollbackSafety::BeforeGatewayStart),
-        ));
-    }
-
-    // The old registration is stopped and the installed PostgreSQL runtime
-    // is now in place. Keep this outside the service startup/health budgets.
-    if let Some(home) = runtime_home.as_deref()
-        && observe_install_stage(
-            &mut stage_timings,
-            install_started,
-            "installer.database.repack",
-            || {
-                installer_database(|runtime| {
-                    runtime.block_on(pioneer_gateway::repack_on_update(home, &config))
-                })
-            },
-        )
-        .is_err()
-    {
-        warnings.push(InstallWarning::new(
-            "database_repack_incomplete",
-            "Database compaction did not finish. Continuing the update.",
         ));
     }
 

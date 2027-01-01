@@ -25,7 +25,7 @@ pub(crate) async fn inspect_applied_migration_names(
     with_existing_database(
         runtime_home,
         app_config,
-        OperatorAccess::ReadOnly,
+        OperatorAccess::MigrationHistory,
         async |database, _| {
             pioneer_crud::CrudStore::new(database)
                 .with_maintenance_access()
@@ -261,9 +261,10 @@ pub(crate) fn lock_gateway_database_owner(runtime_home: &Path) -> Result<std::fs
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OperatorAccess {
+    // One standalone READ COMMITTED query. Never wait for a repack on update.
+    MigrationHistory,
     ReadOnly,
     Write,
-    Physical,
 }
 
 pub(crate) async fn with_existing_database<T>(
@@ -271,57 +272,6 @@ pub(crate) async fn with_existing_database<T>(
     app_config: &AppConfig,
     access: OperatorAccess,
     operation: impl AsyncFnOnce(PostgresDatabase, Option<PathBuf>) -> Result<T>,
-) -> Result<Option<T>> {
-    with_operator_database(
-        runtime_home,
-        app_config,
-        access,
-        async |db, directory, _| operation(db, directory).await,
-    )
-    .await
-}
-
-pub(crate) async fn repack_on_update(runtime_home: &Path, config: &AppConfig) -> Result<()> {
-    if !config.gateway.database.index_maintenance {
-        return Ok(());
-    }
-    with_operator_database(
-        runtime_home,
-        config,
-        OperatorAccess::Physical,
-        async |db, _, options| {
-            let Some(options) = options else {
-                return Ok(());
-            };
-            let store = pioneer_crud::CrudStore::new(db.clone()).with_maintenance_access();
-            // The installer runs before migrations, including on upgrades from older schemas.
-            if !store
-                .inspect_applied_migration_names()
-                .await?
-                .iter()
-                .any(|name| name == "m20261227_000029_payload_dictionaries")
-                || store.payload_conversion_pending().await?
-            {
-                tracing::info!("offline repack skipped until payload conversion is complete");
-                return Ok(());
-            }
-            super::maintenance::physical_maintenance::repack(
-                options,
-                db,
-                runtime_home.join("postgres"),
-            )
-            .await
-        },
-    )
-    .await?;
-    Ok(())
-}
-
-async fn with_operator_database<T>(
-    runtime_home: &Path,
-    app_config: &AppConfig,
-    access: OperatorAccess,
-    operation: impl AsyncFnOnce(PostgresDatabase, Option<PathBuf>, Option<ConnectOptions>) -> Result<T>,
 ) -> Result<Option<T>> {
     #[cfg(not(feature = "os"))]
     let mut owned = None;
@@ -331,13 +281,20 @@ async fn with_operator_database<T>(
         let (writer, reader, data_directory, _external_owner) = if let Some((writer, reader)) =
             external_options(runtime_home, app_config, 2)?
         {
-            if access == OperatorAccess::Physical {
-                return Ok(None);
-            }
             let owner = if access == OperatorAccess::Write {
                 Some(lock_gateway_database_owner(runtime_home)?)
             } else {
                 None
+            };
+            // Pioneer OS runs maintenance on its system cluster, which
+            // operator commands reach through the external options path.
+            #[cfg(feature = "os")]
+            let reader = {
+                let mut options = reader;
+                if access == OperatorAccess::ReadOnly {
+                    pioneer_postgres_pools::physical::protect_operator(&mut options);
+                }
+                options
             };
             let (writer, reader) = operator_pools(writer, reader, access).await?;
             (writer, reader, None, owner)
@@ -369,12 +326,19 @@ async fn with_operator_database<T>(
                             operator_pools(writer, reader, access).await?
                         }
                         Err(error)
-                            if access == OperatorAccess::ReadOnly
+                            if access != OperatorAccess::Write
                                 && error
                                     .downcast_ref::<pioneer_postgres::ClusterBusy>()
                                     .is_some() =>
                         {
-                            let reader = BundledPostgres::running_reader(runtime_home).await?;
+                            let mut options =
+                                BundledPostgres::running_reader_options(runtime_home).await?;
+                            if access == OperatorAccess::ReadOnly {
+                                pioneer_postgres_pools::physical::protect_operator(&mut options);
+                            }
+                            let reader = Database::connect(options).await.map_err(|_| {
+                                anyhow::anyhow!("connect to private PostgreSQL reader")
+                            })?;
                             (reader.clone(), reader)
                         }
                         Err(error) => return Err(error),
@@ -388,11 +352,7 @@ async fn with_operator_database<T>(
             super::read_observer(),
         )
         .maintenance();
-        let physical = owned
-            .as_ref()
-            .filter(|_| access == OperatorAccess::Physical)
-            .map(|pg| pg.connect_options(1));
-        let result = operation(database.clone(), data_directory, physical).await;
+        let result = operation(database.clone(), data_directory).await;
         let closed = database.close().await;
         let result = result?;
         closed.context("close Gateway operator pools")?;
@@ -416,7 +376,7 @@ async fn operator_pools(
     let reader = Database::connect(reader)
         .await
         .map_err(|_| anyhow::anyhow!("open Gateway operator PostgreSQL reader"))?;
-    if access == OperatorAccess::ReadOnly {
+    if access != OperatorAccess::Write {
         return Ok((reader.clone(), reader));
     }
     let writer = Database::connect(writer).await;
@@ -544,17 +504,6 @@ mod tests {
             .unwrap_err();
             assert!(busy.is::<pioneer_postgres::ClusterBusy>());
 
-            // Physical maintenance must not claim or open an external database.
-            config.gateway.database.index_maintenance = true;
-            let result = super::with_operator_database(
-                home.path(),
-                &config,
-                super::OperatorAccess::Physical,
-                async |_, _, _| Ok(()),
-            )
-            .await?;
-            assert!(result.is_none());
-            super::repack_on_update(home.path(), &config).await?;
             assert!(!home.path().join("postgres").exists());
 
             let migrations = super::inspect_applied_migration_names(home.path(), &config)
