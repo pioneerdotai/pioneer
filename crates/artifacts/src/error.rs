@@ -135,6 +135,11 @@ pub enum ArtifactError {
 }
 
 impl ArtifactError {
+    pub(crate) fn storage_issue(&self) -> Option<pioneer_tools::storage::StorageIssue> {
+        let error = std::error::Error::source(self)?.downcast_ref::<std::io::Error>()?;
+        pioneer_tools::storage::StorageIssue::from_io(error)
+    }
+
     pub fn local_path_rejected(
         kind: ArtifactLocalPathRejectionKind,
         message: impl Into<String>,
@@ -176,6 +181,9 @@ impl From<ArtifactCrudError> for ArtifactError {
 
 impl fmt::Display for ArtifactError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(issue) = self.storage_issue() {
+            return f.write_str(issue.message());
+        }
         match self {
             ArtifactError::EmptyWorkspaceId => write!(f, "empty workspace id"),
             ArtifactError::InvalidWorkspaceId { workspace_id } => {

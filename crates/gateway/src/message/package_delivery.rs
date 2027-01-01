@@ -2,6 +2,9 @@
 use super::*;
 pub(super) use pioneer_skills::remove_owned_package_tree;
 
+#[cfg(feature = "os")]
+pub(super) mod storage;
+
 #[derive(Clone)]
 pub(crate) struct PackageDeliveryContext {
     pub upload_root: PathBuf,

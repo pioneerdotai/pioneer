@@ -29,6 +29,7 @@ mod runtime;
 mod sandbox_backend;
 mod shell_format;
 mod spec;
+pub mod storage;
 mod tool_index;
 mod visibility;
 mod web;

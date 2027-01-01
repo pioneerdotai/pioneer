@@ -227,6 +227,11 @@ impl MessageProcessor {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
+                #[cfg(feature = "os")]
+                if let Some(response) = super::source::app_skill_capacity_error(&request_id, &error)
+                {
+                    return Err(response);
+                }
                 let mapped = map_lifecycle_error(&error, methods::SKILLS_INSTALL);
                 let (message, details) =
                     lifecycle_error_payload(&error, &mapped, None, &context.validation_policy);
@@ -279,7 +284,7 @@ impl MessageProcessor {
                 )
                 .await
             {
-                if materialized.is_app_member()
+                if (materialized.is_app_member() || cfg!(feature = "os"))
                     && let Some(response) =
                         super::source::app_skill_capacity_error(&request_id, &error)
                 {
@@ -354,7 +359,7 @@ impl MessageProcessor {
             let install_result = match committed {
                 Ok(result) => result,
                 Err(error) => {
-                    if materialized.is_app_member()
+                    if (materialized.is_app_member() || cfg!(feature = "os"))
                         && let Some(response) =
                             super::source::app_skill_capacity_error(&request_id, &error)
                     {
