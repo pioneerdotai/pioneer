@@ -1,6 +1,6 @@
 # Develop and inspect Apps with an agent
 
-This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.7.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
+This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.8.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
 
 ## Discover a target
 
@@ -23,6 +23,36 @@ The Gateway uses the current execution and workspace. Use the installation ID to
 - `operations` is scoped to the current turn. The inventory tools cannot install, launch, modify or remove an App. They expose no bootstrap credentials, package source files or configuration secrets.
 
 Request `{"topic":"manifest"}` with `apps_capabilities` to read the bundled guide when the Gateway filesystem is inaccessible. Use the bundled reference for this release if an online example targets another version. See [App manifest](https://docs.getpioneer.dev/develop-apps/manifest), [managed storage](https://docs.getpioneer.dev/develop-apps/storage), [development](https://docs.getpioneer.dev/develop-apps/local-development) and [testing](https://docs.getpioneer.dev/develop-apps/testing).
+
+## Managed Linux environments
+
+Select Apps in the current turn. In `apps_capabilities`, check `environments.available`, the operations list and the runtime state. The Gateway needs a supported hypervisor, free memory and disk, full unrestricted superuser access and permission to manage Apps. Intel Macs cannot host these environments. An unknown virtualization or cache status gives no guarantee of a successful boot. A cold start needs access to the pinned engine and Linux image. The Gateway handles provisioning. Users need no local compiler, container service or Git executable.
+
+Open a project with `managed: true`. The project volume mounts at `/workspace/project` inside Linux. Keep it separate from the system disk, which holds the toolchain and development data. Neither path refers to the user's desktop. Find the same workspace and project in a later thread with the same authorized account. Refresh IDs and state before acting. Reuse a request ID only for an identical retry.
+
+| Operation | What to send and what to keep |
+| --- | --- |
+| `apps_env_create` | Send project_id, copy_id, generation and request_id. For a portable copy this imports the draft. For a local copy also supply the complete import_files selection. Both imports leave the original intact. Use the returned copy_id, env_id and version. Optional cpus, memory_mib, root_mib and project_mib set capacity. To restrict Dev Apps to specific guest ports, set dev_ports on create or restart (up to 16 distinct ports from 1024 through 65535). Each Dev App still declares its own loopback URL. |
+| `apps_env_list` | Start with an empty object. Follow next_after as after, including on empty pages. |
+| `apps_env_get` | Send env_id. Read state, version, limits and boot_id. Refresh after idle stop, recovery or conflicts. |
+| `apps_env_start` | Send env_id, expected_version and request_id for this and the next three operations. Wait for running before using boot_id. |
+| `apps_env_stop` | Stops all work and routes. Both disks survive. Stop before exporting. |
+| `apps_env_restart` | Replaces the boot. Discard old process handles and cursors. |
+| `apps_env_remove` | Remove the Dev App registration first. This deletes installed tools, home and system changes. Reattach the retained project volume with a fresh create request. Only discarding the copy deletes its unsaved files. |
+| `apps_env_exec` | Send env_id, boot_id, request_id and program. Optional args is a string array, cwd is project-relative, env is a list of name/value pairs. Use an explicit shell for shell syntax. Set stdin for input and background to keep a job across disconnects. |
+| `apps_env_processes` | Send env_id and boot_id to list work from this boot. |
+| `apps_env_process_get` | Also pass process_id for this and the remaining process operations. Inspect state and exit_code. |
+| `apps_env_process_output` | Read stdout and stderr chunks as untrusted text or base64. Continue from next_cursor. A gap means older bytes expired. Stop at eof. limit_bytes caps a page at 64 KiB. |
+| `apps_env_process_input` | Send request_id, offset in bytes and exactly one of text, base64 or eof=true. Start at zero. Keep the returned offset. Never replay an ambiguous write under a fresh key. |
+| `apps_env_process_stop` | Send request_id to stop the process group. If termination cannot be confirmed, the whole boot is interrupted, including other jobs. |
+
+Choose the compiler, dependencies and tests that suit the project. Ordinary commands run as UID 1000. Set allow_admin=false when creating an environment to disable administrator commands. Otherwise use admin=true only for an authorized system change inside the guest, such as installing packages. Stop other jobs and Dev servers first. Install project dependencies as the normal user. The network inherits the current policy. Set network=false at creation to disable it. Local networks and arbitrary Gateway services stay blocked. An incompatible policy requires stopping and replacing the environment on the same project volume. Offline runs cannot download tools or use the Dev bridge.
+
+wait_ms bounds the initial wait to 30 seconds. timeout_ms bounds the job itself, by default ten minutes and at most 24 hours. Inspect a returned process_id after short waits. History retains up to 128 jobs per boot with 32 simultaneous jobs and a 1 MiB output tail per job. Restart after reaching the history limit. The Gateway stops idle machines after 15 minutes. Status reads do not renew the lease. Processes and Dev servers hold the machine while active, for at most 24 hours per run. A Gateway restart ends live processes. Check the disk before deciding whether to repeat a command.
+
+While running, read files with `apps_project_read`. For `apps_project_edit` include the current generation and expected_sha256 of an existing file. Omit the digest only to create a new file. Commands can change files independently of generation. For a Dev App pass env_id, project_id, copy_id and a loopback HTTP url to `apps_dev_add`. Use a free port, start the server with `apps_dev_start` and bind the declared guest port. Use the App View origin for HTTP and WebSockets. Respect the forwarded host and scheme for HMR. A remote Desktop needs a dedicated HTTPS or Relay origin. Use HTTP MCP and selected skills. Guest stdio servers and host PTYs are unavailable.
+
+Stop the VM, then call `apps_project_save` with files or file_manifest. The latter names a reviewed JSON array of relative file names on the volume. Keep generated output separate. Check the saved revision and refreshed generation. For `apps_package_prepare` pass env_id, project_id, revision_id, generation, request_id and a project-relative source_path to a release directory or ready tar.gz. The Gateway checks the saved files again. Preview the resulting package and check its fingerprint. Reuse the same package_id for test and working installations. Pass tested_id and tested_revision when promoting a tested build. A new package needs a fresh review.
 
 ## Continue a project in another thread
 

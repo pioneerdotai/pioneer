@@ -25,6 +25,13 @@ pub(super) fn admit_for_memory(
     registry: &str,
     charges: &[MemoryCharge],
 ) -> Result<SandboxLimits, &'static str> {
+    admit_limits(registry, charges, None)
+}
+pub(super) fn admit_limits(
+    registry: &str,
+    charges: &[MemoryCharge],
+    requested: Option<SandboxLimits>,
+) -> Result<SandboxLimits, &'static str> {
     let mut system = sysinfo::System::new();
     system.refresh_memory();
     let memory = system.total_memory();
@@ -36,10 +43,13 @@ pub(super) fn admit_for_memory(
     let budget = memory.saturating_sub(HOST_MEMORY);
     let cpu_count = std::thread::available_parallelism().map_or(1, |count| count.get());
     // msb_krun_vmm rejects boot geometry above MAX_SUPPORTED_VCPUS.
-    let limits = SandboxLimits {
+    let limits = requested.unwrap_or(SandboxLimits {
         memory_mib: u32::try_from(memory / 4 / MIB).unwrap_or(u32::MAX),
         cpus: cpu_count.clamp(1, 64) as u8,
-    };
+    });
+    if usize::from(limits.cpus) > cpu_count {
+        return Err("apps.cpu_capacity");
+    }
     let used = vm_memory(registry, charges);
     if limits.memory_mib == 0 || used.saturating_add(limits.launch_memory()) > budget {
         return Err("apps.waiting_for_memory");

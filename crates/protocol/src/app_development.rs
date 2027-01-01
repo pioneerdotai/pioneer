@@ -9,6 +9,8 @@ pub struct Add {
     pub project_id: Option<String>,
     pub copy_id: Option<String>,
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_id: Option<String>,
 }
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -33,6 +33,9 @@ pub struct AppsCapabilities {
     pub guide: Option<AppsReferencePage>,
     pub operations: Vec<String>,
     pub managed_runtime: AppsManagedRuntime,
+    /// Gateway Linux development resources, scoped to the authorized operation set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environments: Option<serde_json::Value>,
     pub resources: AppsManagedResources,
     pub host_api: AppsHostApi,
     #[serde(default)]

@@ -3,7 +3,7 @@ name: apps
 slug: apps
 owner: pioneer
 description: "Develop, test, install, update and open Apps. Inspect releases and recover after failed updates. Discover the current Gateway's targets and limits, identify installations, and consult the manifest, SDK, runtime and release contracts."
-version: "1.7.0"
+version: "1.8.0"
 license: Apache-2.0
 compatibility: Pioneer Gateway with the Apps tools. The reference covers the developer contract shipped with this skill.
 user-invocable: true
@@ -32,6 +32,14 @@ Check `projects` in `apps_capabilities` and the [project guide](references/v1/gu
 - Prefer the agent's regular development tools when a local copy is accessible on the same filesystem. Otherwise use portable mode with `apps_project_read` and `apps_project_edit`. A Gateway directory may be inaccessible to a remote agent.
 - Save a complete, reviewed source selection with `apps_project_save`. Keep secrets, application data, dependency caches and generated output out of history. If the head moved, inspect both revisions, reconcile the changes and save against the observed head. Report the project and revision IDs. The Gateway manages Git history on disk. Use `commit_oid` for a saved revision and `tree_oid` to compare file trees. `git_commit` refers to an external source.
 - Keep unfinished work with `apps_project_close` and `discard: false`. Discard only when authorized to delete that draft. `apps_project_detach` disconnects the external reference and preserves the author's files.
+
+## Work in a Gateway Linux environment
+
+Check `apps_capabilities` → `environments` and the [environment guide](references/v1/guides/agent-development.md#managed-linux-environments). Select Apps explicitly in every turn that needs these tools. Find existing work with `apps_env_list` and `apps_env_get`. For a new volume use `apps_project_open` with `managed: true`, then `apps_env_create`. Keep the returned copy ID. Use `apps_env_start`, `apps_env_restart` and `apps_env_stop` with the current version.
+
+Run the project's own commands with `apps_env_exec`. Track work with `apps_env_processes`, `apps_env_process_get`, `apps_env_process_input`, `apps_env_process_output` and `apps_env_process_stop`. Never send secrets in commands or input. Check the exit code and inspect what the command actually produced. A running process alone does not show that a test passed.
+
+Pass the environment ID to `apps_dev_add` for a guest server. Stop writers and the VM before saving reviewed sources or preparing a release. `apps_env_remove` deletes the system disk and installed tools. The project volume survives until you explicitly discard the copy. Confirm destructive intent before either deletion.
 
 ## Run a Dev App
 

@@ -40,6 +40,19 @@ pub const APPS_DOMAIN_TOOL_NAMES: &[&str] = &[
     "apps_dev_logs",
     "apps_dev_open",
     "apps_dev_remove",
+    "apps_env_create",
+    "apps_env_list",
+    "apps_env_get",
+    "apps_env_start",
+    "apps_env_stop",
+    "apps_env_restart",
+    "apps_env_remove",
+    "apps_env_exec",
+    "apps_env_processes",
+    "apps_env_process_get",
+    "apps_env_process_output",
+    "apps_env_process_input",
+    "apps_env_process_stop",
     "apps_test_create",
     "apps_test_list",
     "apps_test_get",
@@ -74,6 +87,14 @@ pub fn apps_mutation(name: &str) -> bool {
             | "apps_dev_restart"
             | "apps_dev_open"
             | "apps_dev_remove"
+            | "apps_env_create"
+            | "apps_env_start"
+            | "apps_env_stop"
+            | "apps_env_restart"
+            | "apps_env_remove"
+            | "apps_env_exec"
+            | "apps_env_process_input"
+            | "apps_env_process_stop"
             | "apps_test_create"
             | "apps_test_update"
             | "apps_test_reset"

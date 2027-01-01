@@ -57,7 +57,7 @@ impl MessageProcessor {
                 upstream.address,
                 upstream.credential,
                 upstream.cancellation,
-                Some(upstream.origin),
+                (!super::dev::read_source(&parent)?.managed()).then_some(upstream.origin),
             ));
         }
         let status = self.app_runtime.status(&scope.app_id).await;
@@ -104,6 +104,7 @@ impl MessageProcessor {
             let parent = find_parent().await?;
             let testing = super::testing::is_test(&parent);
             let development = super::dev::is_dev(&parent);
+            let managed = development && super::dev::read_source(&parent)?.managed();
             let lock = if development {
                 self.app_install_lock(
                     &parent.workspace_id,
@@ -144,7 +145,9 @@ impl MessageProcessor {
             let service = self.view_grant_service().context("apps.view_unavailable")?;
             let principal = context.principal();
             let connection = context.connection_id();
-            let hold = if development {
+            let hold = if managed {
+                Some(std::sync::Arc::new(super::idle::AppActivity::default()).hold())
+            } else if development {
                 None
             } else {
                 // A stopped execution still owns the barrier until the lifecycle
@@ -178,6 +181,7 @@ impl MessageProcessor {
             };
             let execution_id = status.execution_id.filter(|_| status.state == "ready");
             let attempt = match (development, execution_id.as_deref()) {
+                (true, Some(_)) if managed => Some(self.dev_upstream(&parent).await?.cancellation),
                 (false, Some(id)) => self
                     .app_runtime
                     .upstream(&params.app_id, Some(id))
@@ -216,12 +220,12 @@ impl MessageProcessor {
                 .collect();
             let mut grant =
                 AppTrace::linked("gateway.open_view_grant", &trace.correlation(), &links);
-            let dev_url = if development {
+            let dev_url = if development && !managed {
                 Some(super::dev::view_url(&parent)?)
             } else {
                 None
             };
-            let origin = if development {
+            let origin = if development && !managed {
                 None
             } else if params.relay_origin == Some(true) {
                 self.relay_app_view_base_url()
@@ -232,6 +236,7 @@ impl MessageProcessor {
                     .local_origin
                     .and_then(|local| service.app_origins.origin(&parent.id, local))
             };
+            anyhow::ensure!(!managed || origin.is_some(), "apps.view_unavailable");
             let browser = origin.as_ref().map(|origin| AppBrowserView {
                 origin: origin.clone(),
                 entry_path: ui.path.clone(),
@@ -247,7 +252,7 @@ impl MessageProcessor {
                     execution_id: execution_id.clone(),
                 }),
             };
-            let issued = if development {
+            let issued = if development && !managed {
                 service.mint(scope)
             } else {
                 let issued = service.mint_app(

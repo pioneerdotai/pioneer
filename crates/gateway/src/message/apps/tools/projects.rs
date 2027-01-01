@@ -16,11 +16,11 @@ operations! {
     List, "apps_projects_list", "List your workspace projects, including unreleased apps. Follow next_after.";
     Get, "apps_project_get", "Inspect a project's head, source availability, unfinished copies and linked installations. Use next_after_release as after_release for more.";
     Create, "apps_project_create", "Create a managed project or attach an existing Gateway directory or local Git checkout. Reuse request_id only on retries.";
-    Open, "apps_project_open", "Open a separate draft from a revision, import selected external files, or resume by copy_id. Portable by default.";
+    Open, "apps_project_open", "Open a separate draft from a revision, import selected external files, or resume by copy_id. Portable by default. Use managed for an environment volume.";
     History, "apps_project_history", "List immutable source revisions, newest first. Follow next_after.";
-    Read, "apps_project_read", "List files or read a bounded chunk from a portable draft or saved revision.";
-    Edit, "apps_project_edit", "Write or delete one file in a portable draft at its current generation. Use a new request_id per edit.";
-    Save, "apps_project_save", "Save an immutable source revision. Use a new request_id per change. Check head before resolving conflicts. Use preserve_head to save from a released revision without replacing unpublished work.";
+    Read, "apps_project_read", "List files or read a bounded chunk from a portable draft, a running managed copy or a saved revision.";
+    Edit, "apps_project_edit", "Write or delete one file in a portable or running managed draft at its current generation. Include expected_sha256 when replacing a managed file. Use a new request_id per edit.";
+    Save, "apps_project_save", "Save an immutable source revision. For a stopped managed copy pass files or file_manifest. Use a new request_id per change. Check head before resolving conflicts. Use preserve_head to save from a released revision without replacing unpublished work.";
     Close, "apps_project_close", "Keep a draft for later or explicitly discard the working copy and all unsaved files.";
     Detach, "apps_project_detach", "Disconnect an external source. Retain saved history, drafts and the author's files.";
 }
@@ -34,6 +34,9 @@ pub(super) fn capabilities(access: &Access) -> AppProjectCapabilities {
     }
     if has("apps_project_open") && has("apps_project_read") {
         modes.push("portable".into());
+    }
+    if has("apps_env_create") && has("apps_project_open") {
+        modes.push("managed".into());
     }
     if access.local
         && has("apps_project_open")
@@ -70,6 +73,41 @@ pub(super) fn diagnostic(code: &str) -> Option<&'static str> {
         return Some("Remove the Dev App registration before discarding this working copy.");
     }
     Some(match code {
+        "apps.env_admin_disabled" => {
+            "This environment does not allow guest administrator commands."
+        }
+        "apps.env_ports" => {
+            "Choose at most 16 distinct Dev ports in 1024–65535. Change them on restart."
+        }
+        "apps.env_engine" => {
+            "The Gateway could not prepare Microsandbox. Check access to the pinned runtime download and local storage."
+        }
+        "apps.env_image" => {
+            "The pinned Linux image could not be loaded. Check the OCI registry connection and local image cache."
+        }
+        "apps.env_boot" => {
+            "Linux did not start. Check host virtualization, available capacity and the environment state before retrying."
+        }
+        "apps.disk_capacity" => {
+            "Free disk space is insufficient. The project volume has not been discarded."
+        }
+        "apps.disk_capacity_unknown" => "Gateway could not determine available disk space.",
+        "apps.dev_guest_stdio" => {
+            "A managed Dev App can publish HTTP MCP servers only. Guest commands cannot run on Gateway."
+        }
+        "apps.env_exists" => {
+            "A managed environment already owns this copy. Remove the environment before discarding the project disk."
+        }
+        "apps.env_busy" => "Stop the environment before exporting a revision or package.",
+        "apps.env_stopped" => "Start the environment and use its new boot_id.",
+        "apps.env_network_changed" => {
+            "The saved network policy is not usable in this turn. Stop the environment and choose a compatible profile."
+        }
+        "apps.env_input_closed" => "Input is closed or the previous write has an unknown outcome.",
+        "apps.env_process_missing" => "Refresh the process list for this boot.",
+        "apps.cpu_capacity" | "apps.waiting_for_memory_capacity" | "apps.waiting_for_memory" => {
+            "Reduce the requested capacity or stop another VM."
+        }
         "apps.invalid_project" | "apps.invalid_copy" | "apps.invalid_revision" => {
             "Check the project, revision, request key and draft fields."
         }
@@ -189,6 +227,9 @@ impl Session<'_> {
             matches!(c.state.as_str(), "kept" | "open"),
             "apps.copy_unavailable"
         );
+        if c.mode == "managed" {
+            return Ok(true);
+        } // Commands can modify untracked files independently of generation.
         let Some(base) = &c.base_revision_id else {
             return Ok(true);
         };
@@ -385,7 +426,10 @@ impl Session<'_> {
                 "apps.invalid_copy"
             );
             ensure!(
-                a.revision_id.is_none() && a.import_files.is_none() && a.local.is_none(),
+                a.revision_id.is_none()
+                    && a.import_files.is_none()
+                    && a.local.is_none()
+                    && a.managed.is_none(),
                 "apps.invalid_copy"
             );
             return self.copy(&p.id, &copy_id).await;
@@ -402,6 +446,11 @@ impl Session<'_> {
             return Ok(existing);
         }
         let local = a.local.unwrap_or(false);
+        let managed = a.managed.unwrap_or(false);
+        if managed {
+            ensure!(!local, "apps.invalid_copy");
+            self.handler.authorize("apps_env_create").await?;
+        }
         let import = a.import_files.is_some();
         if local || import {
             self.local()?;
@@ -445,7 +494,14 @@ impl Session<'_> {
             id,
             project_id: p.id.clone(),
             base_revision_id: base,
-            mode: if local { "local" } else { "portable" }.into(),
+            mode: if managed {
+                "managed"
+            } else if local {
+                "local"
+            } else {
+                "portable"
+            }
+            .into(),
             state: if local { "preparing" } else { "open" }.into(),
             generation: 0,
             request_hash: hash,
@@ -498,6 +554,18 @@ impl Session<'_> {
         let (tree_oid, mut result) = match (&a.copy_id, &a.revision_id) {
             (Some(key), None) => {
                 let c = self.copy(&a.project_id, key).await?;
+                #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+                if c.mode == "managed" {
+                    return super::environment::read(
+                        self.handler,
+                        &self.access,
+                        &c,
+                        a.path,
+                        a.offset.unwrap_or(0),
+                        draft(&c),
+                    )
+                    .await;
+                }
                 Self::portable(&c)?;
                 (c.tree_oid.clone(), draft(&c))
             }
@@ -569,7 +637,6 @@ impl Session<'_> {
         }
         ensure!(c.generation == a.generation, "apps.copy_changed");
         validate_path(&a.path)?;
-        Self::portable(&c)?;
         let bytes = match (a.text, a.base64, a.delete.unwrap_or(false)) {
             (None, None, true) => None,
             (Some(text), None, false) => Some(text.into_bytes()),
@@ -578,6 +645,24 @@ impl Session<'_> {
             }
             _ => anyhow::bail!("apps.invalid_copy"),
         };
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        if c.mode == "managed" {
+            super::environment::edit(
+                self.handler,
+                &self.access,
+                &c,
+                a.path,
+                bytes,
+                a.expected_sha256,
+                a.executable,
+            )
+            .await?;
+            self.recheck(false).await?;
+            return Ok(draft(
+                &self.repo.edit(&c, hash, c.tree_oid.clone(), now()).await?,
+            ));
+        }
+        Self::portable(&c)?;
         let base = sources::oid(&c.tree_oid)?;
         let tree_oid = self
             .writer()?
@@ -621,9 +706,31 @@ impl Session<'_> {
         let local = c.mode == "local";
         if local {
             self.local()?;
-        } else {
+        } else if c.mode != "managed" {
             Self::portable(&c)?;
         }
+        ensure!(
+            a.file_manifest.is_none() || (c.mode == "managed" && a.files.is_none()),
+            "apps.invalid_copy"
+        );
+        let managed: Option<gix::ObjectId> = if c.mode == "managed" {
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            anyhow::bail!("apps.unavailable");
+            #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+            Some(
+                super::environment::capture(
+                    self.handler,
+                    &self.access,
+                    &c,
+                    self.writer()?,
+                    a.files.clone().unwrap_or_default(),
+                    a.file_manifest.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let parent = if let Some(key) = &expected {
             let rev = self
                 .repo
@@ -642,7 +749,9 @@ impl Session<'_> {
         let (tree_oid, commit_oid, exact) = self
             .writer()?
             .run(move |repo| {
-                let tree_id = if local {
+                let tree_id = if let Some(id) = managed {
+                    id
+                } else if local {
                     let files = a.files.context("apps.selection_required")?;
                     let tree = sources::capture(repo, &path, &files, true)?;
                     sources::write_tree(repo, &tree)?
@@ -716,7 +825,11 @@ impl Session<'_> {
             return Ok(draft(&c));
         }
         self.recheck(local).await?;
-        if a.discard && local && c.state != "discarding" {
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        if c.mode == "managed" {
+            super::environment::before_close(self.handler, &self.access, &c, a.discard).await?;
+        }
+        if a.discard && (local || c.mode == "managed") && c.state != "discarding" {
             let identity = super::super::dev::source_identity(
                 &self.handler.context.workspace_id,
                 &self.root.canonicalize()?.join(&c.id),
@@ -740,11 +853,15 @@ impl Session<'_> {
         }
         if c.state == "discarding" {
             ensure!(a.discard, "apps.copy_changed");
+            #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+            if c.mode == "managed" {
+                super::environment::discard(self.handler, &self.access, &c).await?;
+            }
             let tree = sources::oid(&c.tree_oid)?;
             self.writer()?
                 .run(move |repo| sources::stage(repo, tree))
                 .await?;
-            if local {
+            if local || c.mode == "managed" {
                 let path = self.root.join(&c.id);
                 tokio::task::spawn_blocking(move || sources::discard(&path)).await??;
             }
@@ -837,7 +954,10 @@ pub(super) async fn run(
             )
             .await?
         }
-        Request::Read(a) => s.read(a).await?,
+        Request::Read(a) => {
+            let _reader = project_guard(&a.project_id).await;
+            s.read(a).await?
+        }
         Request::Create(a) => {
             let h = fingerprint(&a)?;
             s.create(a, h).await?

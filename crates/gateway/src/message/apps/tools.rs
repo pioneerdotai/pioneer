@@ -37,6 +37,7 @@ macro_rules! operations {
 
 mod delivery;
 mod development;
+pub(super) mod environment;
 mod testing;
 pub(in crate::message) use delivery::UploadGrant;
 mod projects;
@@ -57,7 +58,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) const SKILL_ID: &str = "ApPs4mQ8xN3bV7kL9sT2w";
-pub(crate) const SKILL_VERSION: &str = "1.7.0";
+pub(crate) const SKILL_VERSION: &str = "1.8.0";
 const PAGE_SIZE: usize = 20;
 
 pub(crate) fn selected(bindings: &[TurnSkillBinding]) -> bool {
@@ -149,7 +150,7 @@ pub(crate) fn specs() -> Vec<ConfiguredToolSpec> {
             ExecutionClass::Shared,
             pioneer_protocol::ToolOutputPolicySnapshot::for_tool_name(name),
         )
-    }).chain(projects::specs()).chain(delivery::specs()).chain(development::specs()).chain(testing::specs()).collect()
+    }).chain(projects::specs()).chain(delivery::specs()).chain(development::specs()).chain(environment::specs()).chain(testing::specs()).collect()
 }
 
 #[derive(Deserialize, Debug)]
@@ -163,6 +164,8 @@ enum Operation {
     Development(development::Request),
     #[serde(skip)]
     Test(testing::Request),
+    #[serde(skip)]
+    Environment(environment::Request),
     #[serde(rename = "apps_capabilities")]
     Capabilities { topic: Option<String> },
     #[serde(rename = "apps_list")]
@@ -200,6 +203,9 @@ impl Operation {
         {
             return delivery::Request::parse(name, arguments).map(Self::Delivery);
         }
+        if name.starts_with("apps_env_") {
+            return environment::Request::parse(name, arguments).map(Self::Environment);
+        }
         if name.starts_with("apps_test_") {
             return testing::Request::parse(name, arguments).map(Self::Test);
         }
@@ -229,6 +235,7 @@ impl Operation {
             Self::Capabilities { .. }
             | Self::Project(_)
             | Self::Delivery(_)
+            | Self::Environment(_)
             | Self::Test(_)
             | Self::Development(_) => None,
             Self::List { after } => after.as_ref(),
@@ -260,7 +267,22 @@ fn retain_permitted_results(operations: &mut Vec<&'static str>) {
         operations.contains(&"apps_dev_start") && operations.contains(&"apps_dev_stop");
     let test_read = operations.contains(&"apps_test_get");
     let test_remove = operations.contains(&"apps_test_remove");
+    let env_read =
+        operations.contains(&"apps_env_get") && operations.contains(&"apps_project_read");
+    let env_write = env_read
+        && operations.contains(&"apps_project_edit")
+        && operations.contains(&"apps_env_stop");
+    let control = env_write
+        && operations.contains(&"apps_env_process_stop")
+        && operations.contains(&"apps_env_process_get");
     operations.retain(|op| match *op {
+        "apps_env_exec" | "apps_env_process_input" => control,
+        "apps_env_get"
+        | "apps_env_list"
+        | "apps_env_process_get"
+        | "apps_env_process_output"
+        | "apps_env_processes" => env_read,
+        op if op.starts_with("apps_env_") => env_write,
         "apps_test_create" => test_read && test_remove,
         "apps_test_update"
         | "apps_test_reset"
@@ -382,7 +404,9 @@ impl MessageProcessor {
             .iter()
             .copied()
             .filter(|name| {
-                !(name.starts_with("apps_dev_") || name.starts_with("apps_test_"))
+                !(name.starts_with("apps_dev_")
+                    || name.starts_with("apps_env_")
+                    || name.starts_with("apps_test_"))
                     || (local_access && manage)
             })
             .filter(|name| {
@@ -489,6 +513,7 @@ impl MessageProcessor {
                     markdown: body.into(),
                 }),
             operations: access.operations.iter().map(|s| (*s).to_owned()).collect(),
+            environments: Some(environment::capabilities(self, access)),
             managed_runtime: AppsManagedRuntime {
                 supported: target.is_some(),
                 installed: if target.is_some() {
@@ -846,6 +871,9 @@ impl AppsHandler {
         let workspace = &self.context.workspace_id;
         let access = self.authorize(name).await?;
         Ok(match request {
+            Operation::Environment(request) => {
+                return Box::pin(environment::run(self, name, access, request)).await;
+            }
             Operation::Test(request) => {
                 return Box::pin(testing::run(self, name, access, request)).await;
             }
@@ -860,6 +888,7 @@ impl AppsHandler {
             }
             Operation::Capabilities { topic } => {
                 let mut caps = processor.apps_capabilities(&access, topic).await;
+
                 if access.operations.contains(&"apps_get")
                     && let Some(selection) = processor
                         .crud_store
@@ -1097,6 +1126,7 @@ mod tests {
                 | "apps_package_discard"
                 | "apps_package_upload_finish" => json!({"package_id":"id"}),
                 _ if name.starts_with("apps_test_") => testing::sample(name),
+                _ if name.starts_with("apps_env_") => environment::sample(name),
                 _ if name.starts_with("apps_dev_") => development::sample(name),
                 _ => projects::sample(name),
             };

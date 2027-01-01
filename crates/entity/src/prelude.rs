@@ -30,6 +30,7 @@ pub use super::agent_work_branch_schedule::Entity as AgentWorkBranchSchedule;
 pub use super::agent_work_queue::Entity as AgentWorkQueue;
 pub use super::agent_work_resource_scope::Entity as AgentWorkResourceScope;
 pub use super::agent_work_scheduler_state::Entity as AgentWorkSchedulerState;
+pub use super::app_environment::Entity as AppEnvironment;
 pub use super::app_installation::Entity as AppInstallation;
 pub use super::app_project::Entity as AppProject;
 pub use super::app_project_copy::Entity as AppProjectCopy;

@@ -39,6 +39,17 @@ impl MessageProcessor {
         } else {
             true
         };
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        if !workspace_active
+            || (signal.affected_principal_id.is_some()
+                && signal.kind != AccessChangeKind::ThreadCreated)
+        {
+            self.cancel_app_environments(
+                signal.workspace_id.as_str(),
+                signal.affected_principal_id.as_ref(),
+            )
+            .await;
+        }
         if !workspace_active {
             for app in self.host_api.revoke_workspace(signal.workspace_id.as_str()) {
                 self.dev_apps.servers.forget(&app).await;

@@ -837,8 +837,7 @@ fn view_publication(
                 }))
         };
         anyhow::ensure!(
-            !bootstrap.development
-                && bootstrap.dev_url.is_none()
+            bootstrap.dev_url.is_none()
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
@@ -853,7 +852,7 @@ fn view_publication(
         let root = format!("{}/", url.origin().ascii_serialization());
         return Ok(AppViewPublication {
             testing: bootstrap.testing,
-            development: false,
+            development: bootstrap.development,
             state: "ready".into(),
             url: Some(origin_url.clone()),
             base_url: Some(pioneer_protocol::AuthSecretString::new(root)),
@@ -962,6 +961,26 @@ mod view_tests {
             execution_id: "dev-execution".into(),
             title: "Example (dev)".into(),
         }
+    }
+
+    #[test]
+    fn guest_dev_uses_the_bound_origin_and_never_an_ambiguous_local_url() {
+        let gateway =
+            crate::gateway::endpoint::GatewayBaseUrl::parse_presentation("https://gateway.example")
+                .unwrap();
+        let mut response = bootstrap();
+        response.origin_url = Some(pioneer_protocol::AuthSecretString::new(format!(
+            "https://app.apps.example{}{}",
+            pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH,
+            "A".repeat(43)
+        )));
+        assert!(view_publication(&gateway, false, Some(false), false, "app", &response).is_err());
+        response.dev_url = None;
+        let p = view_publication(&gateway, false, Some(false), false, "app", &response).unwrap();
+        assert!(p.direct() && p.development);
+        assert!(view_publication(&gateway, false, Some(false), false, "other", &response).is_err());
+        response.origin_url = None;
+        assert!(view_publication(&gateway, false, Some(false), false, "app", &response).is_err());
     }
 
     #[test]

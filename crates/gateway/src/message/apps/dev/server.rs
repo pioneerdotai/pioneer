@@ -62,7 +62,11 @@ impl Output {
 
 // Keep a possible prefix between reads, including reads split in the middle
 // of a credential. Never put raw credentials in the shared scrollback.
-fn redact(pending: &mut Vec<u8>, secrets: &[String], eof: bool) -> Vec<u8> {
+pub(in crate::message::apps) fn redact(
+    pending: &mut Vec<u8>,
+    secrets: &[String],
+    eof: bool,
+) -> Vec<u8> {
     let mut clean = Vec::new();
     let mut at = 0;
     while at < pending.len() {
@@ -107,6 +111,7 @@ async fn capture(
 }
 
 struct Run {
+    guest: Option<(String, String)>,
     id: String,
     request: String,
     digest: String,
@@ -128,9 +133,12 @@ impl Run {
     async fn stop(&mut self) {
         if !self.task.is_finished() {
             self.cancel.cancel();
-            if tokio::time::timeout(Duration::from_secs(5), &mut self.task)
-                .await
-                .is_err()
+            if tokio::time::timeout(
+                Duration::from_secs(if self.guest.is_some() { 12 } else { 5 }),
+                &mut self.task,
+            )
+            .await
+            .is_err()
             {
                 // KillOnDrop and the group/job wrapper still own the child.
                 self.task.abort();
@@ -161,6 +169,7 @@ impl Drop for ExitGuard {
 }
 
 pub(in crate::message::apps) struct Launch<'a> {
+    pub handler: Option<&'a crate::message::apps::tools::AppsHandler>,
     pub source: &'a super::DevSource,
     pub data: &'a Path,
     pub args: &'a Start,
@@ -236,6 +245,20 @@ fn command(root: &Path, a: &Start) -> Result<Command> {
 }
 
 impl Servers {
+    pub(super) async fn guest_credentials(
+        &self,
+        id: &str,
+    ) -> Option<(String, String, String, std::net::SocketAddr)> {
+        let handle = self.handle(id).await?;
+        let run = handle.lock().await;
+        if run.task.is_finished() {
+            None
+        } else {
+            run.guest
+                .clone()
+                .map(|(host, proxy)| (host, proxy, run.id.clone(), run.address))
+        }
+    }
     async fn handle(&self, id: &str) -> Option<Arc<Mutex<Run>>> {
         self.handles.lock().await.get(id).cloned()
     }
@@ -298,6 +321,7 @@ impl Servers {
     pub(in crate::message::apps) async fn launch(&self, input: Launch<'_>) -> Result<Value> {
         let Launch {
             source,
+            handler,
             data,
             args,
             previous,
@@ -309,7 +333,11 @@ impl Servers {
         let id = &args.app_id;
         let addr = source.address()?;
         let digest = hex::encode(Sha256::digest(serde_json::to_vec(&(args, previous))?));
-        let mut cmd = command(&source.project, args)?;
+        let cmd = if source.managed() {
+            None
+        } else {
+            Some(command(&source.project, args)?)
+        };
         let old = self.handle(id).await;
         if let Some(handle) = &old {
             let mut run = handle.lock().await;
@@ -326,26 +354,28 @@ impl Servers {
         } else {
             ensure!(previous.is_none(), "apps.dev_not_managed");
         }
-        let handles = self
-            .handles
-            .lock()
-            .await
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for handle in handles {
-            let run = handle.lock().await;
-            ensure!(
-                run.address != addr || run.task.is_finished(),
-                "apps.dev_port_in_use"
+        if !source.managed() {
+            let handles = self
+                .handles
+                .lock()
+                .await
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            for handle in handles {
+                let run = handle.lock().await;
+                ensure!(
+                    run.address != addr || run.task.is_finished(),
+                    "apps.dev_port_in_use"
+                );
+            }
+            // Never attach ownership to an existing listener.
+            drop(
+                tokio::net::TcpListener::bind(addr)
+                    .await
+                    .context("apps.dev_port_in_use")?,
             );
         }
-        // Never attach ownership to an existing listener.
-        drop(
-            tokio::net::TcpListener::bind(addr)
-                .await
-                .context("apps.dev_port_in_use")?,
-        );
         let secrets = ["host_api", "ui_proxy"]
             .iter()
             .map(|key| {
@@ -356,6 +386,70 @@ impl Servers {
                     .context("apps.dev_credentials_missing")
             })
             .collect::<Result<Vec<_>>>()?;
+        if source.managed() {
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            anyhow::bail!("apps.unavailable");
+            #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+            {
+                admission.await?;
+                let cancel = CancellationToken::new();
+                let output = Shared::default();
+                let out = output.clone();
+                let guard = ExitGuard(Some(on_exit));
+                on_start(&secrets[0]);
+                let run_id = bootstrap["execution_id"]
+                    .as_str()
+                    .context("apps.dev_unavailable")?
+                    .to_owned();
+                let guest = Some((secrets[0].clone(), secrets[1].clone()));
+                let mut pending = [Vec::new(), Vec::new()];
+                let listener =
+                    tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+                let addr = listener.local_addr()?;
+                let task = crate::message::apps::tools::environment::launch_dev(
+                    listener,
+                    handler.context("apps.unavailable")?,
+                    source,
+                    args,
+                    bootstrap,
+                    cancel.clone(),
+                    move |channel, bytes| {
+                        let buf = &mut pending[usize::from(channel == "stderr")];
+                        buf.extend_from_slice(bytes);
+                        let safe = redact(buf, &secrets, bytes.is_empty());
+                        out.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(channel, &safe);
+                    },
+                    {
+                        let out = output.clone();
+                        move |state, code| {
+                            drop(guard);
+                            out.lock().unwrap_or_else(|p| p.into_inner()).exit =
+                                Some((state, code));
+                        }
+                    },
+                )
+                .await?;
+                let run = Run {
+                    guest,
+                    id: run_id,
+                    request: args.request_id.clone(),
+                    digest,
+                    address: addr,
+                    cancel,
+                    task,
+                    output,
+                };
+                let status = run.status();
+                self.handles
+                    .lock()
+                    .await
+                    .insert(id.clone(), Arc::new(Mutex::new(run)));
+                return Ok(status);
+            }
+        }
+        let mut cmd = cmd.context("apps.dev_invalid_command")?;
         let data = PathBuf::from(data);
         let (file, state) = tokio::task::spawn_blocking(move || -> Result<_> {
             let state = data.join("dev-state");
@@ -433,6 +527,7 @@ impl Servers {
                 Some((state, status.ok().and_then(|s| s.code())));
         });
         let run = Run {
+            guest: None,
             id: pioneer_protocol::generate_id(21),
             request: args.request_id.clone(),
             digest,
@@ -521,6 +616,7 @@ mod tests {
         let secret = "a".repeat(64);
         let input = |args, previous| Launch {
             source: &source,
+            handler: None,
             data: data.path(),
             args,
             previous,

@@ -64,6 +64,7 @@ pub use recovery_diagnostic::{
     RecoveryProviderFailure, RecoveryStopReason,
 };
 pub mod app_development;
+pub mod app_environment;
 pub mod app_packages;
 pub mod app_projects;
 pub mod app_testing;

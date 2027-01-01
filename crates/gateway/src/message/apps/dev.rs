@@ -15,12 +15,31 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 mod server;
-pub(super) use server::Launch;
+pub(super) use server::{Launch, redact};
+
+pub(super) fn validate_guest_source(input: &pioneer_apps::PreparedAppSource) -> Result<()> {
+    for component in &input.package.components {
+        if let pioneer_packages::ComponentPlan::Mcp { server, .. } = component {
+            ensure!(
+                server.config().get("command").is_none()
+                    && server
+                        .config()
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .is_some(),
+                "apps.dev_guest_stdio"
+            );
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct DevCopy {
     pub project_id: String,
     pub copy_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_id: Option<String>,
 }
 
 pub(in crate::message) fn is_dev(parent: &pioneer_crud::PackageRecord) -> bool {
@@ -45,6 +64,9 @@ pub(super) fn source_identity(workspace: &str, project: &Path) -> String {
     format!("dev:{}", hex::encode(hash.finalize()))
 }
 impl DevSource {
+    pub(super) fn managed(&self) -> bool {
+        self.copy.as_ref().is_some_and(|c| c.env_id.is_some())
+    }
     pub(in crate::message) fn identity(&self, workspace: &str) -> String {
         source_identity(workspace, &self.project)
     }
@@ -309,6 +331,7 @@ impl MessageProcessor {
                         device: principal.device_id.clone(),
                         session: principal.session_id.clone(),
                     };
+                    if source.managed(){validate_guest_source(&prepared)?;}
                     let identity = source.identity(&workspace);
                     let lock = self.plugin_mutation_lock(&identity).await;
                     let _guard = lock.lock().await;
@@ -338,8 +361,8 @@ impl MessageProcessor {
                             None,
                             Some(DevInstall {
                                 agent: agent.cloned(),
+                                credentials: (issue_credentials && !source.managed()).then(|| self.dev_apps.clone()),
                                 source,
-                                credentials: issue_credentials.then(|| self.dev_apps.clone()),
                             }),
                             None,
                             None,
@@ -518,7 +541,9 @@ impl MessageProcessor {
         {
             return Ok(None);
         }
-        read_source(&parent)?;
+        if read_source(&parent)?.managed() {
+            return Ok(None);
+        }
         if !pioneer_crud::resolve_workspace_authorization_scope(
             &self.crud_store.database_connection(),
             &parent.workspace_id,
@@ -564,24 +589,40 @@ impl MessageProcessor {
             "apps.dev_unavailable"
         );
         let source = read_source(parent)?;
-        let address = source.address()?;
+        let mut address = source.address()?;
         ensure!(
             !self.dev_apps.servers.inactive(&parent.id).await,
             "apps.dev_server_unavailable"
         );
         let origin = url::Url::parse(&source.url)?.origin();
         let data = PathBuf::from(&parent.data_path);
-        let credentials = tokio::task::spawn_blocking(move || {
-            DevCredentials::read(&data.join(DEV_CREDENTIALS_FILE))
-        })
-        .await??
-        .context("apps.dev_credentials_missing")?;
+        let mut execution = parent.id.clone();
+        let credentials = if source.managed() {
+            let (host, proxy, run, endpoint) = self
+                .dev_apps
+                .servers
+                .guest_credentials(&parent.id)
+                .await
+                .context("apps.dev_unavailable")?;
+            execution = run;
+            address = endpoint;
+            DevCredentials {
+                host: AuthSecretString::new(host),
+                proxy: AuthSecretString::new(proxy),
+            }
+        } else {
+            tokio::task::spawn_blocking(move || {
+                DevCredentials::read(&data.join(DEV_CREDENTIALS_FILE))
+            })
+            .await??
+            .context("apps.dev_credentials_missing")?
+        };
         let authority = self
             .host_api
             .admit(credentials.host.expose_secret())
             .filter(|scope| {
                 scope.app_id == parent.id
-                    && scope.execution_id == parent.id
+                    && scope.execution_id == execution
                     && scope.workspace_id == parent.workspace_id
                     && !scope.cancel.is_cancelled()
             })
@@ -616,7 +657,12 @@ impl MessageProcessor {
         source: &DevSource,
         manifest: &pioneer_apps::AppManifest,
     ) -> Result<bool> {
-        let address = source.address()?;
+        let upstream = self.dev_upstream(parent).await.ok();
+        let address = match &upstream {
+            Some(u) => u.address,
+            None if source.managed() => return Ok(false),
+            None => source.address()?,
+        };
         if self.dev_apps.servers.inactive(&parent.id).await {
             return Ok(false);
         }
@@ -643,7 +689,7 @@ impl MessageProcessor {
             self.dev_apps.probe.get_or_init(|| client)
         };
         let mut request = client.get(format!("http://{address}{path}"));
-        if let Ok(upstream) = self.dev_upstream(parent).await {
+        if let Some(upstream) = upstream {
             request = request.header(
                 "pioneer-app-execution-credential",
                 upstream.credential.expose_secret(),
@@ -665,6 +711,9 @@ impl MessageProcessor {
     }
 
     pub(in crate::message) async fn stop_dev_view(&self, app: &str) {
+        if let Some((_, _, run, _)) = self.dev_apps.servers.guest_credentials(app).await {
+            self.host_api.revoke_execution(&run);
+        }
         self.host_api.revoke_execution(app);
         self.invalidate_dev_view(app).await;
     }
@@ -1125,6 +1174,9 @@ impl MessageProcessor {
                     captured.project == source.project,
                     "apps.dev_project_identity_changed"
                 );
+                if source.managed() {
+                    validate_guest_source(&captured)?;
+                }
                 selected = captured
                     .snapshot
                     .entries()

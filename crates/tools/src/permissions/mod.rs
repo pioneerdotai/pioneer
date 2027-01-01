@@ -617,6 +617,14 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
             | "apps_dev_restart"
             | "apps_dev_stop"
             | "apps_dev_remove"
+            | "apps_env_create"
+            | "apps_env_start"
+            | "apps_env_stop"
+            | "apps_env_restart"
+            | "apps_env_remove"
+            | "apps_env_exec"
+            | "apps_env_process_input"
+            | "apps_env_process_stop"
             | "apps_test_create"
             | "apps_test_update"
             | "apps_test_reset"
@@ -1884,6 +1892,14 @@ impl ToolPermissionEvaluator for ProfileToolPermissionEvaluator {
                 | "apps_dev_restart"
                 | "apps_dev_stop"
                 | "apps_dev_remove"
+                | "apps_env_create"
+                | "apps_env_start"
+                | "apps_env_stop"
+                | "apps_env_restart"
+                | "apps_env_remove"
+                | "apps_env_exec"
+                | "apps_env_process_input"
+                | "apps_env_process_stop"
                 | "apps_test_create"
                 | "apps_test_update"
                 | "apps_test_reset"
@@ -2095,6 +2111,14 @@ pub fn policy_denies_tool_name(
             | "apps_dev_restart"
             | "apps_dev_stop"
             | "apps_dev_remove"
+            | "apps_env_create"
+            | "apps_env_start"
+            | "apps_env_stop"
+            | "apps_env_restart"
+            | "apps_env_remove"
+            | "apps_env_exec"
+            | "apps_env_process_input"
+            | "apps_env_process_stop"
             | "apps_test_create"
             | "apps_test_update"
             | "apps_test_reset"
@@ -2116,6 +2140,14 @@ pub fn policy_denies_tool_name(
                 | "apps_dev_restart"
                 | "apps_dev_stop"
                 | "apps_dev_remove"
+                | "apps_env_create"
+                | "apps_env_start"
+                | "apps_env_stop"
+                | "apps_env_restart"
+                | "apps_env_remove"
+                | "apps_env_exec"
+                | "apps_env_process_input"
+                | "apps_env_process_stop"
                 | "apps_test_create"
                 | "apps_test_update"
                 | "apps_test_reset"
@@ -2130,7 +2162,9 @@ pub fn policy_denies_tool_name(
             "tool `{tool_name}` requires App execution permissions"
         ));
     }
-    if (normalized.starts_with("apps_dev_") || normalized.starts_with("apps_test_"))
+    if (normalized.starts_with("apps_dev_")
+        || normalized.starts_with("apps_env_")
+        || normalized.starts_with("apps_test_"))
         && (policy.file_read != pioneer_protocol::PermissionBehavior::Allow
             || policy.allowed_paths_restricted
             || !policy.allowed_paths.is_empty())
@@ -2440,6 +2474,19 @@ mod tests {
             ("apps_dev_logs", PermissionActionKind::Internal),
             ("apps_dev_open", PermissionActionKind::ShellCommand),
             ("apps_dev_remove", PermissionActionKind::FileWrite),
+            ("apps_env_create", PermissionActionKind::FileWrite),
+            ("apps_env_list", PermissionActionKind::Internal),
+            ("apps_env_get", PermissionActionKind::Internal),
+            ("apps_env_start", PermissionActionKind::FileWrite),
+            ("apps_env_stop", PermissionActionKind::FileWrite),
+            ("apps_env_restart", PermissionActionKind::FileWrite),
+            ("apps_env_remove", PermissionActionKind::FileWrite),
+            ("apps_env_exec", PermissionActionKind::FileWrite),
+            ("apps_env_processes", PermissionActionKind::Internal),
+            ("apps_env_process_get", PermissionActionKind::Internal),
+            ("apps_env_process_output", PermissionActionKind::Internal),
+            ("apps_env_process_input", PermissionActionKind::FileWrite),
+            ("apps_env_process_stop", PermissionActionKind::FileWrite),
             ("apps_test_create", PermissionActionKind::FileWrite),
             ("apps_test_list", PermissionActionKind::Internal),
             ("apps_test_get", PermissionActionKind::Internal),
@@ -2531,6 +2578,14 @@ mod tests {
                                 | "apps_dev_restart"
                                 | "apps_dev_stop"
                                 | "apps_dev_remove"
+                                | "apps_env_create"
+                                | "apps_env_start"
+                                | "apps_env_stop"
+                                | "apps_env_restart"
+                                | "apps_env_remove"
+                                | "apps_env_exec"
+                                | "apps_env_process_input"
+                                | "apps_env_process_stop"
                                 | "apps_test_create"
                                 | "apps_test_update"
                                 | "apps_test_reset"
@@ -2562,6 +2617,14 @@ mod tests {
                                 | "apps_dev_restart"
                                 | "apps_dev_stop"
                                 | "apps_dev_remove"
+                                | "apps_env_create"
+                                | "apps_env_start"
+                                | "apps_env_stop"
+                                | "apps_env_restart"
+                                | "apps_env_remove"
+                                | "apps_env_exec"
+                                | "apps_env_process_input"
+                                | "apps_env_process_stop"
                                 | "apps_test_create"
                                 | "apps_test_update"
                                 | "apps_test_reset"

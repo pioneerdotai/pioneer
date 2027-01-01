@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 mod credentials;
 mod guest;
 mod resources;
-mod workflow;
+pub(super) mod workflow;
 
 const ROOT_DISK_MIB: u32 = 1024;
 
@@ -128,10 +128,12 @@ pub(crate) struct AppRuntime {
     worker: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
     launch: Mutex<()>,
     image_prefetch: ImagePrefetch,
-    setup: Mutex<()>,
-    backend: tokio::sync::OnceCell<Arc<microsandbox::LocalContext>>,
+    pub(super) setup: Mutex<()>,
+    pub(super) environments: super::tools::environment::Registry,
+    additional: std::sync::Mutex<BTreeMap<String, u64>>,
+    pub(super) backend: tokio::sync::OnceCell<Arc<microsandbox::LocalContext>>,
     bootstrap_failure: RwLock<Option<String>>,
-    recovered: AtomicBool,
+    pub(super) recovered: AtomicBool,
     workflow_jobs: tokio_util::task::TaskTracker,
     test_jobs: tokio_util::task::TaskTracker,
 }
@@ -585,6 +587,7 @@ impl MessageProcessor {
                 }
             }
             *owner.app_runtime.bootstrap_failure.write().await = None;
+            super::tools::environment::recover(&owner).await;
             owner.app_runtime.recovered.store(true, Ordering::Release);
             owner.app_runtime.changed.send_replace(());
             let database = owner.crud_store.database_connection();
@@ -599,6 +602,12 @@ impl MessageProcessor {
                 if admitted.is_err() {
                     tokio::select! { _ = child.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
                     continue;
+                }
+                let pending_environment = super::tools::environment::orphan_cleanup(&owner)
+                    .await
+                    .is_err();
+                if pending_environment {
+                    tracing::warn!("Pending App environment cleanup");
                 }
                 let through = match owner.crud_store.app_runtime_frontier().await {
                     Ok(frontier) => frontier.unwrap_or_default(),
@@ -706,9 +715,9 @@ impl MessageProcessor {
                 tokio::select! {
                     _ = child.cancelled() => break,
                     _ = changes.changed() => {},
-                    _ = tokio::time::sleep(test_deadline) => {},
+                    _ = tokio::time::sleep(test_deadline.min(Duration::from_secs(60))) => {},
                     // Retry while a VM or resource grant remains unconfirmed.
-                    _ = tokio::time::sleep(Duration::from_secs(10)), if has_pending_stop => {}
+                    _ = tokio::time::sleep(Duration::from_secs(10)), if has_pending_stop || pending_environment => {}
                 }
             }
             // The child token stops new prefetch work. Join any dispatched
@@ -723,6 +732,7 @@ impl MessageProcessor {
             cancel.cancel();
             let _ = task.await;
         }
+        super::tools::environment::shutdown(self).await;
         self.app_runtime.test_jobs.close();
         self.app_runtime.test_jobs.wait().await;
         self.app_runtime.workflow_jobs.close();
@@ -1264,13 +1274,39 @@ impl MessageProcessor {
         parent: &pioneer_crud::PackageRecord,
         backend: &microsandbox::LocalContext,
     ) -> Result<Result<SandboxLimits, &'static str>> {
+        self.check_vm_budget(Some(&parent.id), backend, None).await
+    }
+    pub(in crate::message::apps) async fn reserve_guest(
+        &self,
+        name: &str,
+        memory_mib: u32,
+        cpus: u8,
+    ) -> Result<GuestReservation> {
+        let runtime = &self.app_runtime;
+        let _guard = runtime.launch.lock().await;
+        let backend = runtime.backend.get().context("apps.unavailable")?;
+        let limits = self
+            .check_vm_budget(None, backend, Some(SandboxLimits { memory_mib, cpus }))
+            .await?
+            .map_err(anyhow::Error::msg)?;
+        let mut extra = runtime.additional.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(!extra.contains_key(name), "apps.project_busy");
+        extra.insert(name.into(), limits.launch_memory());
+        Ok(GuestReservation(Arc::downgrade(runtime), name.into()))
+    }
+    async fn check_vm_budget(
+        &self,
+        skip: Option<&String>,
+        backend: &microsandbox::LocalContext,
+        requested: Option<SandboxLimits>,
+    ) -> Result<Result<SandboxLimits, &'static str>> {
         let executions: Vec<_> = self
             .app_runtime
             .executions
             .lock()
             .await
             .iter()
-            .filter(|(id, _)| *id != &parent.id)
+            .filter(|(id, _)| Some(*id) != skip)
             .map(|(_, e)| (e.reservation.clone(), e.sandbox.clone(), e.status.clone()))
             .collect();
         let mut charges = Vec::new();
@@ -1288,7 +1324,19 @@ impl MessageProcessor {
             charges.push(MemoryCharge { bytes, ready });
         }
         let registry = backend.config().metrics_registry_shm_name();
-        super::super::package_delivery::prepare(move || admit_for_memory(&registry, &charges)).await
+        charges.extend(
+            self.app_runtime
+                .additional
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|&bytes| MemoryCharge { bytes, ready: None }),
+        );
+        super::super::package_delivery::prepare(move || match requested {
+            None => admit_for_memory(&registry, &charges),
+            some => super::host_capacity::admit_limits(&registry, &charges, some),
+        })
+        .await
     }
 
     async fn verify_app_package(
@@ -2483,5 +2531,18 @@ mod backend_execution_access_tests {
                 .await
                 .contains_key(&id)
         );
+    }
+}
+
+pub(super) struct GuestReservation(std::sync::Weak<AppRuntime>, String);
+impl Drop for GuestReservation {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.upgrade() {
+            rt.additional
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.1);
+            rt.changed.send_replace(());
+        }
     }
 }

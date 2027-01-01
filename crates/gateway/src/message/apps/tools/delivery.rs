@@ -22,7 +22,7 @@ mod archive;
 mod deferred;
 
 operations! {
-    Prepare, "apps_package_prepare", "Stage a finished App directory or tar.gz from an absolute Gateway path. Requires local_package_prepare. Use a fresh request_id per build. Optional project_id and revision_id must be supplied together.";
+    Prepare, "apps_package_prepare", "Stage a finished App directory or tar.gz. Use an absolute Gateway path for local_package_prepare, or a project-relative source_path with stopped env_id, generation, project_id and revision_id. Use a fresh request_id per build. Optional project_id and revision_id must be supplied together.";
     UploadStart, "apps_package_upload_start", "Start or resume a remote tar.gz. Supply byte length, lowercase SHA-256 and proof_sha256 of a fresh sender secret. Send bytes directly with HTTP PUT. See agent-development. Never send secrets or bytes here.";
     UploadFinish, "apps_package_upload_finish", "Verify the complete upload and freeze the package for preview.";
     Get, "apps_package_get", "Check your package status, accepted byte offset, digest and expiry.";
@@ -241,6 +241,7 @@ pub(super) async fn run(
     request: Request,
 ) -> Result<Value> {
     let session = Session {
+        managed: matches!(&request,Request::Prepare(a) if a.env_id.is_some()),
         handler,
         name,
         access,
@@ -268,6 +269,7 @@ pub(super) async fn run(
 }
 
 struct Session<'a> {
+    managed: bool,
     handler: &'a AppsHandler,
     name: &'a str,
     access: Access,
@@ -285,7 +287,9 @@ impl Session<'_> {
             access.principal.principal_id == self.access.principal.principal_id,
             "apps.unavailable"
         );
-        if self.name == "apps_package_prepare" {
+        if self.name == "apps_package_prepare" && self.managed {
+            self.handler.authorize("apps_env_get").await?;
+        } else if self.name == "apps_package_prepare" {
             ensure!(access.local && self.access.local, "apps.local_unavailable");
         }
         Ok(())
@@ -473,6 +477,33 @@ impl Session<'_> {
             Request::UpdateCancel(a) => return self.control(&a.update_id, None).await,
             Request::UpdateResume(a) => return self.control(&a.update_id, Some(a)).await,
             Request::Prepare(a) => {
+                if let Some(env) = &a.env_id {
+                    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                    bail!("apps.unavailable");
+                    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+                    {
+                        let file = super::environment::package(self.handler, &self.access, &a, env)
+                            .await?;
+                        let hash = delivery::prepare_cancellable(move |token| {
+                            Ok::<_, anyhow::Error>((
+                                sha256_file_cancellable(file.path(), token)?,
+                                file,
+                            ))
+                        })
+                        .await?;
+                        return self
+                            .stage(
+                                &a.request_id,
+                                None,
+                                None,
+                                &a.project_id,
+                                &a.revision_id,
+                                Some((hash.0, hash.1, sources::hash(&serde_json::to_vec(&a)?))),
+                            )
+                            .await;
+                    }
+                }
+                ensure!(a.generation.is_none(), "apps.invalid_copy");
                 ensure!(
                     self.access.local && Path::new(&a.source_path).is_absolute(),
                     "apps.local_unavailable"
@@ -484,6 +515,7 @@ impl Session<'_> {
                         None,
                         &a.project_id,
                         &a.revision_id,
+                        None,
                     )
                     .await;
             }
@@ -497,7 +529,14 @@ impl Session<'_> {
                     "apps.invalid_transfer"
                 );
                 return self
-                    .stage(&a.request_id, None, Some(a), &a.project_id, &a.revision_id)
+                    .stage(
+                        &a.request_id,
+                        None,
+                        Some(a),
+                        &a.project_id,
+                        &a.revision_id,
+                        None,
+                    )
                     .await;
             }
             Request::Update(a) => {
@@ -766,6 +805,7 @@ impl Session<'_> {
         remote: Option<&args::UploadStart>,
         project: &Option<String>,
         revision: &Option<String>,
+        guest: Option<(String, tempfile::NamedTempFile, String)>,
     ) -> Result<Value> {
         ensure!(
             !request.trim().is_empty() && request.len() <= 128,
@@ -801,7 +841,11 @@ impl Session<'_> {
             project_id: project.clone(),
             revision_id: revision.clone(),
             request_hash: sources::hash(&serde_json::to_vec(&(
-                &source,
+                guest
+                    .as_ref()
+                    .map(|v| PathBuf::from(format!("managed:{}:{}", v.0, v.2)))
+                    .as_ref()
+                    .or(source.as_ref()),
                 remote.map(|a| (&a.sha256, a.compressed_size_bytes)),
                 project,
                 revision,
@@ -831,7 +875,26 @@ impl Session<'_> {
                 .changing()
                 .with_keys(&[pioneer_crud::GatewayControlWake::Skills.key()]);
             let (lock, mut cleanup, (size, hash)) = delivery::prepare_cancellable(move |token| {
-                let (cleanup, meta) = archive::stage(&directory, source, expected, token)?;
+                let (cleanup, meta) = if let Some((digest, temp, _)) = guest {
+                    let size = temp.as_file().metadata()?.len();
+                    ensure!(
+                        (1..=pioneer_apps::MAX_UPLOAD_ARCHIVE_BYTES as u64).contains(&size),
+                        "apps.package_limit"
+                    );
+                    let out = archive::stage(&directory, None, Some((size, digest)), token)?;
+                    let mut reader = delivery::preparation_reader(temp.reopen()?, token);
+                    let mut dest = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(directory.join("payload.tar.gz"))?;
+                    ensure!(
+                        std::io::copy(&mut reader, &mut dest)? == size,
+                        "apps.source_changed"
+                    );
+                    dest.sync_all()?;
+                    out
+                } else {
+                    archive::stage(&directory, source, expected, token)?
+                };
                 Ok((lock, cleanup, meta))
             })
             .await?;
@@ -873,6 +936,9 @@ impl Session<'_> {
         };
         active(&row)?;
         let mut response = describe(&row);
+        if self.managed {
+            response["source_binding"] = json!("matched_revision");
+        }
         if let Some(a) = remote
             && row.status == UPLOAD_STATUS_RECEIVING
         {
@@ -924,6 +990,7 @@ impl MessageProcessor {
         };
         let session = Session {
             handler: &handler,
+            managed: false,
             name: START,
             access: handler.authorize(START).await.map_err(|_| denied)?,
         };

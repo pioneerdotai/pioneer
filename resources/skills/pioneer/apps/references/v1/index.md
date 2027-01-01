@@ -1,6 +1,6 @@
 # Apps developer reference v1
 
-This snapshot accompanies Gateway 1.15.0 and the Apps 1.7.0 skill. The reference version labels these files. Do not put it in app.json. Compare the current Gateway version and host constraints from `apps_capabilities` with the project's pinned dependencies. Online guides and examples can track a different release.
+This snapshot accompanies Gateway 1.15.0 and the Apps 1.8.0 skill. The reference version labels these files. Do not put it in app.json. Compare the current Gateway version and host constraints from `apps_capabilities` with the project's pinned dependencies. Online guides and examples can track a different release.
 
 | Question | Bundled contract | Developer guide |
 | --- | --- | --- |
@@ -16,6 +16,7 @@ This snapshot accompanies Gateway 1.15.0 and the Apps 1.7.0 skill. The reference
 The examples illustrate individual APIs. They impose no project structure, language or SDK requirement. Read a topic by filename stem through `apps_capabilities` or open the corresponding file.
 
 - [Develop and inspect Apps with an agent](guides/agent-development.md)
+- [Run commands, save work and package a release inside Linux](guides/agent-development.md#managed-linux-environments)
 - [App manifest](guides/manifest.md)
 - [Native and WebAssembly backends](guides/other-runtimes.md)
 - [Pioneer App SDK](guides/sdk.md)

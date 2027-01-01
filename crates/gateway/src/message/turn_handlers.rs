@@ -5478,7 +5478,9 @@ impl MessageProcessor {
                 .into_iter()
                 .map(move |spec| (family, spec))
         }) {
-            if (spec.spec.name.starts_with("apps_dev_") || spec.spec.name.starts_with("apps_test_"))
+            if (spec.spec.name.starts_with("apps_dev_")
+                || spec.spec.name.starts_with("apps_env_")
+                || spec.spec.name.starts_with("apps_test_"))
                 && !(dev_local && apps_manage)
             {
                 continue;

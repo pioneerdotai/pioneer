@@ -336,7 +336,12 @@ pub(super) fn edit(
 
 // Hash and inspect the file in bounded chunks. Re-read only new blobs, streaming
 // them directly to the object database. A racing edit cannot publish a different ID.
-fn file_oid(repo: &Repository, mut file: fs::File, len: u64, store: bool) -> Result<ObjectId> {
+pub(super) fn file_oid(
+    repo: &Repository,
+    mut file: fs::File,
+    len: u64,
+    store: bool,
+) -> Result<ObjectId> {
     use gix::objs::Write as _;
     let mut hasher = gix::hash::hasher(repo.object_hash());
     hasher.update(&gix::objs::encode::loose_header(Kind::Blob, len));

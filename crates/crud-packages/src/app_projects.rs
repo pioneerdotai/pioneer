@@ -216,7 +216,7 @@ impl AppProjects {
         let parent = self.locked(&tx, &copy.project_id).await?;
         let current = current_copy(&tx, copy).await?;
         ensure!(
-            current.mode == "portable" && current.state == "open",
+            matches!(current.mode.as_str(), "portable" | "managed") && current.state == "open",
             "apps.copy_unavailable"
         );
         touch(&tx, parent, now, None).await?;
@@ -295,7 +295,7 @@ impl AppProjects {
         change.generation = Set(copy.generation + 1);
         change.updated_at = Set(now);
         change.last_edit_hash = Set(None);
-        if copy.mode == "local" {
+        if matches!(copy.mode.as_str(), "local" | "managed") {
             change.tree_oid = Set(revision.tree_oid.clone());
         }
 
@@ -453,6 +453,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn environment_is_owner_scoped_and_versioned() -> Result<()> {
+        pioneer_postgres_test::with_database(async |f| {
+            let db = database(f).await?;
+            let repo = seed(&db).await?;
+            let mut draft = copy("managed-copy");
+            draft.mode = "managed".into();
+            let c = repo.open(&repo.get("p").await?, draft).await?;
+            let row = repo.put_environment(&c, 0, "{}".into()).await?;
+            assert_eq!(
+                repo.environment_page(None, false, false).await?,
+                vec![row.clone()]
+            );
+            for (ws, user) in [("ws", "other"), ("other", "owner")] {
+                let other = AppProjects::new(db.clone(), ws, user);
+                assert!(other.environment(&c.id).await?.is_none());
+                assert!(other.forget_environment(&row).await.is_err());
+                assert!(other.environment_page(None, true, false).await.is_err());
+            }
+            let updated = repo.put_environment(&c, row.version, "{}".into()).await?;
+            assert!(
+                repo.put_environment(&c, row.version, "{}".into())
+                    .await
+                    .is_err()
+            );
+            assert!(repo.forget_environment(&row).await.is_err());
+            repo.forget_environment(&updated).await?;
+            assert!(repo.environment(&c.id).await?.is_none());
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
     async fn restart_retry_and_failed_publication_preserve_sources() -> Result<()> {
         pioneer_postgres_test::with_database(async |f| {
             let db = database(f).await?;
@@ -518,5 +551,126 @@ mod tests {
             Ok(())
         })
         .await
+    }
+}
+
+use pioneer_entity::app_environment as env_row;
+
+// Detach in the same transaction as permanent removal. A suspension or a
+// workspace membership change alone must never discard a user's draft.
+pub async fn detach_removed_owner<C: sea_orm::ConnectionTrait>(db: &C, owner: &str) -> Result<()> {
+    env_row::Entity::update_many()
+        .col_expr(
+            env_row::Column::WorkspaceId,
+            sea_orm::sea_query::Expr::value(None::<String>),
+        )
+        .filter(env_row::Column::PrincipalId.eq(owner))
+        .filter(env_row::Column::WorkspaceId.is_not_null())
+        .exec(db)
+        .await?;
+    Ok(())
+}
+impl AppProjects {
+    fn environments(&self) -> sea_orm::Select<env_row::Entity> {
+        env_row::Entity::find()
+            .filter(env_row::Column::WorkspaceId.eq(&self.workspace))
+            .filter(env_row::Column::PrincipalId.eq(&self.owner))
+    }
+    pub async fn environment(&self, copy: &str) -> Result<Option<env_row::Model>> {
+        Ok(self
+            .environments()
+            .filter(env_row::Column::CopyId.eq(copy))
+            .one(&self.db)
+            .await?)
+    }
+    pub async fn environment_page(
+        &self,
+        after: Option<&str>,
+        recovery: bool,
+        orphans_only: bool,
+    ) -> Result<Vec<env_row::Model>> {
+        let mut q = if recovery {
+            ensure!(
+                self.workspace.is_empty() && self.owner.is_empty(),
+                "apps.unavailable"
+            );
+            let q = env_row::Entity::find();
+            if orphans_only {
+                q.filter(env_row::Column::WorkspaceId.is_null())
+            } else {
+                q
+            }
+        } else {
+            self.environments()
+        };
+        if let Some(k) = after {
+            q = q.filter(env_row::Column::CopyId.gt(k))
+        }
+        Ok(q.order_by_asc(env_row::Column::CopyId)
+            .limit(PAGE)
+            .all(&self.db)
+            .await?)
+    }
+    // All physical work and JSON encoding finish before taking a writer. Recheck
+    // the project, copy state and environment version before publishing the result.
+    pub async fn put_environment(
+        &self,
+        copy: &draft::Model,
+        version: i64,
+        metadata: String,
+    ) -> Result<env_row::Model> {
+        let tx = self.db.begin().await?;
+        self.locked(&tx, &copy.project_id).await?;
+        let current = current_copy(&tx, copy).await?;
+        ensure!(
+            current.mode == "managed" && current.state != "discarded",
+            "apps.copy_unavailable"
+        );
+        let row = if version == 0 {
+            env_row::Model {
+                workspace_id: Some(self.workspace.clone()),
+                principal_id: self.owner.clone(),
+                project_id: copy.project_id.clone(),
+                copy_id: copy.id.clone(),
+                metadata_json: metadata,
+                version: 1,
+            }
+            .into_active_model()
+            .reset_all()
+            .insert(&tx)
+            .await?
+        } else {
+            let old = self
+                .environments()
+                .filter(env_row::Column::CopyId.eq(&copy.id))
+                .filter(env_row::Column::Version.eq(version))
+                .lock_exclusive()
+                .one(&tx)
+                .await?
+                .context("apps.copy_changed")?;
+            let mut v = old.into_active_model();
+            v.version = Set(version + 1);
+            v.metadata_json = Set(metadata);
+            v.update(&tx).await?
+        };
+        tx.commit().await?;
+        Ok(row)
+    }
+    pub async fn forget_environment(&self, row: &env_row::Model) -> Result<()> {
+        let query = env_row::Entity::delete_many()
+            .filter(env_row::Column::CopyId.eq(&row.copy_id))
+            .filter(env_row::Column::Version.eq(row.version));
+        let query = if self.workspace.is_empty() && self.owner.is_empty() {
+            query.filter(env_row::Column::WorkspaceId.is_null())
+        } else {
+            query
+                .filter(env_row::Column::WorkspaceId.eq(&self.workspace))
+                .filter(env_row::Column::PrincipalId.eq(&self.owner))
+        };
+        ensure!(
+            query.exec(&self.db).await?.rows_affected == 1,
+            "apps.copy_changed"
+        );
+        Ok(())
     }
 }

@@ -9,7 +9,7 @@ use pioneer_protocol::{RequestId, app_development as args, constants::methods, g
 use std::path::{Path, PathBuf};
 
 operations! {
-    Add, "apps_dev_add", "Register a local Dev App. Supply project_id and copy_id of a local draft, or an absolute directory on the Gateway, and its loopback HTTP url. A running external server stays externally owned.";
+    Add, "apps_dev_add", "Register a Dev App. For a Linux environment supply env_id, project_id, copy_id and http://127.0.0.1:<guest-port>. Otherwise use a local source. Supply project_id and copy_id of a local draft, or an absolute directory on the Gateway, and its loopback HTTP url. A running external server stays externally owned.";
     List, "apps_dev_list", "List Dev Apps for this workspace and owner. Follow next_after even on an empty page.";
     Status, "apps_dev_status", "Check the exact Dev App, process, server readiness, Host connection, current components and watch diagnostics.";
     Start, "apps_dev_start", "Start a foreground development server. Choose program, args, working directory cwd relative to the project and non-secret env entries. Gateway supplies PIONEER_BOOTSTRAP, APP_DATA, PIONEER_DEV_PORT and PIONEER_DEV_URL. Retry with identical request_id.";
@@ -50,6 +50,12 @@ impl Session<'_> {
         Ok(a)
     }
     async fn directory(&self, link: &DevCopy) -> Result<PathBuf> {
+        if let Some(env) = &link.env_id {
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            bail!("apps.unavailable");
+            #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+            return super::environment::project_dev(self.handler, &self.access, link, env).await;
+        }
         let access = self.recheck().await?;
         ensure!(
             access.local
@@ -84,7 +90,7 @@ impl Session<'_> {
         ensure!(dev::is_dev(&parent), "apps.not_dev");
         let source = dev::read_source(&parent)?;
         ensure!(
-            source.principal.as_str() == self.owner(),
+            source.principal.as_str() == self.owner() && (self.access.local || source.managed()),
             "apps.unavailable"
         );
         Ok((parent, source))
@@ -97,6 +103,7 @@ impl Session<'_> {
                 && self.access.operations.contains(&"apps_project_get")
             {
                 value["project_id"] = json!(link.project_id);
+                value["env_id"] = json!(link.env_id);
                 value["copy_id"] = json!(link.copy_id);
             }
         } else {
@@ -134,10 +141,13 @@ impl Session<'_> {
                 let link = DevCopy {
                     project_id,
                     copy_id,
+                    env_id: a.env_id,
                 };
                 (self.directory(&link).await?, Some(link))
             }
-            (None, None, Some(dir)) if Path::new(&dir).is_absolute() => {
+            (None, None, Some(dir))
+                if self.access.local && a.env_id.is_none() && Path::new(&dir).is_absolute() =>
+            {
                 let path = tokio::fs::canonicalize(dir)
                     .await
                     .context("apps.source_unavailable")?;
@@ -189,7 +199,9 @@ impl Session<'_> {
                             "apps.dev_operation_pending"
                         );
                         return Ok(self.details(&parent, &old));
-                    } else {
+                    } else if old.copy.as_ref().and_then(|c| c.env_id.as_ref())
+                        == link.as_ref().and_then(|c| c.env_id.as_ref())
+                    {
                         ensure!(old.address()? != addr, "apps.dev_port_in_use");
                     }
                 }
@@ -225,6 +237,7 @@ impl Session<'_> {
         for parent in parents.iter().filter(|p| dev::is_dev(p)) {
             if let Ok(source) = dev::read_source(parent)
                 && source.principal.as_str() == self.owner()
+                && (self.access.local || source.managed())
             {
                 entries.push(self.details(parent, &source));
             }
@@ -261,6 +274,10 @@ impl Session<'_> {
         let processor = &self.handler.processor;
         let id = &args.app_id;
         let (parent, source) = self.registration(id).await?;
+        ensure!(
+            source.managed() || self.access.local,
+            "apps.local_unavailable"
+        );
         let _copy = if let Some(link) = &source.copy {
             let guard = projects::project_guard(&link.project_id).await;
             ensure!(
@@ -283,7 +300,24 @@ impl Session<'_> {
             .await;
         let _origin = origin.lock().await;
         self.recheck().await?;
-        let bootstrap = processor.dev_bootstrap(id).await?;
+        let execution = if source.managed() {
+            generate_id(21)
+        } else {
+            id.clone()
+        };
+        let bootstrap = if source.managed() {
+            let port = processor
+                .gateway_listen_addr
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .context("apps.dev_unavailable")?
+                .port();
+            json!({"id":id,"execution_id":execution,"ui_base_path":"/","ui_proxy":{"credential":hex::encode(rand::random::<[u8;32]>())},
+            "host_api":{"credential":hex::encode(rand::random::<[u8;32]>()),"endpoint":format!("ws://127.0.0.1:{port}/apps/host"),"capabilities":["host.render"]}})
+        } else {
+            processor.dev_bootstrap(id).await?
+        };
         let lock = processor.plugin_mutation_lock(id).await;
         let _guard = lock.lock().await;
         let (current, actual) = self.registration(id).await?;
@@ -300,6 +334,8 @@ impl Session<'_> {
         let grants = processor.view_grant_service();
         let workspace = self.workspace().to_owned();
         let host = processor.host_api.clone();
+        let guest = source.managed();
+        let host_execution = execution.clone();
         let host_app = id.clone();
         let host_workspace = workspace.clone();
         let revoke = host.clone();
@@ -309,6 +345,7 @@ impl Session<'_> {
             .servers
             .launch(dev::Launch {
                 source: &source,
+                handler: Some(self.handler),
                 data: Path::new(&parent.data_path),
                 args,
                 previous,
@@ -319,16 +356,21 @@ impl Session<'_> {
                     &self.access.principal,
                 )),
                 on_start: Box::new(move |credential| {
-                    host.register(
+                    let authority = host.register(
                         credential,
                         host_app.clone(),
                         host_workspace,
-                        host_app,
+                        host_execution,
                         tokio_util::sync::CancellationToken::new(),
                     );
+                    if guest {
+                        authority
+                            .test_installation
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                 }),
                 on_exit: Box::new(move || {
-                    revoke.revoke_execution(&app);
+                    revoke.revoke_execution(&execution);
                     if let Some(grants) = grants {
                         grants.invalidate_app_views(&workspace, Some(&app), None);
                     }
@@ -434,6 +476,10 @@ pub(super) async fn run(
                 | "apps.dev_run_changed"
                 | "apps.dev_server_unavailable"
                 | "apps.dev_not_managed"
+                | "apps.dev_guest_stdio"
+                | "apps.env_ports"
+                | "apps.env_network_changed"
+                | "apps.env_stopped"
                 | "apps.dev_invalid_source"
                 | "apps.dev_invalid_storage"
                 | "apps.dev_project_identity_changed"

@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct Prepare {
     pub request_id: String,
     pub source_path: String,
+    pub env_id: Option<String>,
+    pub generation: Option<i64>,
     pub project_id: Option<String>,
     pub revision_id: Option<String>,
 }

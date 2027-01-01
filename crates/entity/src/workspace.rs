@@ -25,6 +25,8 @@ pub struct Model {
     #[sea_orm(has_many)]
     pub agent_skills: HasMany<super::agent_skill::Entity>,
     #[sea_orm(has_many)]
+    pub app_environments: HasMany<super::app_environment::Entity>,
+    #[sea_orm(has_many)]
     pub app_projects: HasMany<super::app_project::Entity>,
     #[sea_orm(has_many)]
     pub app_updates: HasMany<super::app_update::Entity>,

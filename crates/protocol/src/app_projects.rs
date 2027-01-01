@@ -43,6 +43,8 @@ pub struct Open {
     pub copy_id: Option<String>,
     /// Request a local directory only if the agent shares the Gateway filesystem.
     pub local: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed: Option<bool>,
     /// Explicit source files for an import from a connected directory or checkout.
     pub import_files: Option<Vec<String>>,
 }
@@ -79,6 +81,8 @@ pub struct Edit {
     pub text: Option<String>,
     pub base64: Option<String>,
     pub executable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
     pub delete: Option<bool>,
 }
 
@@ -92,6 +96,9 @@ pub struct Save {
     pub message: String,
     /// Complete selection of relative file paths. Required for local working copies.
     pub files: Option<Vec<String>>,
+    /// Managed copies only. Path to a JSON array of relative file names on the stopped project volume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_manifest: Option<String>,
     /// Acknowledge a newer head after integrating its changes, or deliberately restore an older tree.
     pub expected_head: Option<String>,
     /// Keep the project's current head when developing an older active release.

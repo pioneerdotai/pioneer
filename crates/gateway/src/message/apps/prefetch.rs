@@ -130,13 +130,29 @@ pub(super) async fn prepare_image(
     pin_for_launch: bool,
     cancel: &CancellationToken,
 ) -> Result<GlobalCache> {
+    prepare_reference(
+        backend,
+        provision::image(environment)?,
+        pin_for_launch,
+        cancel,
+    )
+    .await
+}
+
+/// Only Gateway-owned, digest-pinned references reach the local OCI store.
+pub(super) async fn prepare_reference(
+    backend: Arc<LocalContext>,
+    image: String,
+    pin_for_launch: bool,
+    cancel: &CancellationToken,
+) -> Result<GlobalCache> {
     let stop = cancel.child_token();
     let _stop_on_drop = stop.clone().drop_guard();
     super::super::package_delivery::prepare(move || {
         // The SDK starts layer tasks and blocking filesystem jobs on the
         // current Tokio runtime. Runtime drop cancels its network tasks and
         // joins blocking jobs before returning.
-        run_oci_worker(stop, pull_image(&backend, environment, pin_for_launch))
+        run_oci_worker(stop, pull_image(&backend, &image, pin_for_launch))
     })
     .await?
 }
@@ -163,13 +179,13 @@ fn run_oci_worker<T>(
 
 async fn pull_image(
     backend: &LocalContext,
-    environment: Environment,
+    image: &str,
     pin_for_launch: bool,
 ) -> Result<GlobalCache> {
     use microsandbox::MicrosandboxError;
     use microsandbox_image::{ImageError, PullPolicy};
 
-    let reference = provision::image(environment)?
+    let reference = image
         .parse::<microsandbox_image::Reference>()
         .context("apps.invalid_runtime_catalog")?;
     let cache = GlobalCache::new_async(&backend.cache_dir())

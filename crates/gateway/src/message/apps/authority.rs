@@ -37,8 +37,14 @@ impl MessageProcessor {
         );
         if super::dev::is_dev(&parent) {
             anyhow::ensure!(
-                scope.execution_id == parent.id
-                    && parent.pending_json.is_none()
+                (if super::dev::read_source(&parent)?.managed() {
+                    scope.execution_id != parent.id
+                        && scope
+                            .test_installation
+                            .load(std::sync::atomic::Ordering::Acquire)
+                } else {
+                    scope.execution_id == parent.id
+                }) && parent.pending_json.is_none()
                     && !scope.cancel.is_cancelled(),
                 "host.revoked"
             );

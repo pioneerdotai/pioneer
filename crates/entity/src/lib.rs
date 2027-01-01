@@ -32,6 +32,7 @@ pub mod agent_work_branch_schedule;
 pub mod agent_work_queue;
 pub mod agent_work_resource_scope;
 pub mod agent_work_scheduler_state;
+pub mod app_environment;
 pub mod app_installation;
 pub mod app_project;
 pub mod app_project_copy;
