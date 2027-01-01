@@ -211,9 +211,12 @@ async fn ensure_browser(cancel: &CancellationToken) -> Result<PathBuf> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = owned_process(installer)
-        .spawn()
-        .context("browser missing; install the pioneer/browser skill's agent-browser CLI")?;
+    #[cfg(feature = "os")]
+    let result = pioneer_os_policy::spawn(|| owned_process(installer).spawn());
+    #[cfg(not(feature = "os"))]
+    let result = owned_process(installer).spawn();
+    let mut child =
+        result.context("browser missing; install the pioneer/browser skill's agent-browser CLI")?;
     let mut observation = pioneer_observability::resources::ChildRegistration::register(
         child.id(),
         pioneer_observability::resources::ChildRole::Browser,
@@ -375,6 +378,12 @@ where
 {
     let local = cancel.child_token();
     let _guard = CancelOnDrop(local.clone());
+    #[cfg(feature = "os")]
+    let scratch_root = {
+        let _ = scratch_root;
+        PathBuf::from("/tmp")
+    };
+    #[cfg(not(feature = "os"))]
     let scratch_root = scratch_root.to_owned();
     tokio::spawn(async move {
         let _guard = guard;
@@ -435,9 +444,12 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = owned_process(command)
-        .spawn()
-        .context("could not start skill-installed browser on execution Gateway")?;
+    #[cfg(feature = "os")]
+    let result = pioneer_os_policy::spawn(|| owned_process(command).spawn());
+    #[cfg(not(feature = "os"))]
+    let result = owned_process(command).spawn();
+    let mut child =
+        result.context("could not start skill-installed browser on execution Gateway")?;
     let mut observation = pioneer_observability::resources::ChildRegistration::register(
         child.id(),
         pioneer_observability::resources::ChildRole::Browser,

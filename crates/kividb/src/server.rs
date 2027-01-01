@@ -49,7 +49,7 @@ pub(super) struct Server {
     password: Zeroizing<String>,
     pub exited: tokio_util::sync::CancellationToken,
     owner: tokio::task::JoinHandle<()>,
-    owner_path: std::path::PathBuf,
+    owner_path: Option<std::path::PathBuf>,
 }
 
 impl Server {
@@ -185,13 +185,38 @@ impl Server {
             password,
             exited,
             owner: task,
-            owner_path: owner,
+            owner_path: Some(owner),
+        })
+    }
+    pub async fn attach(port: u16, password: Zeroizing<String>) -> Result<Self> {
+        let mut admin = Admin::open(port, &password).await?;
+        ensure!(
+            admin.command(&["EVAL", "return 1", "0"]).await?.as_deref() == Some(&b"1"[..]),
+            "apps.kividb_lua_required"
+        );
+        let exited = tokio_util::sync::CancellationToken::new();
+        let signal = exited.clone().drop_guard();
+        let owner = tokio::spawn(async move {
+            let _signal = signal;
+            admin.wait_closed().await;
+        });
+        Ok(Self {
+            port,
+            password,
+            exited,
+            owner,
+            owner_path: None,
         })
     }
     pub async fn admin(&self) -> Result<Admin> {
         Admin::open(self.port, &self.password).await
     }
     pub async fn stop(&self) {
+        let Some(owner_path) = &self.owner_path else {
+            self.owner.abort();
+            self.exited.cancel();
+            return;
+        };
         if let Ok(mut admin) = self.admin().await {
             let _ = admin.command(&["SHUTDOWN"]).await;
         }
@@ -202,7 +227,7 @@ impl Server {
             self.owner.abort();
             self.exited.cancelled().await;
         }
-        let _ = fs::remove_file(&self.owner_path).await;
+        let _ = fs::remove_file(owner_path).await;
     }
 }
 // No detached server on early Gateway teardown. The owner holds a kill-on-drop child.

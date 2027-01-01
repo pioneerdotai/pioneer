@@ -250,7 +250,7 @@ pub async fn probe_claude_help_contract(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let output = timeout(wait, command.output())
+    let output = timeout(wait, probe_output(&mut command))
         .await
         .map_err(|_| anyhow::anyhow!("Claude help probe timed out"))?
         .map_err(|error| anyhow::anyhow!("failed to run Claude help probe: {error}"))?;
@@ -1354,7 +1354,9 @@ impl ClaudeProbe {
         // --version only supplies display/cache metadata. The initialize operation
         // below determines readiness even when that metadata cannot be obtained.
         let mut version_diagnostics = Vec::new();
-        let (version, stderr) = match timeout(config.request_timeout, command.output()).await {
+        let (version, stderr) = match timeout(config.request_timeout, probe_output(&mut command))
+            .await
+        {
             Ok(Ok(output)) => {
                 let stdout = config
                     .env
@@ -1617,12 +1619,14 @@ async fn run_initialize_probe(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| ClaudeInitializeProbeError::SpawnFailed {
-            message: format!("failed to spawn Claude CLI initialize probe: {error}"),
-            stderr: Vec::new(),
-        })?;
+    #[cfg(feature = "os")]
+    let result = pioneer_os_policy::spawn(|| command.spawn());
+    #[cfg(not(feature = "os"))]
+    let result = command.spawn();
+    let mut child = result.map_err(|error| ClaudeInitializeProbeError::SpawnFailed {
+        message: format!("failed to spawn Claude CLI initialize probe: {error}"),
+        stderr: Vec::new(),
+    })?;
     let mut observation = pioneer_observability::resources::ChildRegistration::register(
         child.id(),
         pioneer_observability::resources::ChildRole::CliAgent,
@@ -2658,5 +2662,16 @@ mod terminal_result_tests {
             value["stop_reason"] = reason;
             assert!(session_result_completed(&value));
         }
+    }
+}
+
+async fn probe_output(command: &mut Command) -> std::io::Result<std::process::Output> {
+    #[cfg(feature = "os")]
+    {
+        pioneer_os_policy::output(command).await
+    }
+    #[cfg(not(feature = "os"))]
+    {
+        command.output().await
     }
 }

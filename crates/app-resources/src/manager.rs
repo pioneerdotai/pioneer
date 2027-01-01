@@ -42,6 +42,20 @@ impl Manager {
         }
     }
 
+    pub fn system(
+        home: PathBuf,
+        postgres: AppDatabases,
+        port: u16,
+        password: Zeroizing<String>,
+    ) -> Self {
+        Self {
+            postgres: Some(postgres),
+            kivi: Service::system(port, password),
+            installations: home.join("installations"),
+            closed: CancellationToken::new(),
+        }
+    }
+
     pub async fn recover_postgres(&self) -> Result<()> {
         if let Some(pg) = &self.postgres {
             pg.recover().await?;

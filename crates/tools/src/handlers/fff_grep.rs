@@ -84,6 +84,14 @@ pub(super) async fn search(
     let timeout_ms = request.timeout_ms;
     let mut worker = pioneer_observability::work::spawn_blocking(move || {
         let _filesystem_slot = filesystem_slot;
+        #[cfg(feature = "os")]
+        {
+            pioneer_os_policy::spawn(|| {
+                Ok::<_, std::io::Error>(search_blocking(request, &worker_cancelled))
+            })
+            .map_err(|e| ToolError::Rejected(format!("mandatory search sandbox: {e}")))?
+        }
+        #[cfg(not(feature = "os"))]
         search_blocking(request, &worker_cancelled)
     });
     tokio::select! {

@@ -263,6 +263,9 @@ pub(crate) fn build_stdio_transport(
     #[cfg(windows)]
     command.wrap(JobObject);
 
+    #[cfg(feature = "os")]
+    let child = pioneer_os_policy::spawn(|| command.spawn())?;
+    #[cfg(not(feature = "os"))]
     let child = command.spawn()?;
     // Keep the wrapper and stderr reader together while taking the configured pipes.
     let owner = StdioChildOwner::new(child, &stderr_tail);

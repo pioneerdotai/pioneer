@@ -56,8 +56,9 @@ def export(args):
         data = binary.read_bytes()
         fmt, module = native["identity"](data)
         if getattr(args, "variant", None) is not None:
-            actual_cu = "COMPUTER_USE" in native["build_manifest"](data)["features"]
-            if actual_cu != (args.variant == "computer-use"):
+            features = native["build_manifest"](data)["features"]
+            if any((feature in features) != (args.variant == variant)
+                   for feature, variant in (("COMPUTER_USE", "computer-use"), ("OS", "os"))):
                 raise ValueError("Gateway binary does not match requested variant")
         entry = dict(filename=binary.name, format=fmt, module_id=module,
                      sha256=hashlib.sha256(data).hexdigest())
@@ -174,8 +175,9 @@ def process(args):
         original = args.work / "binaries" / binary["filename"]
         fmt, module = native["identity"](original.read_bytes())
         if metadata.get("variant") is not None:
-            actual_cu = "COMPUTER_USE" in native["build_manifest"](original.read_bytes())["features"]
-            if actual_cu != (metadata["variant"] == "computer-use"):
+            features = native["build_manifest"](original.read_bytes())["features"]
+            if any((feature in features) != (metadata["variant"] == variant)
+                   for feature, variant in (("COMPUTER_USE", "computer-use"), ("OS", "os"))):
                 raise ValueError("Gateway binary does not match symbol input variant")
         if (fmt, module) != (binary["format"], binary["module_id"]):
             raise ValueError("restored executable module mismatch")
@@ -201,7 +203,7 @@ def main():
     sub = parser.add_subparsers(dest="mode", required=True)
     create = sub.add_parser("export")
     create.add_argument("--target", required=True)
-    create.add_argument("--variant", choices=("default", "computer-use"))
+    create.add_argument("--variant", choices=("default", "computer-use", "os"))
     create.add_argument("out", type=Path)
     create.add_argument("binaries", nargs="+", type=Path)
     note = sub.add_parser("record")

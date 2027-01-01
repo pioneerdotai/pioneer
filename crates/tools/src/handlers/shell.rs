@@ -159,7 +159,14 @@ fn spawn_shell_command(command: Command) -> std::io::Result<Child> {
     #[cfg(not(windows))]
     {
         let mut command = command;
-        command.spawn()
+        #[cfg(feature = "os")]
+        {
+            pioneer_os_policy::spawn(|| command.spawn())
+        }
+        #[cfg(not(feature = "os"))]
+        {
+            command.spawn()
+        }
     }
 }
 

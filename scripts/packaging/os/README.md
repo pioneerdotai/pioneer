@@ -1,0 +1,74 @@
+# Gateway OS integration contract
+
+Release produces pioneer-gateway-linux-x86_64-os.zip and pioneer-gateway-linux-aarch64-os.zip.
+The OS installs the root-owned executable as /usr/lib/pioneer/pioneer (0755) and
+pioneer-gateway.service under /usr/lib/systemd/system (0644), enables the unit
+and owns replacement, restart and rollback. The archive includes no service
+runtimes, state or credentials. Build the os feature of pioneer-cli separately
+from computer-use. Use the same Gateway protocol and client pairing flow.
+
+## Files and account
+
+Provision the unprivileged pioneer user and group, with access to /dev/kvm via
+the kvm group. Its home is /var/lib/pioneer-agents. The system unit creates
+that directory, /var/lib/pioneer-workspaces (default working directory) and
+/var/lib/pioneer (Gateway state). Persist all three across upgrades. Keep
+service data on persistent storage under the respective service accounts.
+
+Install a root-owned /etc/pioneer/gateway.toml. An empty file selects the
+production defaults. The service name and state directory are fixed. Ignore
+user configuration, PIONEER_CONFIG and DATABASE_URL in this edition.
+Provision /etc/pioneer/credentials as root:pioneer 0750. Give each file
+below an independent random 64-hex-character value, optionally followed by
+a newline. Use root:pioneer 0640. Never distribute values in images or environment
+variables. Give each service its own matching secret through its private
+configuration. Restart the Gateway after coordinated credential rotation.
+
+## OS-owned services
+
+All administrative endpoints must bind only to IPv4 loopback. Reserve their
+ports for the corresponding services. Run one Gateway per deployment.
+
+* pioneer-postgres.service on 5432 owns a dedicated PostgreSQL cluster with
+  pgvector and database pioneer. Match the PostgreSQL major and extensions in
+  scripts/packaging/postgres-runtime.py. The postgres file authenticates the
+  pioneer cluster administrator, which owns the database and provisions App
+  databases and roles. The postgres-reader file authenticates pioneer_reader,
+  a LOGIN without superuser or create rights, with pg_read_all_data and CONNECT
+  on pioneer. Use password authentication. The Gateway applies migrations.
+  Recovery revokes public CONNECT on the built-in databases and retires stale
+  App logins. Never point this service at a shared cluster. Keep PGDATA, base
+  and WAL on the volume mounted at /var/lib/pioneer-postgres. Gateway needs
+  statfs access to this mount point for index maintenance. Keep PGDATA private.
+* pioneer-kividb.service on 6379 uses the kividb file for the default ACL
+  administrator. Enable Lua, ACL USERS, ACL DELUSER, AOF and noeviction, with
+  no idle timeout. The instance is dedicated to Pioneer. Only the administrator
+  should be provisioned in the ACL file. The Gateway retires previous pa_
+  leases on startup and watches its authenticated connection for termination.
+* pioneer-livekit.service uses the livekit file for API key pioneer-os.
+  Use port 7880, RTC UDP 7882, no RTC TCP, room auto_create disabled and
+  empty and departure timeouts of 150 seconds. Configure node IP at the service.
+  For relay_media enable ICE Lite, loopback candidates and a 127.0.0.1/32 IP
+  filter. For direct calls configure signaling_url and the advertised network
+  at deployment. The Gateway authenticates ListRooms when calls are enabled.
+
+## Execution
+
+Install trusted native CLI tools in /usr/bin or /usr/local/bin. Keep /var/usrlocal root-owned when /usr/local resolves there. Linux must
+support Nono with Landlock and expose usable KVM. The mandatory native
+policy is in crates/os-policy. Full Access remains subject to it. Profiles
+and workspaces are shared agent working state. Nono does not separate one
+agent from another. Turn restrictions still apply. Apps and Workflow Code
+continue to use Microsandbox under the private Gateway runtime home.
+The OS image must supply its kernel, service units, service configurations,
+SELinux policy and resource limits.
+
+## Integration acceptance
+
+On a disposable installation verify service startup and device pairing with
+both clients. Run a native CLI turn and a built-in turn with Full Access.
+Verify workspace writes, denied reads of a test credential, denied system
+writes, and persistence after Gateway restart. Exercise an App database,
+KiviDB lease rotation, a call and a Workflow Code guest. Check that stopping
+Gateway leaves service PIDs intact and that missing KVM, unavailable Nono
+or invalid credentials fail closed. Run only on a dedicated fixture cluster.

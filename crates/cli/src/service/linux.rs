@@ -100,8 +100,12 @@ pub fn stop_gateway_service(settings: &ServiceSettings) -> Result<()> {
 
 pub fn is_gateway_service_active(settings: &ServiceSettings) -> Result<bool> {
     let service_unit = service_unit(settings.service_name.as_str());
-    let output = Command::new("systemctl")
-        .args(["--user", "is-active", service_unit.as_str()])
+    let mut command = Command::new("systemctl");
+    if !cfg!(feature = "os") {
+        command.arg("--user");
+    }
+    let output = command
+        .args(["is-active", service_unit.as_str()])
         .output()
         .context("failed to inspect systemd Gateway activity")?;
     systemd_activity(&output)

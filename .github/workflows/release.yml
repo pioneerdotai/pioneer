@@ -87,6 +87,7 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             asset: pioneer-gateway-linux-x86_64.zip
+            os_asset: pioneer-gateway-linux-x86_64-os.zip
             cu_asset: pioneer-gateway-linux-x86_64-computer-use-package.zip
             asset_name: pioneer-linux-x86_64.AppImage
             update_asset_name: pioneer-linux-x86_64.AppImage
@@ -94,6 +95,7 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: pioneer-gateway-linux-aarch64.zip
+            os_asset: pioneer-gateway-linux-aarch64-os.zip
             cu_asset: pioneer-gateway-linux-aarch64-computer-use-package.zip
             asset_name: pioneer-linux-aarch64.AppImage
             update_asset_name: pioneer-linux-aarch64.AppImage
@@ -155,6 +157,7 @@ jobs:
             const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts,
               {owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId, per_page: 100});
             const roles = targets.flatMap(target => [`gateway-assets-${target}-default`,
+              ...(target.endsWith('-linux-gnu') ? ['gateway-assets-' + target + '-os'] : []),
               `gateway-assets-${target}-computer-use`, `desktop-assets-${target}`]);
             const ids = roles.map(role => {
               const prefix = `${role}-run-${context.runId}-attempt-`;
@@ -210,12 +213,12 @@ jobs:
           kividb = runpy.run_path('scripts/packaging/kividb-runtime.py')
           expected = {}
           for target, desktop in platforms.items():
-              for variant in ('default', 'computer-use'):
+              for variant in ('default', 'computer-use') + (('os',) if target.endswith('-linux-gnu') else ()):
                   expected[asset_name(target, variant)] = (target, variant)
               expected.update({name: (target, 'desktop') for name in desktop})
           expected_files = set(expected) | {name + '.provenance.json' for name in expected}
           if {path.name for path in dist.iterdir()} != expected_files:
-              raise ValueError('Release must contain precisely all 12 Gateway and 10 Desktop assets and their private provenance')
+              raise ValueError('Release must contain precisely all 14 Gateway and 10 Desktop assets and their private provenance')
           receipts = {}
           for name, (target, variant) in expected.items():
               path = dist / name
@@ -240,6 +243,10 @@ jobs:
                   with zipfile.ZipFile(path) as archive:
                       postgres['validate_archive'](target, archive)
                       kividb['validate_archive'](target, archive)
+              if variant == 'os':
+                  with zipfile.ZipFile(path) as archive:
+                      if sorted(archive.namelist()) != ['pioneer', 'pioneer-gateway.service']:
+                          raise ValueError(f'Unexpected Gateway OS package contents: {name}')
               if variant == 'computer-use':
                   subprocess.run(['python3', 'scripts/packaging/cua-driver.py', 'validate', '--target', target,
                                   '--archive', str(path)], check=True)
@@ -262,14 +269,16 @@ jobs:
           rm -f SHA256SUMS
           shopt -s nullglob
           files=(pioneer-gateway-*.zip)
-          if [[ ${#files[@]} -ne 12 ]]; then
-            echo "expected all 12 Gateway assets before publication, found ${#files[@]}"
+          if [[ ${#files[@]} -ne 14 ]]; then
+            echo "expected all 14 Gateway assets before publication, found ${#files[@]}"
             exit 1
           fi
           for platform in linux-x86_64 linux-aarch64 macos-aarch64 macos-x86_64 windows-x86_64 windows-aarch64; do
             test -f "pioneer-gateway-${platform}.zip"
             test -f "pioneer-gateway-${platform}-computer-use-package.zip"
           done
+          test -f pioneer-gateway-linux-x86_64-os.zip
+          test -f pioneer-gateway-linux-aarch64-os.zip
           for file in "${files[@]}"; do
             sha="$(sha256sum "$file" | awk '{print $1}')"
             printf 'sha256:%s %s\n' "$sha" "$file" >> SHA256SUMS

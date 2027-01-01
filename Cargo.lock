@@ -13276,6 +13276,7 @@ dependencies = [
  "hex",
  "libc",
  "pioneer-observability",
+ "pioneer-os-policy",
  "pioneer-protocol",
  "pioneer-runtime-events",
  "process-wrap 10.0.2",
@@ -14051,6 +14052,7 @@ dependencies = [
  "pioneer-memory",
  "pioneer-migration",
  "pioneer-observability",
+ "pioneer-os-policy",
  "pioneer-packages",
  "pioneer-plugins",
  "pioneer-postgres",
@@ -14183,6 +14185,7 @@ dependencies = [
  "http",
  "libc",
  "pioneer-observability",
+ "pioneer-os-policy",
  "process-wrap 10.0.2",
  "reqwest 0.13.6",
  "rmcp",
@@ -14283,6 +14286,14 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "pioneer-os-policy"
+version = "1.15.0"
+dependencies = [
+ "nono",
+ "tokio",
 ]
 
 [[package]]
@@ -14543,6 +14554,7 @@ dependencies = [
  "pioneer-mcp",
  "pioneer-migration",
  "pioneer-observability",
+ "pioneer-os-policy",
  "pioneer-postgres-pools",
  "pioneer-postgres-test",
  "pioneer-protocol",

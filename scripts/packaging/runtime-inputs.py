@@ -32,6 +32,10 @@ def digest(path):
 
 def asset_name(target, variant):
     platform, extension = PLATFORMS[target]
+    if variant == "os":
+        if not target.endswith("-linux-gnu"):
+            raise ValueError("Gateway OS requires Linux")
+        return f"pioneer-gateway-{platform}-os.zip"
     if variant == "computer-use":
         return f"pioneer-gateway-{platform}-computer-use-package.zip"
     if variant != "default":
@@ -40,8 +44,10 @@ def asset_name(target, variant):
 
 
 def context(target, variant):
-    if target not in PLATFORMS or variant not in ("default", "computer-use", "desktop"):
+    if target not in PLATFORMS or variant not in ("default", "computer-use", "os", "desktop"):
         raise ValueError("Unsupported release target or variant")
+    if variant == "os":
+        asset_name(target, variant)
     catalog = Path(os.environ["PIONEER_BUNDLED_MODEL_CATALOG"])
     return dict(schema_version=1, commit=subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
@@ -92,7 +98,8 @@ def check_build(binary, data, metadata):
                 or build.get("profile") != "release"
                 or build.get("dependency_revision") != digest(ROOT / "Cargo.lock")):
             raise ValueError("Runtime executable source/target/profile/lock provenance mismatch")
-        if gateway and ("COMPUTER_USE" in build["features"]) != (metadata["variant"] == "computer-use"):
+        if gateway and any((feature in build["features"]) != (metadata["variant"] == variant)
+                           for feature, variant in (("COMPUTER_USE", "computer-use"), ("OS", "os"))):
             raise ValueError("Runtime Gateway feature/source mismatch")
 
 

@@ -213,6 +213,25 @@ fn connect_options(
     options
 }
 
+/// The system provisions the same pair of roles as the bundled database.
+pub fn system_connection_options(
+    port: u16,
+    writer: &str,
+    reader: &str,
+    capacity: u32,
+) -> (ConnectOptions, ConnectOptions) {
+    (
+        connect_options(ROLE, writer, port, DATABASE, capacity),
+        read_only_options(connect_options(
+            READER_ROLE,
+            reader,
+            port,
+            DATABASE,
+            capacity,
+        )),
+    )
+}
+
 fn read_only_options(mut options: ConnectOptions) -> ConnectOptions {
     options.map_sqlx_postgres_opts(|options| {
         options.options([

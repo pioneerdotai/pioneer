@@ -92,3 +92,56 @@ async fn two_installations_survive_queue_rollback_and_revoke() -> Result<()> {
     server.stop().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn os_contract_kividb_retires_app_grants_and_never_sends_shutdown() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let mut service = Service::system(port, Zeroizing::new("secret".into()));
+    let mock = tokio::spawn(async move {
+        async fn exchange(
+            stream: &mut tokio::net::TcpStream,
+            args: &[&str],
+            response: &str,
+        ) -> Result<()> {
+            let mut expected = format!("*{}\r\n", args.len());
+            for arg in args {
+                expected.push_str(&format!("${}\r\n{arg}\r\n", arg.len()));
+            }
+            let mut got = vec![0; expected.len()];
+            stream.read_exact(&mut got).await?;
+            ensure!(got == expected.as_bytes(), "unexpected command");
+            stream.write_all(response.as_bytes()).await?;
+            Ok(())
+        }
+        let (mut monitor, _) = listener.accept().await?;
+        exchange(&mut monitor, &["AUTH", "default", "secret"], "+OK\r\n").await?;
+        exchange(&mut monitor, &["EVAL", "return 1", "0"], ":1\r\n").await?;
+        let (mut admin, _) = listener.accept().await?;
+        exchange(&mut admin, &["AUTH", "default", "secret"], "+OK\r\n").await?;
+        let id = "pa_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        exchange(
+            &mut admin,
+            &["ACL", "USERS"],
+            &format!("*2\r\n$7\r\ndefault\r\n$35\r\n{id}\r\n"),
+        )
+        .await?;
+        exchange(&mut admin, &["ACL", "DELUSER", id], ":1\r\n").await?;
+        ensure!(
+            monitor.read(&mut [0; 1]).await? == 0,
+            "unexpected monitor command"
+        );
+        ensure!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "unexpected connection after stop"
+        );
+        Ok::<_, anyhow::Error>(())
+    });
+    service.recover().await?;
+    service.stop().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), mock).await???;
+    Ok(())
+}
