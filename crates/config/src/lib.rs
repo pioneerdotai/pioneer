@@ -2981,7 +2981,7 @@ const fn default_index_maintenance() -> bool {
 pub struct GatewayDatabaseConfig {
     #[serde(default)]
     pub development_url: Option<DevelopmentDatabaseUrl>,
-    /// Physical index maintenance only runs on the bundled Gateway database.
+    /// Physical table and index maintenance only runs on the bundled Gateway database.
     #[serde(default = "default_index_maintenance")]
     pub index_maintenance: bool,
     /// Requested connection capacity per application pool.

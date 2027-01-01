@@ -283,9 +283,9 @@ impl BundledPostgres {
         Self::launch(runtime, cluster).await
     }
 
-    /// Connect to the current owner for read-only inspection. Authenticate the
+    /// Prepare read-only access to the current owner. Authenticate the
     /// cluster identity before accepting a port from its postmaster file.
-    pub async fn running_reader(home: &Path) -> Result<DatabaseConnection> {
+    pub async fn running_reader_options(home: &Path) -> Result<ConnectOptions> {
         let directory = data_directory(home);
         let pid_file = fs::read_to_string(directory.join("postmaster.pid"))
             .context("read private PostgreSQL postmaster status")?;
@@ -302,15 +302,13 @@ impl BundledPostgres {
         closed.context("close PostgreSQL cluster verification pool")?;
         let reader_password =
             read_or_create_password(&home.join("postgres/reader-password"), false)?;
-        Database::connect(read_only_options(connect_options(
+        Ok(read_only_options(connect_options(
             READER_ROLE,
             &reader_password,
             port,
             DATABASE,
             1,
         )))
-        .await
-        .map_err(|_| anyhow!("connect to private PostgreSQL reader"))
     }
 
     async fn launch(runtime: Runtime, cluster: Cluster) -> Result<Self> {
