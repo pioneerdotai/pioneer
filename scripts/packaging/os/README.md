@@ -10,8 +10,8 @@ from computer-use. Use the same Gateway protocol and client pairing flow.
 ## Files and account
 
 Provision the unprivileged pioneer user and group, with access to /dev/kvm via
-the kvm group. Its home is /var/lib/pioneer-agents. The system unit creates
-that directory, /var/lib/pioneer-workspaces (default working directory) and
+the kvm group. Its home is /var/lib/pioneer-home. The system unit creates
+that directory, /var/lib/pioneer-workdir (default working directory) and
 /var/lib/pioneer (Gateway state). Persist all three across upgrades. Keep
 service data on persistent storage under the respective service accounts.
 

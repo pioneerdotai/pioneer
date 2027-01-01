@@ -11,11 +11,11 @@ Type=exec
 User=pioneer
 Group=pioneer
 SupplementaryGroups=kvm
-StateDirectory=pioneer pioneer-agents pioneer-workspaces
+StateDirectory=pioneer pioneer-home pioneer-workdir
 StateDirectoryMode=0700
-Environment=HOME=/var/lib/pioneer-agents
+Environment=HOME=/var/lib/pioneer-home
 Environment=PATH=/usr/local/bin:/usr/bin
-WorkingDirectory=/var/lib/pioneer-workspaces
+WorkingDirectory=/var/lib/pioneer-workdir
 ExecStart=/usr/lib/pioneer/pioneer gateway-service
 Restart=on-failure
 RestartSec=5s

@@ -9,8 +9,8 @@ use std::{
 };
 
 const WRITE: &[&str] = &[
-    "/var/lib/pioneer-workspaces",
-    "/var/lib/pioneer-agents",
+    "/var/lib/pioneer-workdir",
+    "/var/lib/pioneer-home",
     "/var/lib/pioneer/cli-runtime",
     "/tmp",
 ];
@@ -187,9 +187,11 @@ mod tests {
             "/etc/pioneer/gateway.toml",
             "/etc/pioneer/credentials/postgres",
             "/var/lib/pioneer",
-            "/var/lib/pioneer-agents-old",
+            "/var/lib/pioneer-home-old",
+            "/var/lib/pioneer-agents",
+            "/var/lib/pioneer-workspaces",
             "/var/lib/postgresql",
-            "/var/lib/pioneer-workspaces/../../etc/shadow",
+            "/var/lib/pioneer-workdir/../../etc/shadow",
             "/proc/self/environ",
             "/dev/kvm",
             "/run/systemd/private",
@@ -204,9 +206,7 @@ mod tests {
         assert!(!permits(&ws.join("blobs/test"), false));
         assert!(permits(Path::new("/usr/bin/git"), false));
         assert!(!permits(Path::new("/usr/bin/git"), true));
-        assert!(permits(
-            Path::new("/var/lib/pioneer-workspaces/project/file"),
-            true
-        ));
+        assert!(permits(Path::new("/var/lib/pioneer-workdir/file"), true));
+        assert!(permits(Path::new("/var/lib/pioneer-home/file"), true));
     }
 }
