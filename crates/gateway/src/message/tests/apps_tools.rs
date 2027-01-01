@@ -30,16 +30,30 @@ fn apps_selection() -> TurnCapability {
 }
 
 #[test]
-fn selected_apps_reads_share_inventory_scope_and_revocation() {
-    run_standard_stack_message_test("Apps skill reads", async {
-        for kind in [
-            CLIAgentRuntimeKind::Codex,
-            CLIAgentRuntimeKind::Claude,
-            CLIAgentRuntimeKind::OpenCode,
-            CLIAgentRuntimeKind::Acp,
-        ] {
-            Box::pin(exercise_cli(kind)).await;
-        }
+fn selected_apps_reads_share_inventory_scope_and_revocation_codex() {
+    run_standard_stack_message_test("Apps skill reads (Codex)", async {
+        Box::pin(exercise_cli(CLIAgentRuntimeKind::Codex)).await;
+    });
+}
+
+#[test]
+fn selected_apps_reads_share_inventory_scope_and_revocation_claude() {
+    run_standard_stack_message_test("Apps skill reads (Claude)", async {
+        Box::pin(exercise_cli(CLIAgentRuntimeKind::Claude)).await;
+    });
+}
+
+#[test]
+fn selected_apps_reads_share_inventory_scope_and_revocation_opencode() {
+    run_standard_stack_message_test("Apps skill reads (OpenCode)", async {
+        Box::pin(exercise_cli(CLIAgentRuntimeKind::OpenCode)).await;
+    });
+}
+
+#[test]
+fn selected_apps_reads_share_inventory_scope_and_revocation_acp() {
+    run_standard_stack_message_test("Apps skill reads (Acp)", async {
+        Box::pin(exercise_cli(CLIAgentRuntimeKind::Acp)).await;
     });
 }
 
@@ -614,9 +628,16 @@ fn selected_apps_in_a_user_thread_over_websocket() {
         let (mut client, _) = connect_async(format!("ws://{address}/ws")).await.unwrap();
         let thread = "appsUserThread0000001";
         let turn = "appsUserTurn000000001";
+        // Each completed item advances the ordered live queue. An unrelated
+        // invalidation or a replay must not keep a stalled turn alive.
+        let idle = Duration::from_secs(45);
+        let limit = tokio::time::Instant::now() + Duration::from_secs(180);
+        let mut completed = std::collections::HashSet::new();
+        let mut answer_id = None;
+        let mut terminal = false;
         let mut last_event = String::new();
         let mut phase = "connect";
-        let result = timeout(Duration::from_secs(45), async {
+        let result = tokio::time::timeout_at(limit, async {
             for (method, params) in [
                 ("workspace/select", json!({"workspace_id":harness.workspace_id,"make_current":true})),
                 ("thread/start",json!({
@@ -637,17 +658,18 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                 let id = generate_test_request_id("apps",method);
                 let message = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
                 client.send(Frame::Text(message.to_string().into())).await.unwrap();
-                // The final item and the RPC acknowledgement can arrive in either order.
                 let mut acknowledged = false;
-                let mut answered = false;
-                while !acknowledged || (method == "turn/start" && !answered) {
-                    let Frame::Text(text) = client.next().await.unwrap().unwrap() else {
+                let mut deadline = tokio::time::Instant::now() + idle;
+                while !acknowledged || (method == "turn/start" && (answer_id.is_none() || !terminal)) {
+                    let frame = tokio::time::timeout_at(deadline, client.next()).await?;
+                    let Frame::Text(text) = frame.unwrap().unwrap() else {
                         continue;
                     };
                     let value: JsonValue = serde_json::from_str(&text).unwrap();
-                    if value["id"] == id {
+                    if value["id"] == id && !acknowledged {
                         assert!(value.get("error").is_none(),"{method} failed: {value}");
                         acknowledged = true;
+                        deadline = tokio::time::Instant::now() + idle;
                         continue;
                     }
                     let Some(event) = value["method"].as_str() else { continue };
@@ -657,30 +679,73 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                         "item/completed" => {
                             let item: pioneer_protocol::ItemCompletedNotification =
                                 serde_json::from_value(value["params"].clone()).unwrap();
-                            answered |= item.thread_id == thread && item.turn_id == turn
-                                && matches!(item.item, pioneer_protocol::TurnItem::AgentMessage { text, .. }
-                                    if text == "Apps discovery completed");
+                            if item.thread_id != thread || item.turn_id != turn {
+                                continue;
+                            }
+                            if completed.insert(item.item.item_id().to_owned()) {
+                                deadline = tokio::time::Instant::now() + idle;
+                            }
+                            if let pioneer_protocol::TurnItem::AgentMessage {
+                                id, text, phase: pioneer_protocol::AgentMessagePhase::FinalAnswer, ..
+                            } = item.item {
+                                assert_eq!(text, "Apps discovery completed");
+                                answer_id = Some(id);
+                            }
+                        }
+                        "turn/completed" => {
+                            let notification: pioneer_protocol::TurnCompletedNotification =
+                                serde_json::from_value(value["params"].clone()).unwrap();
+                            if notification.thread_id == thread && notification.turn.id == turn {
+                                terminal = true;
+                            }
                         }
                         _ => {}
                     }
                 }
             }
+            Ok::<(), tokio::time::error::Elapsed>(())
         }).await;
         projection.abort();
         if let Err(error) = projection.await {
             assert!(error.is_cancelled(), "{error}");
         }
-        if result.is_err() {
+        if !matches!(result, Ok(Ok(()))) {
+            use pioneer_entity::turn_event_delivery::{Column, Entity};
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+
             let status = store
                 .get_turn(thread, turn)
                 .await
                 .unwrap()
                 .map(|(_, t)| (t.status, t.error));
+            let pending = Entity::find()
+                .filter(Column::ThreadId.eq(thread))
+                .filter(Column::TurnId.eq(turn))
+                .filter(Column::Consumer.eq(pioneer_crud::NATIVE_TURN_EVENT_LIVE_CONSUMER))
+                .filter(Column::DeliveredAt.is_null())
+                .order_by_asc(Column::Sequence)
+                .one(&store.database_connection())
+                .await
+                .unwrap()
+                .map(|row| (row.sequence, row.status, row.attempt_count, row.last_error));
             panic!(
-                "Apps websocket stalled at {phase} after {} provider calls, last event {last_event}, turn {status:?}",
-                model.snapshot_requests().len()
+                "Apps websocket stalled at {phase} after {} provider calls and {} completed items, last event {last_event}, answer {answer_id:?}, terminal {terminal}, turn {status:?}, first pending delivery {pending:?}",
+                model.snapshot_requests().len(),
+                completed.len()
             );
         }
+        let stored = store
+            .get_turn_item(turn, answer_id.as_deref().unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            stored,
+            Some(pioneer_protocol::TurnItem::AgentMessage {
+                text,
+                phase: pioneer_protocol::AgentMessagePhase::FinalAnswer,
+                ..
+            }) if text == "Apps discovery completed"
+        ));
         let requests = model.snapshot_requests();
         for (index, (name, expected)) in [
             ("read_skill", "apps_capabilities"),
