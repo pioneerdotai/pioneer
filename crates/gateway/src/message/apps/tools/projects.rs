@@ -88,10 +88,8 @@ pub(super) fn diagnostic(code: &str) -> Option<&'static str> {
         "apps.env_boot" => {
             "Linux did not start. Check host virtualization, available capacity and the environment state before retrying."
         }
-        "apps.disk_capacity" => {
-            "Free disk space is insufficient. The project volume has not been discarded."
-        }
-        "apps.disk_capacity_unknown" => "Gateway could not determine available disk space.",
+        "apps.disk_capacity" => "Free disk space on the Gateway before retrying the operation.",
+        "apps.disk_capacity_unavailable" => "Gateway could not determine available disk space.",
         "apps.dev_guest_stdio" => {
             "A managed Dev App can publish HTTP MCP servers only. Guest commands cannot run on Gateway."
         }
@@ -138,9 +136,6 @@ pub(super) fn diagnostic(code: &str) -> Option<&'static str> {
         "apps.revision_unavailable" => "Check the selected revision in this project's history.",
         "apps.local_unavailable" => {
             "This operation needs an unrestricted shared Gateway filesystem. Use portable mode for managed sources."
-        }
-        "apps.disk_capacity" => {
-            "Free space on the Gateway before saving or opening a local working copy."
         }
         "apps.project_busy" => {
             "Another source operation is in progress. Retry with the same request_id."

@@ -3,7 +3,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pioneer_apps::project::{MAX_FILE_BYTES, MAX_FILES, validate_path, validate_paths};
 
-use microsandbox::{Context as _, ExecEvent};
+use microsandbox::ExecEvent;
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
 pub(super) async fn shell(

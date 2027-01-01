@@ -3,7 +3,7 @@ use super::*;
 use crate::message::apps::{
     provision,
     runtime::{GuestReservation, workflow},
-    storage::AppStorage,
+    storage::{AppStorage, MIB},
 };
 use anyhow::{Context, bail};
 use microsandbox::{
@@ -620,13 +620,11 @@ async fn boot(
         existing.is_some() || s.sdk.is_none(),
         "apps.source_unavailable"
     );
+    let home = b.config().home();
     let volume = match b.volumes().get(&s.disk).await {
         Ok(v) => v,
         Err(MicrosandboxError::VolumeNotFound(_)) if s.volume.is_none() && !s.seeded => {
-            AppStorage::check_archive_space(
-                b.config().home(),
-                u64::from(s.project_mib + s.root_mib) * 1048576,
-            )?;
+            AppStorage::check_archive_space(&home, u64::from(s.project_mib + s.root_mib) * MIB)?;
             h.authorize(op).await?;
             b.volumes()
                 .builder(s.disk.clone())
@@ -655,7 +653,7 @@ async fn boot(
         volume
             .capacity_bytes()
             .await?
-            .is_none_or(|bytes| bytes == u64::from(s.project_mib) * 1048576),
+            .is_none_or(|bytes| bytes == u64::from(s.project_mib) * MIB),
         "apps.invalid_copy"
     );
     s.volume = Some(id);
@@ -664,7 +662,7 @@ async fn boot(
     let vm = if existing.is_some() {
         b.sandboxes().start(&s.name).await?
     } else {
-        AppStorage::check_archive_space(b.config().home(), u64::from(s.root_mib) * 1048576)?;
+        AppStorage::check_archive_space(&home, u64::from(s.root_mib) * MIB)?;
         ensure!(s.image == IMAGE, "apps.env_image");
         let _lock = registry(p).image.lock().await;
         let _pin = image(p, &b).await?;
