@@ -103,11 +103,22 @@ fn check_native_sandbox(home: &Path) -> Result<()> {
     // A successful apply alone would not catch an overly broad allow rule.
     let private = tempfile::NamedTempFile::new_in(home)?;
     let path = private.path();
-    let allowed = Path::new("/var/lib/pioneer-workspaces");
+    let allowed = Path::new("/var/lib/pioneer-workdir");
     pioneer_os_policy::spawn(|| -> Result<()> {
         use std::io::{ErrorKind, Write};
-        let mut probe = tempfile::NamedTempFile::new_in(allowed)?;
-        probe.write_all(b"pioneer")?;
+        let write_probe = |directory: &Path| -> std::io::Result<()> {
+            let mut probe = tempfile::NamedTempFile::new_in(directory)?;
+            probe.write_all(b"pioneer")?;
+            probe.as_file().sync_data()
+        };
+        // An exhausted shared quota must not prevent Gateway from restarting
+        // to free space. Only EDQUOT permits a retry on the private tmpfs.
+        if let Err(error) = write_probe(allowed) {
+            if error.kind() != ErrorKind::QuotaExceeded {
+                return Err(error.into());
+            }
+            write_probe(Path::new("/tmp"))?;
+        }
         for access in [
             fs::File::open(path),
             fs::OpenOptions::new().write(true).open(path),

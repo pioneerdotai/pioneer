@@ -10,10 +10,16 @@ from computer-use. Use the same Gateway protocol and client pairing flow.
 ## Files and account
 
 Provision the unprivileged pioneer user and group, with access to /dev/kvm via
-the kvm group. Its home is /var/lib/pioneer-agents. The system unit creates
-that directory, /var/lib/pioneer-workspaces (default working directory) and
+the kvm group. Its home is /var/lib/pioneer-home. The system unit creates
+that directory, /var/lib/pioneer-workdir (default working directory) and
 /var/lib/pioneer (Gateway state). Persist all three across upgrades. Keep
 service data on persistent storage under the respective service accounts.
+
+PioneerOS prepares the shared XFS quota before Gateway starts. Keep app
+packages and their writable data under apps, and VM state under apps-runtime.
+Classify every new runtime directory in the OS storage policy. The host
+doctor flags unknown top-level directories. Gateway uses a private tmpfs
+for /tmp capped at 10% of RAM. It disappears on service restart.
 
 Install a root-owned /etc/pioneer/gateway.toml. An empty file selects the
 production defaults. The service name and state directory are fixed. Ignore
@@ -56,11 +62,14 @@ ports for the corresponding services. Run one Gateway per deployment.
 
 Install trusted native CLI tools in /usr/bin or /usr/local/bin. Keep /var/usrlocal root-owned when /usr/local resolves there. Linux must
 support Nono with Landlock and expose usable KVM. The mandatory native
-policy is in crates/os-policy. Full Access remains subject to it. Profiles
-and workspaces are shared agent working state. Nono does not separate one
+policy is in crates/os-policy. Full Access remains subject to it. The home and working
+directories are shared by agents. Nono does not separate one
 agent from another. Turn restrictions still apply. Gateway uses the Nono Rust
 library directly. At startup it verifies that sandboxed code can write to
-the workspace directory and cannot read or write private Gateway state.
+the working directory and cannot read or write private Gateway state.
+If XFS returns EDQUOT, the positive write probe retries on the private tmpfs.
+The private-state denial checks still run. Agents may read aggregate usage
+under /run/pioneer-storage. Only the host service can update it.
 The image does not need the Nono CLI. PioneerOS supplies the kernel,
 service units, service configurations, SELinux policy and resource limits.
 
