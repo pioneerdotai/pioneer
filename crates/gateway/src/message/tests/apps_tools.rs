@@ -573,6 +573,11 @@ fn selected_apps_in_a_user_thread_over_websocket() {
             .provider_registry
             .insert("openai", model.clone())
             .unwrap();
+        // A final answer can be deferred behind earlier tool events. Run the
+        // Gateway worker that resumes projection, finalization and live delivery.
+        let projection = tokio::spawn(MessageProcessor::run_projection_delivery_resilience_worker(
+            Arc::downgrade(&processor),
+        ));
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let router = Router::new().route(
             "/ws",
@@ -609,7 +614,7 @@ fn selected_apps_in_a_user_thread_over_websocket() {
         let (mut client, _) = connect_async(format!("ws://{address}/ws")).await.unwrap();
         let thread = "appsUserThread0000001";
         let turn = "appsUserTurn000000001";
-        let mut completed = false;
+        let mut last_event = String::new();
         let mut phase = "connect";
         let result = timeout(Duration::from_secs(45), async {
             for (method, params) in [
@@ -632,32 +637,50 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                 let id = generate_test_request_id("apps",method);
                 let message = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
                 client.send(Frame::Text(message.to_string().into())).await.unwrap();
-                loop {
-                    if let Frame::Text(text) = client.next().await.unwrap().unwrap() {
-                        let value: JsonValue = serde_json::from_str(&text).unwrap();
-                        completed |= text.contains("Apps discovery completed");
-                        assert_ne!(value["method"], "turn/failed", "{value}");
-                        if value["id"] == id {
-                            assert!(value.get("error").is_none(),"{method} failed: {value}");
-                            break;
+                // The final item and the RPC acknowledgement can arrive in either order.
+                let mut acknowledged = false;
+                let mut answered = false;
+                while !acknowledged || (method == "turn/start" && !answered) {
+                    let Frame::Text(text) = client.next().await.unwrap().unwrap() else {
+                        continue;
+                    };
+                    let value: JsonValue = serde_json::from_str(&text).unwrap();
+                    if value["id"] == id {
+                        assert!(value.get("error").is_none(),"{method} failed: {value}");
+                        acknowledged = true;
+                        continue;
+                    }
+                    let Some(event) = value["method"].as_str() else { continue };
+                    last_event = event.to_owned();
+                    match event {
+                        "turn/failed" | "turn/blocked" => panic!("Apps discovery stopped: {value}"),
+                        "item/completed" => {
+                            let item: pioneer_protocol::ItemCompletedNotification =
+                                serde_json::from_value(value["params"].clone()).unwrap();
+                            answered |= item.thread_id == thread && item.turn_id == turn
+                                && matches!(item.item, pioneer_protocol::TurnItem::AgentMessage { text, .. }
+                                    if text == "Apps discovery completed");
                         }
+                        _ => {}
                     }
                 }
             }
-            phase = "provider completion";
-            while !completed {
-                if let Frame::Text(text) = client.next().await.unwrap().unwrap() {
-                    let value: JsonValue = serde_json::from_str(&text).unwrap();
-                    assert_ne!(value["method"], "turn/failed", "{value}");
-                    completed = text.contains("Apps discovery completed");
-                }
-            }
         }).await;
-        assert!(
-            result.is_ok(),
-            "Apps websocket stalled at {phase} after {} provider calls",
-            model.snapshot_requests().len()
-        );
+        projection.abort();
+        if let Err(error) = projection.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
+        if result.is_err() {
+            let status = store
+                .get_turn(thread, turn)
+                .await
+                .unwrap()
+                .map(|(_, t)| (t.status, t.error));
+            panic!(
+                "Apps websocket stalled at {phase} after {} provider calls, last event {last_event}, turn {status:?}",
+                model.snapshot_requests().len()
+            );
+        }
         let requests = model.snapshot_requests();
         for (index, (name, expected)) in [
             ("read_skill", "apps_capabilities"),
@@ -1525,6 +1548,13 @@ async fn exercise_deferred_updates(
             .unwrap()
             .is_none()
     );
+    // This fixture finishes the recording CLI turn manually. Release its
+    // foreground slot as well as the persisted execution before delivery.
+    processor
+        .thread_manager
+        .turn_finish(&thread, turn, pioneer_protocol::TurnStatus::Completed, None)
+        .await
+        .unwrap();
     store
         .update_turn_status(
             &thread,
