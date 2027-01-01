@@ -95,7 +95,30 @@ pub(crate) fn prepare(home: &Path) -> Result<()> {
         .write(true)
         .open("/dev/kvm")
         .context("Pioneer OS requires access to KVM")?;
-    pioneer_os_policy::spawn(|| Ok::<_, std::io::Error>(()))
-        .context("check mandatory native sandbox")?;
+    check_native_sandbox(home).context("check mandatory native sandbox")
+}
+
+fn check_native_sandbox(home: &Path) -> Result<()> {
+    // Open a fresh file as the same uid on both sides of the Landlock boundary.
+    // A successful apply alone would not catch an overly broad allow rule.
+    let private = tempfile::NamedTempFile::new_in(home)?;
+    let path = private.path();
+    let allowed = Path::new("/var/lib/pioneer-workspaces");
+    pioneer_os_policy::spawn(|| -> Result<()> {
+        use std::io::{ErrorKind, Write};
+        let mut probe = tempfile::NamedTempFile::new_in(allowed)?;
+        probe.write_all(b"pioneer")?;
+        for access in [
+            fs::File::open(path),
+            fs::OpenOptions::new().write(true).open(path),
+        ] {
+            ensure!(
+                matches!(access, Err(error) if error.kind() == ErrorKind::PermissionDenied),
+                "native sandbox must deny access to private Gateway state"
+            );
+        }
+        Ok(())
+    })?;
+    private.reopen()?;
     Ok(())
 }

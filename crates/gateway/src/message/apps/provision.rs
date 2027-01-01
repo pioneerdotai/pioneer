@@ -5,6 +5,9 @@ use std::{path::Path, sync::Arc};
 
 use super::architecture;
 
+#[cfg(feature = "os")]
+mod os;
+
 pub(super) fn backend(root: &Path) -> Result<Arc<LocalContext>> {
     architecture()?;
     let home = root.join("msb");
@@ -15,6 +18,9 @@ pub(super) fn backend(root: &Path) -> Result<Arc<LocalContext>> {
         home.as_os_str().as_encoded_bytes().len() + 52 < 104,
         "apps.runtime_home_too_long"
     );
+    #[cfg(feature = "os")]
+    let backend = os::backend(&home)?;
+    #[cfg(not(feature = "os"))]
     let backend = LocalContext::builder()
         .home(&home)
         .config_path(home.join("gateway.json"))
@@ -35,6 +41,7 @@ pub(super) fn backend(root: &Path) -> Result<Arc<LocalContext>> {
     }
     // Refuse ambient runtime overrides instead of using a user's engine or
     // mutating process-global SDK configuration shared with other consumers.
+    #[cfg(not(feature = "os"))]
     for path in [
         &backend.config().paths.msb,
         &backend.config().paths.libkrunfw,
@@ -45,10 +52,31 @@ pub(super) fn backend(root: &Path) -> Result<Arc<LocalContext>> {
     {
         anyhow::ensure!(path.starts_with(&home), "apps.runtime_path_redirected");
     }
+    #[cfg(feature = "os")]
+    os::prepare_state(&backend)?;
     Ok(Arc::new(backend))
 }
+
+#[cfg(feature = "os")]
+pub(super) fn ready(backend: &LocalContext) -> bool {
+    os::validate(backend).is_ok()
+}
+
+#[cfg(feature = "os")]
+pub(super) async fn prepare(
+    backend: &LocalContext,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        bail!("apps.cancelled");
+    }
+    os::validate(backend)
+}
+
+#[cfg(not(feature = "os"))]
 const RUNTIME_MARKER: &str = ".pioneer-runtime-version";
 
+#[cfg(not(feature = "os"))]
 pub(super) fn ready(backend: &LocalContext) -> bool {
     // SDK ensure_runtime accepts any complete pair, including an older release.
     microsandbox::setup::is_runtime_installed(backend.config())
@@ -56,6 +84,7 @@ pub(super) fn ready(backend: &LocalContext) -> bool {
             .is_ok_and(|version| version == microsandbox::setup::InstallOptions::default().version)
 }
 
+#[cfg(not(feature = "os"))]
 pub(super) async fn prepare(
     backend: &LocalContext,
     cancel: &tokio_util::sync::CancellationToken,
