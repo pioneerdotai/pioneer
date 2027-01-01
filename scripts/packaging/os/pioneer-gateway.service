@@ -1,9 +1,9 @@
 [Unit]
 Description=Pioneer OS Gateway
 Wants=network-online.target
-Requires=pioneer-postgres.service pioneer-kividb.service
+Requires=pioneer-storage.service pioneer-postgres.service pioneer-kividb.service
 Wants=pioneer-livekit.service
-After=network-online.target pioneer-postgres.service pioneer-kividb.service pioneer-livekit.service
+After=pioneer-storage.service network-online.target pioneer-postgres.service pioneer-kividb.service pioneer-livekit.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -23,7 +23,7 @@ TimeoutStopSec=120s
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-PrivateTmp=yes
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,mode=1777,size=10%
 ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes

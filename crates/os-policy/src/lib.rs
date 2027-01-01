@@ -18,6 +18,8 @@ const READ: &[&str] = &[
     "/usr",
     "/var/usrlocal",
     "/var/lib/pioneer/skills",
+    // Read the published host counters across atomic status file replacements.
+    "/run/pioneer-storage",
     "/etc/ssl/certs",
     "/etc/pki/ca-trust/extracted",
     "/etc/pki/tls/certs",
@@ -199,6 +201,11 @@ mod tests {
             assert!(!permits(Path::new(path), false));
             assert!(!permits(Path::new(path), true));
         }
+        let counters = Path::new("/run/pioneer-storage/status.json");
+        assert!(permits(counters, false));
+        assert!(!permits(counters, true));
+        assert!(permits(Path::new("/var/lib/pioneer-home/.cache"), true));
+        assert!(!permits(Path::new("/var/lib/pioneer-workdir-old"), true));
         let ws = Path::new(ARTIFACTS).join("workspace");
         assert!(permits(&ws.join("output/test"), true));
         assert!(permits(&ws.join("materialized/test"), false));
@@ -208,5 +215,9 @@ mod tests {
         assert!(!permits(Path::new("/usr/bin/git"), true));
         assert!(permits(Path::new("/var/lib/pioneer-workdir/file"), true));
         assert!(permits(Path::new("/var/lib/pioneer-home/file"), true));
+        assert!(permits(
+            Path::new("/var/lib/pioneer-workdir/project/file"),
+            true
+        ));
     }
 }
