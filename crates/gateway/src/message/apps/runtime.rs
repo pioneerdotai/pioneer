@@ -459,6 +459,18 @@ impl MessageProcessor {
         self.app_runtime.failures.lock().await.remove(app);
         Ok(retried_cleanup)
     }
+
+    pub(crate) async fn microsandbox_backend(&self) -> Result<Arc<microsandbox::LocalContext>> {
+        let backend = self
+            .app_runtime
+            .backend
+            .get_or_try_init(|| async {
+                provision::backend(&self.artifact_runtime_home.join("apps-runtime"))
+            })
+            .await?;
+        Ok(backend.clone())
+    }
+
     pub(crate) async fn start_app_runtimes(&self) {
         let mut worker = self.app_runtime.worker.lock().await;
         if worker.is_some() {
@@ -477,14 +489,7 @@ impl MessageProcessor {
                     return;
                 }
                 let recovery = async {
-                    let backend = owner
-                        .app_runtime
-                        .backend
-                        .get_or_try_init(|| async {
-                            provision::backend(&owner.artifact_runtime_home.join("apps-runtime"))
-                        })
-                        .await?
-                        .clone();
+                    let backend = owner.microsandbox_backend().await?;
                     provision::recover(backend, &child).await
                 }
                 .await;

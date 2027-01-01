@@ -10,10 +10,16 @@ from computer-use. Use the same Gateway protocol and client pairing flow.
 ## Files and account
 
 Provision the unprivileged pioneer user and group, with access to /dev/kvm via
-the kvm group. Its home is /var/lib/pioneer-agents. The system unit creates
-that directory, /var/lib/pioneer-workspaces (default working directory) and
+the kvm group. Its home is /var/lib/pioneer-home. The system unit creates
+that directory, /var/lib/pioneer-workdir (default working directory) and
 /var/lib/pioneer (Gateway state). Persist all three across upgrades. Keep
 service data on persistent storage under the respective service accounts.
+
+PioneerOS prepares the shared XFS quota before Gateway starts. Keep app
+packages and their writable data under apps, and VM state under apps-runtime.
+Classify every new runtime directory in the OS storage policy. The host
+doctor flags unknown top-level directories. Gateway uses a private tmpfs
+for /tmp capped at 10% of RAM. It disappears on service restart.
 
 Install a root-owned /etc/pioneer/gateway.toml. An empty file selects the
 production defaults. The service name and state directory are fixed. Ignore
@@ -56,16 +62,49 @@ ports for the corresponding services. Run one Gateway per deployment.
 
 Install trusted native CLI tools in /usr/bin or /usr/local/bin. Keep /var/usrlocal root-owned when /usr/local resolves there. Linux must
 support Nono with Landlock and expose usable KVM. The mandatory native
-policy is in crates/os-policy. Full Access remains subject to it. Profiles
-and workspaces are shared agent working state. Nono does not separate one
-agent from another. Turn restrictions still apply. Apps and Workflow Code
-continue to use Microsandbox under the private Gateway runtime home.
-The OS image must supply its kernel, service units, service configurations,
-SELinux policy and resource limits.
+policy is in crates/os-policy. Full Access remains subject to it. The home and working
+directories are shared by agents. Nono does not separate one
+agent from another. Turn restrictions still apply. Gateway uses the Nono Rust
+library directly. At startup it verifies that sandboxed code can write to
+the working directory and cannot read or write private Gateway state.
+If XFS returns EDQUOT, the positive write probe retries on the private tmpfs.
+The private-state denial checks still run. Agents may read aggregate usage
+under /run/pioneer-storage. Only the host service can update it.
+The image does not need the Nono CLI. PioneerOS supplies the kernel,
+service units, service configurations, SELinux policy and resource limits.
+
+## Microsandbox
+
+Install the SDK's pinned runtime release under `/usr/libexec/pioneer/msb`.
+Ship `msb` and `agentd` with mode 0755 and `libkrunfw.so` and `gateway.json`
+with mode 0644. Use regular files owned by root. Verify the three release
+assets against their pinned digests when building the image.
+
+```json
+{
+  "paths": {
+    "msb": "/usr/libexec/pioneer/msb/msb",
+    "agentd": "/usr/libexec/pioneer/msb/agentd",
+    "libkrunfw": "/usr/libexec/pioneer/msb/libkrunfw.so"
+  }
+}
+```
+
+Gateway checks the resolved paths and the version embedded in `msb` before
+accepting connections. Upgrade the runtime and Gateway together. The OS
+edition never installs a replacement. Apps and Workflow Code share private
+state under `/var/lib/pioneer/apps-runtime/msb`. Guest OCI images have a
+separate cache. Populate it before running those workloads offline.
 
 ## Integration acceptance
 
-On a disposable installation verify service startup and device pairing with
+On a disposable installation, start with an empty Microsandbox home and
+block outbound traffic. Confirm Gateway starts without creating a private
+runtime. Run a guest from a local root filesystem or a cached image. Check
+that a missing agent, an incompatible executable or a redirected runtime
+path prevents startup without a download.
+
+Verify service startup and device pairing with
 both clients. Run a native CLI turn and a built-in turn with Full Access.
 Verify workspace writes, denied reads of a test credential, denied system
 writes, and persistence after Gateway restart. Exercise an App database,

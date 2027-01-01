@@ -95,7 +95,41 @@ pub(crate) fn prepare(home: &Path) -> Result<()> {
         .write(true)
         .open("/dev/kvm")
         .context("Pioneer OS requires access to KVM")?;
-    pioneer_os_policy::spawn(|| Ok::<_, std::io::Error>(()))
-        .context("check mandatory native sandbox")?;
+    check_native_sandbox(home).context("check mandatory native sandbox")
+}
+
+fn check_native_sandbox(home: &Path) -> Result<()> {
+    // Open a fresh file as the same uid on both sides of the Landlock boundary.
+    // A successful apply alone would not catch an overly broad allow rule.
+    let private = tempfile::NamedTempFile::new_in(home)?;
+    let path = private.path();
+    let allowed = Path::new("/var/lib/pioneer-workdir");
+    pioneer_os_policy::spawn(|| -> Result<()> {
+        use std::io::{ErrorKind, Write};
+        let write_probe = |directory: &Path| -> std::io::Result<()> {
+            let mut probe = tempfile::NamedTempFile::new_in(directory)?;
+            probe.write_all(b"pioneer")?;
+            probe.as_file().sync_data()
+        };
+        // An exhausted shared quota must not prevent Gateway from restarting
+        // to free space. Only EDQUOT permits a retry on the private tmpfs.
+        if let Err(error) = write_probe(allowed) {
+            if error.kind() != ErrorKind::QuotaExceeded {
+                return Err(error.into());
+            }
+            write_probe(Path::new("/tmp"))?;
+        }
+        for access in [
+            fs::File::open(path),
+            fs::OpenOptions::new().write(true).open(path),
+        ] {
+            ensure!(
+                matches!(access, Err(error) if error.kind() == ErrorKind::PermissionDenied),
+                "native sandbox must deny access to private Gateway state"
+            );
+        }
+        Ok(())
+    })?;
+    private.reopen()?;
     Ok(())
 }

@@ -58,6 +58,11 @@ class GatewayOsTests(unittest.TestCase):
                 self.assertTrue((archive.getinfo("pioneer").external_attr >> 16) & 0o111)
                 unit = archive.read("pioneer-gateway.service").decode()
                 self.assertIn("User=pioneer", unit)
+                self.assertIn("StateDirectory=pioneer pioneer-home pioneer-workdir", unit)
+                self.assertIn("Environment=HOME=/var/lib/pioneer-home", unit)
+                self.assertIn("WorkingDirectory=/var/lib/pioneer-workdir", unit)
+                self.assertIn("Requires=pioneer-storage.service", unit)
+                self.assertIn("TemporaryFileSystem=/tmp:rw,nosuid,nodev,mode=1777,size=10%", unit)
                 self.assertIn("ExecStart=/usr/lib/pioneer/pioneer gateway-service", unit)
             for field in ("postgres", "kividb", "livekit", "prepared"):
                 setattr(args, field, root)
