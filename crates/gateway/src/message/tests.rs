@@ -2778,6 +2778,17 @@ pub(super) async fn setup_cli_runtime_skill_preflight_harness(
     .await
 }
 
+const DEFAULT_CLI_SYSTEM_GUIDES: &[&str] = &[
+    "tasks",
+    "subagents",
+    "html",
+    "threads",
+    "workflows",
+    "secrets",
+    #[cfg(feature = "os")]
+    "browser",
+];
+
 pub(super) async fn setup_postgres_cli_runtime_skill_preflight_harness(
     fixture: &pioneer_postgres_test::TestDatabase,
     runtime_kind: CLIAgentRuntimeKind,
@@ -2909,10 +2920,7 @@ async fn setup_cli_runtime_skill_preflight_harness_with_workspace(
     for entry in
         crate::system_skills::bundled_system_skill_catalog_entries(&harness.system_root).unwrap()
     {
-        if matches!(
-            entry.slug.as_str(),
-            "tasks" | "subagents" | "html" | "threads" | "workflows" | "secrets"
-        ) {
+        if DEFAULT_CLI_SYSTEM_GUIDES.contains(&entry.slug.as_str()) {
             let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../resources/skills/pioneer")
                 .join(&entry.slug);
@@ -3271,7 +3279,7 @@ async fn capability_persistence_order_impl() {
                 "threads_turn_start",
             ];
             let expected_mcp_bindings =
-                2 + if cfg!(feature = "computer-use") {
+                2 + usize::from(cfg!(feature = "os")) + if cfg!(feature = "computer-use") {
                     pioneer_protocol::CUA_TOOL_NAMES.len()
                 } else {
                     0
@@ -3312,8 +3320,8 @@ async fn capability_persistence_order_impl() {
                     turn_id: committed_turn_id,
                     bindings,
                     ..
-                } if committed_turn_id == turn_id && bindings.len() == 8
-                    && bindings.iter().filter(|binding| binding.source_kind == "system").count() == 6
+                } if committed_turn_id == turn_id && bindings.len() == 2 + DEFAULT_CLI_SYSTEM_GUIDES.len()
+                    && bindings.iter().filter(|binding| binding.source_kind == "system").count() == DEFAULT_CLI_SYSTEM_GUIDES.len()
                     && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "html")
                     && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "threads")
                     && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "workflows" && binding.resolved_reason == "implicit")
@@ -3349,6 +3357,8 @@ async fn capability_persistence_order_impl() {
                 ] {
                     assert!(required.contains(name));
                 }
+                assert_eq!(required.contains("pioneer-system-browser"), cfg!(feature = "os"));
+                assert!(!required.contains("# Pioneer Browser"));
                 assert!(!required.contains("# alpha"));
                 assert!(!required.contains("# beta"));
                 let saved_skills = saved_mapping["input"]
@@ -3572,7 +3582,10 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
             let first_receipt_bytes = first_receipt_snapshot.unwrap();
             let first_receipt =
                 pioneer_skills::read_external_runtime_receipt(&receipt_path).unwrap();
-            assert_eq!(first_receipt.entries.len(), 7);
+            assert_eq!(
+                first_receipt.entries.len(),
+                1 + DEFAULT_CLI_SYSTEM_GUIDES.len()
+            );
             assert_eq!(first_receipt.entries[0].skill_id, lifecycle_id);
             assert_eq!(first_receipt.entries[0].owner.as_deref(), Some("tests"));
             assert_eq!(first_receipt.entries[0].slug, "lifecycle");
@@ -3670,15 +3683,8 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
                 .find_turn_skill_bindings(&zero_turn)
                 .await
                 .expect("must read zero-skill CLI runtime turn bindings");
-            assert_eq!(zero_bindings.len(), 6);
-            for slug in [
-                "tasks",
-                "subagents",
-                "html",
-                "threads",
-                "workflows",
-                "secrets",
-            ] {
+            assert_eq!(zero_bindings.len(), DEFAULT_CLI_SYSTEM_GUIDES.len());
+            for &slug in DEFAULT_CLI_SYSTEM_GUIDES {
                 assert!(
                     zero_bindings
                         .iter()
@@ -3697,6 +3703,59 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
         .await
         .unwrap();
     }
+}
+
+#[cfg(feature = "os")]
+#[test]
+fn os_browser_is_available_without_mcp_and_explicit_selection_wins() {
+    run_standard_stack_message_test("OS browser selection", async {
+        pioneer_postgres_test::with_database(async |fixture| {
+            let harness = setup_postgres_cli_runtime_skill_preflight_harness(
+                fixture,
+                CLIAgentRuntimeKind::Codex,
+                false,
+            )
+            .await;
+            let mcp = pioneer_agent::AgentMcpAvailability::default();
+            let implicit = harness
+                .processor
+                .resolve_cli_runtime_skill_attachments(&harness.workspace_id, &[], &mcp, &[])
+                .await
+                .unwrap();
+            assert_eq!(implicit.len(), 1);
+            assert!(pioneer_skills::policy::is_os_browser_guide(
+                &implicit[0].definition
+            ));
+            assert_eq!(
+                implicit[0].reason,
+                pioneer_skills::SkillResolvedReason::Implicit
+            );
+            let skill_id = implicit[0].skill_id.clone();
+            let attachment = crate::cli_runtime::skills::CliRuntimeSkillAttachment {
+                capability_id: format!("skill:{skill_id}"),
+                label: Some("pioneer/browser".into()),
+                skill_id,
+            };
+            let explicit = harness
+                .processor
+                .resolve_cli_runtime_skill_attachments(
+                    &harness.workspace_id,
+                    &[attachment],
+                    &mcp,
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(explicit.len(), 1);
+            assert_eq!(
+                explicit[0].reason,
+                pioneer_skills::SkillResolvedReason::ExplicitCapability
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
 }
 
 #[test]
@@ -3720,7 +3779,11 @@ fn cli_domain_guides_resolve_without_task_tools_or_explicit_attachments() {
                     )
                     .await
                     .expect("the matching guide must resolve independently");
-                assert_eq!(resolved.len(), 1);
+                assert_eq!(resolved.len(), 1 + usize::from(cfg!(feature = "os")));
+                #[cfg(feature = "os")]
+                assert!(pioneer_skills::policy::is_os_browser_guide(
+                    &resolved[1].definition
+                ));
                 let identity = &resolved[0].definition.identity;
                 assert_eq!(
                     identity.source_kind,
@@ -31546,8 +31609,8 @@ fn composer_cli_skill_pack_matches_individual_members_and_preserves_presentation
                         .list_turn_skill_bindings(&lineage.child_turn_id)
                         .await
                         .unwrap();
-                    assert_eq!(bindings.len(), skill_ids.len() + 6);
-                    for slug in ["tasks", "subagents", "html", "threads", "workflows", "secrets"] {
+                    assert_eq!(bindings.len(), skill_ids.len() + DEFAULT_CLI_SYSTEM_GUIDES.len());
+                    for &slug in DEFAULT_CLI_SYSTEM_GUIDES {
                         assert!(bindings.iter().any(|binding| {
                             binding.source_kind == "system"
                                 && binding.skill_owner.as_deref() == Some("pioneer")
@@ -39530,14 +39593,10 @@ async fn cli_task_bootstrap_honors_empty_parent_context_policy_impl() {
             .iter()
             .map(|export| export["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec![
-            "pioneer-system-tasks",
-            "pioneer-system-subagents",
-            "pioneer-system-html",
-            "pioneer-system-threads",
-            "pioneer-system-workflows",
-            "pioneer-system-secrets"
-        ]
+        DEFAULT_CLI_SYSTEM_GUIDES
+            .iter()
+            .map(|slug| format!("pioneer-system-{slug}"))
+            .collect::<Vec<_>>()
     );
     let adapter_messages = adapter_input
         .iter()

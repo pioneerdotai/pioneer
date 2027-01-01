@@ -5790,7 +5790,8 @@ impl MessageProcessor {
             let required = crate::cli_runtime::skills::implicit_orchestration_skills(
                 combined_preflight_input.mcp_projection.as_ref(),
             );
-            let (skill_install_plans, resolved_skill_bindings) = if attachments.is_empty()
+            let (skill_install_plans, resolved_skill_bindings) = if !cfg!(feature = "os")
+                && attachments.is_empty()
                 && required.is_empty()
             {
                 (Vec::new(), Vec::new())
@@ -16134,6 +16135,8 @@ mod tests {
                 "html",
                 "workflows",
                 "secrets",
+                #[cfg(feature = "os")]
+                "browser",
             ] {
                 assert!(
                     prepared

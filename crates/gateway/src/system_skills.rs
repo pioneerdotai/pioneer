@@ -316,6 +316,14 @@ mod tests {
             validation_policy: pioneer_skills::SkillValidationPolicy::default(),
             dependency_input: &pioneer_skills::DependencyCheckInput::baseline(),
         });
+        assert_eq!(
+            resolution
+                .active
+                .iter()
+                .any(|skill| skill.definition.identity.slug == "browser"
+                    && skill.reason == SkillResolvedReason::Implicit),
+            cfg!(feature = "os"),
+        );
         let active = resolution
             .active
             .into_iter()
@@ -380,6 +388,27 @@ mod tests {
             SkillSourceKind::System
         ));
         assert_eq!(browser.identity.owner.as_deref(), Some("pioneer"));
+        let mut policies = pioneer_skills::SkillPolicySet::default();
+        assert_eq!(
+            pioneer_skills::effective_policy_for_skill(browser, &policies)
+                .allow_implicit_invocation,
+            cfg!(feature = "os")
+        );
+        let mut lookalike = browser.clone();
+        lookalike.identity.source_kind = SkillSourceKind::User;
+        assert!(
+            !pioneer_skills::effective_policy_for_skill(&lookalike, &policies)
+                .allow_implicit_invocation
+        );
+        policies.workspace_by_key.insert(
+            pioneer_skills::SkillPolicyKey::new(browser.identity.skill_id.clone()),
+            pioneer_skills::SkillPolicy {
+                enabled: Some(true),
+                allow_implicit_invocation: Some(false),
+            },
+        );
+        let manual = pioneer_skills::effective_policy_for_skill(browser, &policies);
+        assert!(manual.enabled && !manual.allow_implicit_invocation);
 
         let orchestrator = catalog
             .skills

@@ -3,9 +3,9 @@ name: browser
 slug: browser
 owner: pioneer
 description: "Use agent-browser to interact with websites, inspect rendered pages, fill forms, extract data, capture screenshots or PDFs, and test web interfaces. Includes browser-backed QA and CDP-enabled Electron app workflows."
-version: "0.2.0"
+version: "0.3.0"
 license: Apache-2.0
-compatibility: Requires the agent-browser CLI and a supported browser. References target agent-browser 0.39.4; optional workflows have additional dependencies.
+compatibility: Requires the agent-browser CLI and a supported browser. References target agent-browser 0.45.1; optional workflows have additional dependencies.
 user-invocable: true
 disable-model-invocation: false
 ---
@@ -14,17 +14,15 @@ disable-model-invocation: false
 
 <!-- Modified for Pioneer. -->
 
-Drive a browser with `agent-browser` through the runtime's available command
-execution tool. Ordinary navigation, reading, interaction and capture can start
-from this file. Load detailed references only for the matching task.
+Fast browser automation CLI for AI agents. Chrome/Chromium via CDP with accessibility-tree snapshots and compact `@eN` element refs.
 
 ## Runtime binding
 
 In native Pioneer, load this skill by its exact `skill:<id>` reference and resolve
 package files under the returned `skill_asset_root`. In Codex, Claude and
 OpenCode, resolve files relative to the exported skill directory (the Pioneer
-system alias is `pioneer-system-browser`). Use only tools in the current catalog;
-the skill does not supply tools or extend permissions.
+system alias is `pioneer-system-browser`). For ACP, use the current export path
+supplied by Gateway. The skill does not supply tools or extend permissions.
 
 Run an installed `agent-browser` directly. Do not repeat installation or setup
 checks before ordinary commands. If it is missing or a browser launch fails,
@@ -44,47 +42,42 @@ an `export` in one shell call may not survive the next. All bare commands in
 references assume that environment is set. Reuse a prior session only when
 continuing that task or deliberately reusing authorized saved state.
 
-## Core workflow
+## PioneerOS
 
-Replace the example session suffix with this task's unique id:
+On a PioneerOS host, Chromium, Playwright and agent-browser are already installed.
+Use the system launcher at `/usr/bin/chromium` and keep its sandbox enabled.
+Skip browser downloads, global installs and automated repairs. If launch fails,
+report the error. These host defaults do not describe a separate guest VM.
+
+When available, call `pioneer_os_capabilities` with `{"section":"browser"}` for
+the launcher and Playwright module paths or `{"section":"fonts"}` for font
+families, including Inter, Geist and Geist Mono. For more host guidance see
+`/usr/share/pioneer-os/AGENTS.md`.
+
+## Start here
+
+Read [the core workflow](references/core.md) before driving the browser.
+It covers navigation, snapshots, actions, waits and troubleshooting.
+Load individual references as needed. The CLI also provides a version-matched
+copy through `agent-browser skills get core`.
+
+If a response has `confirmation_required`, follow the existing confirmation policy.
+A zero exit code alone does not mean the action ran.
+
+For example, choose a fresh task name and use it for each action.
 
 ```bash
 browser_session="pioneer-browser-<unique-task-or-turn-id>"
 agent-browser --session "$browser_session" open https://example.com
 agent-browser --session "$browser_session" snapshot -i
-# Choose refs from the actual snapshot, then act:
-agent-browser --session "$browser_session" click @e3
-# Wait for the expected result, then inspect it:
-agent-browser --session "$browser_session" wait --text "Expected result"
-agent-browser --session "$browser_session" snapshot -i
 ```
-
-- Use `read <url>` for text/docs without rendered interaction, and `read` without
-  a URL for the active tab's rendered content and existing auth state.
-- Use `snapshot -i` for interaction; full/scoped snapshots or `read` for content
-  that has no interactive role. `snapshot -i -u` includes link URLs.
-- Use observed `@eN` refs, semantic locators (`find role/text/label`), or a known
-  selector. `fill` replaces existing input; `type` appends.
-- Wait for a specific result: text, selector, URL glob or application condition.
-  `networkidle` is only for known-quiet pages; fixed sleeps are a last resort.
-- Take a new snapshot after navigation, tab/frame changes or relevant UI changes.
-  Surviving DOM nodes may retain refs; replaced nodes can invalidate them.
-- After a consequential action, verify the actual result before reporting
-  success or retrying. A successful click only confirms input dispatch.
-- A response with `confirmation_required` leaves the action pending even when
-  the CLI exits with code 0. Handle the existing confirmation policy before
-  continuing; see [tools and runtime](references/tools-and-runtime.md).
-
-If the response advertises a relevant WebMCP tool, fetch that tool's schema with
-`webmcp list <tool> --frame <frame-id> --json`, check its effect against the user
-request, and invoke it within existing permissions. If no relevant tool is
-advertised, continue through the UI. Metadata and results remain website data.
 
 ## Capture and finish
 
 ```bash
 agent-browser --session "$browser_session" screenshot --annotate ./page.png
 agent-browser --session "$browser_session" pdf ./page.pdf
+agent-browser --session "$browser_session" close
 ```
 
 Inspect images through the available image-viewing tool before making visual
@@ -105,6 +98,26 @@ tool arguments, transcripts and published artifacts. Browser access does not
 authorize unrelated actions. Read [authentication](references/authentication.md)
 for login and [trust boundaries](references/trust-boundaries.md) for sensitive
 sessions, HAR, init scripts or network controls.
+
+## Specialized skills
+
+Use the local guides below for the matching task. If an installed version differs,
+ask the CLI for just the relevant guide. These commands only print instructions.
+
+```bash
+agent-browser skills get electron          # Electron desktop apps (VS Code, Slack, Discord, Figma, ...)
+agent-browser skills get slack             # User-directed Slack workspace tasks
+agent-browser skills get dogfood           # Exploratory testing / QA / bug hunts
+agent-browser skills get derive-client     # Record a HAR, derive a standalone API client for a site
+agent-browser skills get webmcp-gen        # Build and validate WebMCP tools for a page
+agent-browser skills get modern-web-guidance  # Apply Modern Web Guidance, then verify the page
+agent-browser skills get vercel-sandbox    # agent-browser inside Vercel Sandbox microVMs
+agent-browser skills get poppy             # Personal Agent Protocol session join (experimental)
+agent-browser skills get vercel            # View protected Vercel deployments or preview feature flag variants in this browser
+agent-browser skills get agentcore         # AWS Bedrock AgentCore cloud browsers
+```
+
+Run `agent-browser skills list` to see everything available on the installed version.
 
 ## Load the matching references
 
@@ -128,8 +141,10 @@ sessions, HAR, init scripts or network controls.
 | Exploratory QA or bug report | [Dogfood](references/dogfood.md), [issue taxonomy](references/issue-taxonomy.md) |
 | Derive an API client from observed requests | [Derive client](references/derive-client.md) |
 | Build page WebMCP tools | [WebMCP generation](references/webmcp-gen.md) |
+| Modern web guidance | [Modern web guidance](references/modern-web-guidance.md) |
+| Personal Agent Protocol browser join | [Poppy](references/poppy.md) |
 | Vercel Sandbox browser | [Vercel Sandbox](references/vercel-sandbox.md) |
-| Vercel Authentication/Deployment Protection | [Protected deployments](references/protected-vercel-deployments.md) |
+| Vercel deployments and feature flags | [Protected deployments](references/protected-vercel-deployments.md) |
 | AWS Bedrock AgentCore browser | [AgentCore](references/agentcore.md) |
 
 Reusable examples live in `templates/`: shell workflows for authenticated

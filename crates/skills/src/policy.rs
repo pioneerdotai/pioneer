@@ -85,11 +85,32 @@ pub fn apply_skill_policy_constraints(
     }
 }
 
+/// Only the bundled browser guide gets the PioneerOS default. A user skill
+/// named browser must never be promoted to an implicit system instruction.
+#[cfg(feature = "os")]
+pub fn is_os_browser_guide(skill: &SkillDefinition) -> bool {
+    skill.identity.source_kind == SkillSourceKind::System
+        && skill.identity.owner.as_deref() == Some("pioneer")
+        && skill.identity.slug == "browser"
+        && skill.identity.skill_id.as_str() == "24ZiAJnkBQ3WtGYx7XGeh"
+}
+
 pub fn effective_policy_for_skill(
     skill: &SkillDefinition,
     set: &SkillPolicySet,
 ) -> EffectiveSkillPolicy {
     let mut effective = merge_policy(&skill.identity.skill_id, set);
+    // The browser is available by default, but remains user-configurable.
+    #[cfg(feature = "os")]
+    if is_os_browser_guide(skill)
+        && set
+            .workspace_by_key
+            .get(&SkillPolicyKey::new(skill.identity.skill_id.clone()))
+            .and_then(|policy| policy.allow_implicit_invocation)
+            .is_none()
+    {
+        effective.allow_implicit_invocation = true;
+    }
     apply_skill_policy_constraints(skill, &mut effective);
     effective
 }

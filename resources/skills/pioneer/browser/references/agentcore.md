@@ -15,7 +15,7 @@ keys, session tokens or credential-export output.
 
 ## Credentials and configuration
 
-Upstream 0.39.4 resolves credentials from:
+The AgentCore provider resolves credentials from:
 
 1. Existing `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, with
    `AWS_SESSION_TOKEN` when needed.

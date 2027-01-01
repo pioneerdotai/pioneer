@@ -2532,7 +2532,14 @@ fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
         CLIAgentRuntimeKind::Claude,
         CLIAgentRuntimeKind::OpenCode,
     ] {
-        for user_name in ["tasks", "subagents", "workflows", "secrets"] {
+        for user_name in [
+            "tasks",
+            "subagents",
+            "workflows",
+            "secrets",
+            #[cfg(feature = "os")]
+            "browser",
+        ] {
             // Release this case's PostgreSQL pools before opening the next fixture.
             run_standard_stack_message_test("CLI orchestration skill name isolation", async move {
                 let harness = setup_cli_runtime_skill_preflight_harness(kind, false).await;
@@ -2597,16 +2604,9 @@ fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
                         label: Some(format!("tests/{user_name}")),
                     }]
                 );
-                assert_eq!(bindings.len(), 7);
+                assert_eq!(bindings.len(), 1 + DEFAULT_CLI_SYSTEM_GUIDES.len());
                 assert!(bindings.iter().any(|binding| binding.skill_id == user_id && binding.source_kind == "user"));
-                for slug in [
-                    "tasks",
-                    "subagents",
-                    "html",
-                    "threads",
-                    "workflows",
-                    "secrets",
-                ] {
+                for &slug in DEFAULT_CLI_SYSTEM_GUIDES {
                     assert!(
                         bindings
                             .iter()
@@ -2697,15 +2697,8 @@ fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
                             .unwrap()
                             .unwrap();
                     let exports = exports.as_array().unwrap();
-                    assert_eq!(exports.len(), 6);
-                    for slug in [
-                        "tasks",
-                        "subagents",
-                        "html",
-                        "threads",
-                        "workflows",
-                        "secrets",
-                    ] {
+                    assert_eq!(exports.len(), DEFAULT_CLI_SYSTEM_GUIDES.len());
+                    for &slug in DEFAULT_CLI_SYSTEM_GUIDES {
                         let name = format!("pioneer-system-{slug}");
                         let export = exports
                             .iter()
@@ -2989,17 +2982,10 @@ fn cli_tasks_share_authorization_schemas_skills_and_durable_replay_for_all_provi
                 .unwrap();
             assert_eq!(
                 skills.len(),
-                6,
+                DEFAULT_CLI_SYSTEM_GUIDES.len(),
                 "system skills are automatic even without user attachments"
             );
-            for slug in [
-                "tasks",
-                "subagents",
-                "html",
-                "threads",
-                "workflows",
-                "secrets",
-            ] {
+            for &slug in DEFAULT_CLI_SYSTEM_GUIDES {
                 assert!(
                     skills
                         .iter()

@@ -5,6 +5,12 @@
 Load this after a missing command, launch failure or actual
 browser problem, not before every browser action.
 
+## PioneerOS
+
+Use `agent-browser doctor --offline --quick` for diagnosis. If the OS launcher is
+missing or fails to start, report the error and stop. The installation and
+host configuration steps below are for other environments.
+
 ## Diagnose the failure
 
 Use the task's named session for session-specific commands. Start with the

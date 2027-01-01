@@ -1,156 +1,161 @@
-# Protected Vercel deployments
+# Vercel deployments
 
 <!-- Modified for Pioneer. -->
 
-Use this guide when a target is behind Vercel Authentication, SSO or Deployment
-Protection. Prefer the caller's existing Vercel identity and short-lived OIDC
-access where supported. Keep the deployment's protection intact; making a
-domain public is not ordinary browser setup.
+Follow [Pioneer Browser](../SKILL.md) for permissions, credentials and cleanup.
+Use a unique session per task. Bare commands assume `AGENT_BROWSER_SESSION`
+is set in each shell. On PioneerOS use the installed browser without downloading
+or replacing it.
 
-Use the task's unique `$browser_session` throughout. Read
-[authentication](authentication.md) and [tools and runtime](tools-and-runtime.md)
-for private credentials, execution processes and version differences.
+Reach a Vercel deployment as the user asked to see it without changing what anyone else sees. Pass protection and flag overrides on this browser's requests; changing project settings or a flag's served variant needs explicit approval.
 
-## Same-project Preview access
+## Deployment Protection
 
-A local development token for the target project normally reaches that
-project's protected Preview deployment through its default Trusted Sources
-self-access rule. Verify the intended target, project and scope first.
+Use the caller's existing Vercel identity and a short-lived OIDC token. Do not disable Deployment Protection, make the deployment public, or ask for a static bypass secret first.
+
+### Same-project preview
+
+A local development token for the target project can access that project's protected Preview deployments through the default Trusted Sources self-access rule. No Trusted Sources configuration is normally required.
+
+Confirm the local identity and Vercel CLI version:
 
 ```bash
 vc whoami
 vc --version
 ```
 
-The upstream workflow requires Vercel CLI **53.3.0 or newer** for
-`vc project token`. Versions 50.25.0 through 53.2.x write the token to stderr,
-which can leak into logs while leaving command substitution empty. Do not mint
-or recover tokens from stderr on those versions. Use a supported installed
-version or an authorized upgrade path; do not silently replace a shared CLI.
+Require Vercel CLI `53.3.0` or newer before running `vc project token`. Versions `50.25.0` through `53.2.x` write the token to stderr, so command substitution captures nothing and the credential can appear in logs. If the installed version is older, stop and ask the user to upgrade it. Do not attempt to capture or recover the token from stderr.
 
-Set `$VERCEL_PROJECT`, `$VERCEL_SCOPE` and `$VERCEL_PREVIEW_URL` from verified
-project/deployment context. In a directory with a verified `.vercel/project.json`
-link, omitting the project name is also supported. Do not run `vc link` merely
-to obtain a token: the upstream CLI can also pull development variables into
-`.env.local`. Ask for project/scope only when the available context cannot
-identify them safely.
+Set the target project and scope explicitly. If they cannot be inferred safely, ask the user. In a directory whose existing `.vercel/project.json` link has been verified against the target, `vc project token` without a project name is also valid. Do not run `vc link` merely to get an OIDC token: current Vercel CLI versions also pull development variables into `.env.local` when linking.
 
-The following wrapper keeps the minted token and command output out of the
-transcript. Its inputs identify the authorized deployment, not secret values:
+Create a named browser session, mint a development OIDC token with the Vercel CLI, then inject it without printing or persisting it:
 
 ```bash
-python3 - "$browser_session" "$VERCEL_PREVIEW_URL" "$VERCEL_PROJECT" "$VERCEL_SCOPE" <<'PY'
-import json
-import subprocess
-import sys
+export AGENT_BROWSER_SESSION="$(agent-browser session id --scope worktree --prefix vercel-preview)"
+export VERCEL_PREVIEW_URL="https://my-app.vercel.app"
+export VERCEL_PROJECT="my-app"
+export VERCEL_SCOPE="my-team"
 
-session, target, project, scope = sys.argv[1:]
-mint = subprocess.run(
-    ["vc", "project", "token", project, "--scope", scope],
-    capture_output=True, text=True,
+(
+  TOKEN="$(vc project token "$VERCEL_PROJECT" --scope "$VERCEL_SCOPE")"
+  test -n "$TOKEN"
+  agent-browser open "$VERCEL_PREVIEW_URL" --headers \
+    "{\"x-vercel-trusted-oidc-idp-token\":\"$TOKEN\"}"
 )
-if mint.returncode != 0 or not mint.stdout.strip():
-    raise SystemExit("Token minting failed; inspect only redacted diagnostics.")
-token = mint.stdout.strip()
-headers = json.dumps({"x-vercel-trusted-oidc-idp-token": token})
-opened = subprocess.run(
-    ["agent-browser", "--session", session, "--json", "open", target, "--headers", headers],
-    capture_output=True, text=True,
-)
-if opened.returncode != 0:
-    raise SystemExit("Authenticated open failed; inspect only redacted diagnostics.")
-try:
-    result = json.loads(opened.stdout)
-except (ValueError, TypeError):
-    raise SystemExit("Authenticated open returned no usable status; inspect redacted diagnostics.")
-if not isinstance(result, dict) or result.get("success") is not True:
-    raise SystemExit("Authenticated open did not succeed.")
-data = result.get("data")
-if isinstance(data, dict) and data.get("confirmation_required") is True:
-    raise SystemExit("Open is pending the configured CLI confirmation; handle that gate before continuing.")
-print("Authenticated open completed; verify the actual page in this session.")
-PY
-agent-browser --session "$browser_session" snapshot -i
+
+agent-browser snapshot -i
 ```
 
-Run credential-bearing subprocesses only through the existing trusted runtime;
-do not log expanded argument arrays or enable shell/process tracing around
-them. Capturing an error is not permission to paste its raw contents later.
-Use redacted status/error information when diagnosing failures.
+Continue the normal workflow in that same session. If your harness runs each command in a new shell, the exported `AGENT_BROWSER_SESSION` is gone afterwards, so pass the same name with `--session` on later commands. The header is scoped to the target origin and applies to the document, scripts, styles, fonts, and in-page requests. If the browser session is closed or restarted, repeat the authenticated `open` command.
 
-The correct protection header is `x-vercel-trusted-oidc-idp-token`.
-`x-vercel-oidc-token` carries workload identity into Vercel Functions and does
-not replace the inbound Deployment Protection header.
+Never print the token, paste it into source, or save it in an environment file.
 
-`open --headers` scopes the header to the target origin and applies it to
-document and in-page requests. Continue in the same named session. If it is
-closed/restarted, repeat the authenticated open with a fresh appropriate token.
-Verify the actual application state; a successful open command alone does not
-prove application login succeeded. Do not print/persist the token in source,
-environment files, report fields or screenshots.
+### Other environments and callers
 
-## Other callers and environments
+Trusted Sources configuration is needed when:
 
-Trusted Sources configuration can be needed when a development token must
-reach Production, the caller is a different project/team, self-access rules
-were customized or Vercel reports `TRUSTED_SOURCES_ENVIRONMENT_MISMATCH`.
+- a local development token must reach a protected Production deployment;
+- the caller belongs to another Vercel project or team;
+- the target project's self-access rules were customized; or
+- Vercel returns `TRUSTED_SOURCES_ENVIRONMENT_MISMATCH`.
 
-The upstream workflow manages these mappings in the target project's
-**Settings → Deployment Protection → Trusted Sources**; it documents no public
-CLI/REST management path. A development caller reaching protected Production
-needs the specific `development` to `production` mapping.
+There is no supported Vercel CLI or public REST API for editing Trusted Sources rules. An authorized human must open the target project's **Settings → Deployment Protection → Trusted Sources** and add only the required caller and environment mapping. A local token has the `development` environment, so protected Production access requires `development` to `production`.
 
-For a browse/test request, diagnose and report the exact missing caller and
-environment mapping to the project's administrator instead of widening access
-as a side effect. Access-control changes are separate work governed by existing
-Pioneer permissions and the user's scope. If that exact change was already
-authorized, do not demand another approval merely because the browser guide
-mentions it; use the supported available surface. Retry target access after
-the actual rule is in place, not merely after a claimed successful click.
+Stop and hand off the exact rule to the human. Do not use browser automation to change access control, and do not broaden unrelated environment mappings. Retry the authenticated `open` after the human confirms the rule is saved.
 
-Other concrete blockers include an unauthenticated Vercel CLI without existing
-credentials, expired interactive login, unknown project/scope, or disabled
-Secure Backend Access with OIDC Federation on the caller. For the last case,
-the relevant setting is **Settings → Security**. State what is missing and
-continue independent diagnosis where possible; do not ask for secret values
-in chat or invent a supported management command.
+### Human intervention boundaries
 
-## Diagnose the boundary that failed
+The same-project development to Preview path should run without human intervention when the Vercel CLI is already authenticated and the target project and scope are known. A human is needed only when:
 
-| Result | Interpretation |
-| --- | --- |
-| Redirect to `vercel.com/login` | Deployment Protection did not accept the request |
-| `TRUSTED_SOURCES_ENVIRONMENT_MISMATCH` | Valid token, but caller environment is not permitted for the target |
-| Application 401/403 after protection passes | Application-level auth still needs its own diagnosis |
-| Recognizable application 404 on a deliberately missing route | Evidence that the request reached the app, not proof of app login |
+- the Vercel CLI has no authenticated identity and no existing `VERCEL_TOKEN`; interactive `vc login` requires the user;
+- the installed Vercel CLI is older than `53.3.0` and must be upgraded before token minting;
+- the correct target project or scope cannot be inferred safely for token minting;
+- a Trusted Sources rule must be added or changed; the dashboard is the only supported management surface, and this changes access control;
+- Secure Backend Access with OIDC Federation was disabled on the calling project and must be re-enabled in **Settings → Security**; or
+- the static-secret fallback must be enabled or rotated and the agent needs explicit authorization for that access-control change. After approval, the agent can use `vc project protection` instead of requiring dashboard interaction.
 
-Keep application credentials separate from protection credentials. A bypass of
-Deployment Protection does not change the app's own access model.
+The agent can diagnose each case and state the exact action required, then continue after the user confirms completion.
 
-## Static-secret fallback
+### Use the correct header
 
-Use Protection Bypass for Automation when OIDC is unavailable or the caller
-cannot supply its header, within the existing authorized access scope.
-Enabling/rotating a bypass secret changes access control; do so only when that
-effect is part of the user's task. Upstream provides `vc project protection`
-for that operation. There is no need to enable or rotate an already suitable
-credential just to use it.
-
-Keep the dedicated bypass secret in the runtime's private credential/environment
-mechanism, and inject it through a non-logging wrapper as above with headers:
+Send the Vercel-issued token as:
 
 ```text
-x-vercel-protection-bypass: value read privately at runtime
-x-vercel-set-bypass-cookie: true
+x-vercel-trusted-oidc-idp-token: <VERCEL_OIDC_TOKEN>
 ```
 
-The cookie directive is optional for requested reusable access and creates a
-`_vercel_jwt` cookie. Saved browser state containing it is a credential; do not
-include it in report bundles. Never put the secret itself in a URL or command
-literal. Keep its rotation/retention policy scoped to the user's request.
+Do not substitute `x-vercel-oidc-token`. That header carries workload identity into a Vercel Function; it does not authenticate an inbound request through Deployment Protection.
 
-Avoid dead ends: `vercel share` is not the upstream CLI's automation command;
-Shareable Links are intended for people, and `vercel curl` cannot render a UI.
-Deployment Protection Exceptions make a domain public and should not be used
-merely to unblock automation. Installed CLI help takes precedence for versioned
-syntax, without extending the task's authority.
+### Diagnose failures
+
+- Redirect to `vercel.com/login`: Deployment Protection did not accept the request.
+- `TRUSTED_SOURCES_ENVIRONMENT_MISMATCH`: the token is valid, but its caller environment cannot reach the target environment.
+- Application `401` or `403` after protection passes: debug the application's own authentication separately.
+- Application `404` on a deliberately missing route: the request passed Deployment Protection and reached the application.
+
+### Static-secret fallback
+
+Use Protection Bypass for Automation only when OIDC is not viable or the tool cannot send the Trusted Sources header. Enabling or rotating it changes access control, so obtain explicit authorization first. Create a dedicated secret so it can be rotated independently, keep it in an environment variable, and pass it as a header:
+
+```bash
+vc project protection enable <project> --protection-bypass \
+  --protection-bypass-secret "$VERCEL_AUTOMATION_BYPASS_SECRET"
+
+agent-browser open "$VERCEL_PREVIEW_URL" --headers \
+  "{\"x-vercel-protection-bypass\":\"$VERCEL_AUTOMATION_BYPASS_SECRET\",\"x-vercel-set-bypass-cookie\":\"true\"}"
+```
+
+The cookie directive creates a reusable `_vercel_jwt` cookie. Treat saved browser state containing that cookie as a credential.
+
+## Feature flags
+
+To view a variant other than the one an environment serves, set an override cookie in this browser. Do not use `vc flags set`, `enable`, `disable`, `split`, or `rollout` to view a variant, because they change it for everyone using the environment.
+
+Flags declared with `flag()` from the [Flags SDK](https://flags-sdk.dev/docs/api-reference/frameworks/next) apply overrides from the `vercel-flag-overrides` cookie. The cookie value is encrypted with the `FLAGS_SECRET` of the environment under test. Find the flag key and its variants in the source or with `vc flags inspect <flag>`, then mint the cookie without printing the secret. Pulling the secret with `--project` and minting with `vc flags override` both require Vercel CLI `56.3.0` or newer; if the installed version is older, ask the user to upgrade it. Each environment has its own `FLAGS_SECRET`, so set `VERCEL_ENVIRONMENT` to the environment that serves the URL under test, such as `preview` or `production`. Set `VERCEL_PREVIEW_URL`, `VERCEL_PROJECT`, and `VERCEL_SCOPE` as in [Same-project preview](#same-project-preview), including for a deployment without protection; the block stops when any of them is missing.
+
+The mint encrypts the cookie locally with `vc flags override`; no package install or registry access is needed. That command reads `FLAGS_SECRET` from the environment or a `.env` file in its working directory, so the block points it at an empty temporary directory to keep a project `.env.local` from supplying a different secret, and takes the last line of its output, which is the cookie value.
+
+```bash
+(
+  set -e
+  : "${AGENT_BROWSER_SESSION:?set it to the session of the protected open}"
+  : "${VERCEL_ENVIRONMENT:?set it to the environment that serves the URL}"
+  : "${VERCEL_PREVIEW_URL:?set it to the deployment URL}"
+  : "${VERCEL_PROJECT:?set it to the target project}"
+  : "${VERCEL_SCOPE:?set it to the target team scope}"
+  ENV_FILE="$(mktemp)"
+  vc env pull "$ENV_FILE" --environment "$VERCEL_ENVIRONMENT" \
+    --project "$VERCEL_PROJECT" --scope "$VERCEL_SCOPE" --yes >/dev/null
+  PULLED="$(grep '^FLAGS_SECRET=' "$ENV_FILE" | cut -d= -f2- | tr -d '"')"
+  rm "$ENV_FILE"
+  case "$PULLED" in
+    "" | "[SENSITIVE]") ;;
+    *) FLAGS_SECRET="$PULLED" ;;
+  esac
+  case "$FLAGS_SECRET" in
+    "" | "[SENSITIVE]") echo "FLAGS_SECRET is not readable; ask the user for it" >&2; exit 1 ;;
+  esac
+  MINT_DIR="$(mktemp -d)"
+  OVERRIDE="$(FLAGS_SECRET="$FLAGS_SECRET" vc flags override "my-flag=variant-b" \
+    --cwd "$MINT_DIR" --non-interactive | tail -n 1)"
+  rm -rf "$MINT_DIR"
+  test -n "$OVERRIDE"
+  agent-browser --session "$AGENT_BROWSER_SESSION" cookies set vercel-flag-overrides "$OVERRIDE" --url "$VERCEL_PREVIEW_URL"
+  agent-browser --session "$AGENT_BROWSER_SESSION" reload
+  agent-browser --session "$AGENT_BROWSER_SESSION" screenshot
+)
+```
+
+Run this with the session name of the protected `open`, and confirm in the screenshot that the requested variant rendered before reporting. The Flags SDK ignores an override it cannot decrypt without raising an error, so a screenshot that still shows the served variant usually means the secret belongs to another environment. `agent-browser cookies clear` removes the override along with every other cookie, so repeat the protected `open` after clearing.
+
+If `FLAGS_SECRET` is stored as a Secret, `vc env pull` writes the placeholder `[SENSITIVE]` instead of the value because Secret values are write-only, and the script stops. Ask the user for the `FLAGS_SECRET` of `VERCEL_ENVIRONMENT`, export it, and run the script again. A readable value from the pull always takes precedence over an exported one.
+
+If the app evaluates flags without the Flags SDK or through another provider, the cookie has no effect and there is no request-scoped path. Ask the user before changing the flag with `vc flags set`, record the original variant, restore it afterwards, and verify the restore with `vc flags inspect`.
+
+## Avoid dead ends
+
+- There is no `vercel share` CLI command. Shareable Links are intended for people and are not the automation path.
+- `vercel curl` is useful for HTTP requests, but it cannot render and interact with a page.
+- Changing a flag's served variant to take a screenshot changes it for teammates, CI, and users of that environment. Use the override cookie.
+- Deployment Protection Exceptions make the domain public. Do not use them merely to unblock an agent.
+- Do not expose OIDC tokens, bypass secrets, authenticated URLs, or saved state in logs, screenshots, source files, or user-facing output.

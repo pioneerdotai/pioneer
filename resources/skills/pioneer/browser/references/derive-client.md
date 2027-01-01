@@ -11,6 +11,8 @@ All browser commands below carry the task's unique `$browser_session`. Use
 [authentication](authentication.md), [trust boundaries](trust-boundaries.md)
 and [tools and runtime](tools-and-runtime.md) for credentials and artifacts.
 
+For a task the agent itself will repeat, `agent-browser --capture flow open <url>` and `flow save` do steps 1 to 4 in the core and `flow run` replays it without a browser. Use this skill when you need a standalone client outside agent-browser.
+
 ## Record the relevant flows
 
 Map the requested functions first: for example search, fetch detail and paginate.

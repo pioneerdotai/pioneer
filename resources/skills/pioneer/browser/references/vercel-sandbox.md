@@ -75,8 +75,7 @@ rate limits before admitting browser work.
 An existing CLI policy may require confirmation even with exit code 0. The
 wrapper stops on that pending result instead of treating it as a completed
 action. Handle the configured gate through the existing runtime; do not clear
-the policy or auto-confirm from this SDK helper. The plain-text marker is from
-0.39.4; re-check it when upgrading the CLI.
+the policy or auto-confirm from this SDK helper. Check the plain-text marker when upgrading the CLI.
 
 ## Screenshot and accessibility snapshot
 
@@ -154,6 +153,24 @@ the helper's raw command/result objects when they may include private data.
 After a navigation or DOM replacement, snapshot again instead of trusting old
 refs. Following a timeout on a submission, inspect the resulting app state
 before any retry so the function cannot silently double-submit.
+
+## MCP Server over stdin
+
+For many MCP tool calls in one sandbox, `startAgentBrowserMcp` keeps one `agent-browser mcp` process running and sends requests over the sandbox command's stdin. It requires `@vercel/sandbox` 3.7 or later, and `timeout` (milliseconds) applies to each request and to `close()`:
+
+```ts
+import { startAgentBrowserMcp, withAgentBrowserSandbox } from "@agent-browser/sandbox/vercel";
+
+const snapshot = await withAgentBrowserSandbox(async (sandbox) => {
+  const mcp = await startAgentBrowserMcp(sandbox, { timeout: 60_000 });
+  try {
+    await mcp.callTool("agent_browser_open", { url: "https://example.com" });
+    return await mcp.callTool("agent_browser_snapshot", { interactive: true });
+  } finally {
+    await mcp.close();
+  }
+});
+```
 
 ## VM snapshots for startup
 
