@@ -3,8 +3,7 @@
 <!-- Modified for Pioneer. -->
 
 Use this workflow when the user wants a standalone client/CLI for observed site
-flows. Prefer an available service connector or supported documented API when
-it already covers the task. Recording a browser session helps discover actual
+flows. Recording an agent-browser session helps discover actual
 request shapes; it does not authorize new API effects or broader data access.
 
 All browser commands below carry the task's unique `$browser_session`. Use

@@ -30,8 +30,7 @@ while warnings alone allow exit 0. `doctor --fix` also performs repairs such as
 reinstalling Chrome or purging old state: use it only when those repairs fit the
 authorized scope, not as the default response to an application error.
 
-For an unknown command/flag after an upgrade, consult installed help and the
-matching installed guide; see [version differences](tools-and-runtime.md#version-differences).
+For an unknown command/flag after an upgrade, consult the installed command help; see [version differences](tools-and-runtime.md#version-differences).
 A failed application wait is not evidence that Node or Chrome must be reinstalled.
 
 ## Provision only what is missing

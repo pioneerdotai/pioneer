@@ -537,15 +537,6 @@ agent-browser webmcp result <invocation-id>
 agent-browser webmcp cancel <invocation-id>
 ```
 
-## Personal Agent Protocol join
-
-Experimental. `poppy join <url> --authorizer <command>` joins the session's browser to the site's Personal Agent Protocol Session. The authorizer reads `{"code","authorize_url","origin","poppy_version"}` as one JSON line on stdin and prints `{"signed_in": true|false}`, or `{"error": "<code>"}` with a nonzero exit. Load `agent-browser skills get poppy` for the full contract and error codes. Join admission requires verified launch-time WebRTC UDP confinement. Domain-restricted sessions enforce it automatically; otherwise, launch a dedicated session with `--args '--webrtc-ip-handling-policy=disable_non_proxied_udp'`. An unconfined browser is refused before discovery and remains unchanged. Ordinary sessions retain their WebRTC policy choice.
-
-```bash
-agent-browser --args '--webrtc-ip-handling-policy=disable_non_proxied_udp' poppy join https://example.com --authorizer "node authorize.mjs" --json
-# {"success":true,"data":{"experimental":true,"joined":true,"signed_in":true,"url":"https://example.com/"}}
-```
-
 ## Observability Dashboard
 
 ```bash
@@ -568,6 +559,8 @@ agent-browser pip stop            # close the window; the dashboard keeps runnin
 Opens a small always-on-top window on the user's screen that streams the session whose agent acted most recently, with the last action, its target, and a marker where it clicked; command arguments such as typed text are not shown. The user can click the frame to take over mouse and keyboard and press Esc to hand control back. Running `pip` again while the window is open reports it as already open. The window only opens for a dashboard the CLI started and verified at `127.0.0.1`; if another process already holds the port, `pip` fails instead of displaying the page. The window is a macOS helper that ships next to the CLI binary; on other platforms the command fails with the dashboard URL to open in a browser (`http://127.0.0.1:<port>/pip`). From a source checkout, build the helper with `pnpm build:pip`.
 
 ## Browser installation
+
+Skip this section on PioneerOS. The installed `agent-browser` already selects the system Chromium.
 
 `agent-browser install` downloads Chrome for Testing. On macOS versions below 13, the command stops before the download and prints instructions to update macOS or install Chrome manually. If `sw_vers -productVersion` is unavailable, exits with an error, returns no version, or returns a malformed version, the command reports a detection error and stops before making a network request. On Linux, `--with-deps` also installs system dependencies and exits nonzero if the package manager cannot install every required browser library.
 

@@ -196,8 +196,6 @@ target app rather than trying to run a nonexistent local `examples/` path.
 
 ## Scheduling and server integration
 
-For a user asking Pioneer to run a future or recurring check, use
-`system:pioneer/tasks` only when its skill and permitted task tools are available.
 Cloud SDK execution does not create a Pioneer schedule or select delivery.
 Do not add Vercel Cron merely because an ordinary browser task could recur.
 

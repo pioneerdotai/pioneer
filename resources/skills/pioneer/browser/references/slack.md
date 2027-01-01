@@ -2,9 +2,7 @@
 
 <!-- Modified for Pioneer. -->
 
-Prefer available Slack connector tools when they support the requested
-operation. Use this guide for UI-specific work or when the connector is
-insufficient. Browser access uses the signed-in user's workspace permissions;
+Use `agent-browser` for Slack web interactions. Browser access uses the signed-in user's workspace permissions;
 it does not grant API, cross-workspace or communication authority.
 
 All examples use `$browser_session`, the task's already selected unique named

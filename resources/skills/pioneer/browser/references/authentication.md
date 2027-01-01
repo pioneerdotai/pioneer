@@ -180,10 +180,6 @@ authorized browser and wait for the application-specific completion signal.
 Ask for user intervention only at the actual missing step. Save state after
 verified success if reuse was requested.
 
-For a protected Vercel deployment, use
-[protected deployments](protected-vercel-deployments.md) rather than treating a
-platform protection page as the application's own login.
-
 ## Basic auth and expiry
 
 HTTP Basic auth can be configured before navigation with `set credentials`;
