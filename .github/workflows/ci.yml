@@ -304,6 +304,19 @@ jobs:
 
       - *install-nextest
 
+      - name: gateway-os-contracts
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: 1
+          CARGO_INCREMENTAL: 0
+        run: |
+          set -euo pipefail
+          cargo check --locked -p pioneer-cli --features os
+          cargo nextest run --locked --features pioneer-cli/os \
+            -p pioneer-cli -p pioneer-tools -p pioneer-postgres -p pioneer-calls -p pioneer-kividb -p pioneer-os-policy -p pioneer-config \
+            --test-threads 2 --no-fail-fast --retries 0 \
+            -E 'package(pioneer-os-policy) | test(os_contract)'
+
       # A separate Cargo invocation keeps CU features out of these server owners.
       - name: cargo-nextest-default-server-contracts
         env:

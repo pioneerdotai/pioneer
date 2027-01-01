@@ -19,11 +19,13 @@ SEMVER = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=sorted(TARGETS))
-    parser.add_argument("--variant", choices=("default", "computer-use"))
+    parser.add_argument("--variant", choices=("default", "computer-use", "os"))
     parser.add_argument("--signing", action="store_true")
     args = parser.parse_args()
     if args.variant and not args.target:
         parser.error("--variant requires --target")
+    if args.variant == "os" and not args.target.endswith("-linux-gnu"):
+        parser.error("Gateway OS requires Linux")
     workspace = tomllib.loads(Path("Cargo.toml").read_text())
     version = workspace["workspace"]["package"]["version"]
     tag = os.environ["GITHUB_REF_NAME"]

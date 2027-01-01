@@ -55,6 +55,18 @@ async fn save(root: PathBuf, next: i64, generation: i64) -> Result<()> {
     Ok(())
 }
 
+// In OS mode the private PGDATA tree belongs to the database account.
+// Its parent is the OS-provisioned mount point for both data and WAL.
+#[cfg(feature = "os")]
+fn available(_: &Path) -> io::Result<u64> {
+    let volume = Path::new("/var/lib/pioneer-postgres");
+    if !volume.symlink_metadata()?.is_dir() {
+        return Ok(0);
+    }
+    fs4::available_space(volume)
+}
+
+#[cfg(not(feature = "os"))]
 fn available(root: &Path) -> io::Result<u64> {
     let data = root.join("data");
     #[cfg(unix)]

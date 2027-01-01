@@ -21,7 +21,14 @@ NOTARY = runpy.run_path(str(Path(__file__).with_name("macos-notary.py")))
 
 
 def stage_services(args, runtime):
-    """Use one service layout for both Gateway variants on every platform."""
+    """Only standalone and Computer Use packages carry private services."""
+    provided = (args.postgres, args.kividb, args.livekit)
+    if getattr(args, "variant", None) == "os":
+        if any(provided) or args.prepared is not None:
+            raise ValueError("Gateway OS cannot bundle runtimes")
+        return
+    if not all(provided):
+        raise ValueError("Gateway requires PostgreSQL, KiviDB and LiveKit inputs")
     inputs = (
         ("postgres", args.postgres, POSTGRES, POSTGRES["executables"](args.target)),
         ("kividb", args.kividb, KIVIDB, [KIVIDB["executable"](args.target)]),
@@ -168,6 +175,10 @@ def package(args):
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED,
                                  compresslevel=9) as destination:
                 destination.write(binary, binary.name)
+                if args.variant == "os":
+                    RUNTIME["check_build"](binary, binary.read_bytes(), metadata)
+                    unit = Path(__file__).with_name("os") / "pioneer-gateway.service"
+                    destination.write(unit, unit.name)
                 for path in sorted(services.rglob("*")):
                     if path.is_file():
                         destination.write(path, path.relative_to(work).as_posix())
@@ -184,13 +195,13 @@ def package(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=sorted(RUNTIME["PLATFORMS"]))
-    parser.add_argument("--variant", required=True, choices=("default", "computer-use"))
+    parser.add_argument("--variant", required=True, choices=("default", "computer-use", "os"))
     parser.add_argument("--asset", required=True)
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--prepared", type=Path)
-    parser.add_argument("--postgres", type=Path, required=True)
-    parser.add_argument("--kividb", type=Path, required=True)
-    parser.add_argument("--livekit", type=Path, required=True)
+    parser.add_argument("--postgres", type=Path)
+    parser.add_argument("--kividb", type=Path)
+    parser.add_argument("--livekit", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--notary-log-dir", type=Path, default=Path("notary-logs/gateway"))
     package(parser.parse_args())

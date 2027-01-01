@@ -46,17 +46,22 @@ pub async fn initialize_with_startup(
     ensure_postgres_pool_config(database_config)?;
     let stage = startup.stage(GatewayStartupStage::DatabaseOpen);
     let capacity = database_config.max_connections.max(4);
-    let postgres;
+    let postgres: Option<BundledPostgres>;
     let (mut writer_options, mut reader_options) =
         if let Some(options) = external_options(runtime_home, app_config, capacity)? {
             postgres = None;
             options
         } else {
-            let instance = BundledPostgres::start(runtime_home).await?;
-            let writer = instance.connect_options(capacity);
-            let reader = instance.reader_options(capacity);
-            postgres = Some(instance);
-            (writer, reader)
+            #[cfg(feature = "os")]
+            anyhow::bail!("Pioneer OS requires its system PostgreSQL cluster");
+            #[cfg(not(feature = "os"))]
+            {
+                let instance = BundledPostgres::start(runtime_home).await?;
+                let writer = instance.connect_options(capacity);
+                let reader = instance.reader_options(capacity);
+                postgres = Some(instance);
+                (writer, reader)
+            }
         };
     stage.succeed();
     let prepared = async {
@@ -134,6 +139,16 @@ pub async fn initialize_with_startup(
     }
 }
 
+#[cfg(feature = "os")]
+fn external_options(
+    _: &Path,
+    _: &AppConfig,
+    capacity: u32,
+) -> Result<Option<(ConnectOptions, ConnectOptions)>> {
+    crate::system_services::postgres(capacity).map(Some)
+}
+
+#[cfg(not(feature = "os"))]
 fn external_options(
     runtime_home: &Path,
     config: &AppConfig,
@@ -164,6 +179,7 @@ fn external_options(
     Ok(Some((writer, reader)))
 }
 
+#[cfg(not(feature = "os"))]
 fn external_writer_options(
     url: &str,
     source: &str,
@@ -257,7 +273,10 @@ pub(crate) async fn with_existing_database<T>(
     access: OperatorAccess,
     operation: impl AsyncFnOnce(PostgresDatabase, Option<PathBuf>) -> Result<T>,
 ) -> Result<Option<T>> {
+    #[cfg(not(feature = "os"))]
     let mut owned = None;
+    #[cfg(feature = "os")]
+    let owned: Option<BundledPostgres> = None;
     let prepared = async {
         let (writer, reader, data_directory, _external_owner) = if let Some((writer, reader)) =
             external_options(runtime_home, app_config, 2)?
@@ -267,49 +286,65 @@ pub(crate) async fn with_existing_database<T>(
             } else {
                 None
             };
+            // Pioneer OS runs maintenance on its system cluster, which
+            // operator commands reach through the external options path.
+            #[cfg(feature = "os")]
+            let reader = {
+                let mut options = reader;
+                if access == OperatorAccess::ReadOnly {
+                    pioneer_postgres_pools::physical::protect_operator(&mut options);
+                }
+                options
+            };
             let (writer, reader) = operator_pools(writer, reader, access).await?;
             (writer, reader, None, owner)
         } else {
-            let directory = pioneer_postgres::data_directory(runtime_home);
-            match std::fs::metadata(directory.join("PG_VERSION")) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error).context("inspect Gateway PostgreSQL data"),
-                Ok(version) => {
-                    anyhow::ensure!(version.is_file(), "invalid PostgreSQL data version")
-                }
-            }
-            let installed = pioneer_config::load_install_state(&app_config.install_state_path()?)?;
-            let executable = match installed {
-                Some(installed) => installed.binary_path,
-                None => std::env::current_exe().context("locate Gateway executable")?,
-            };
-            let (writer, reader) = match BundledPostgres::start_existing(runtime_home, &executable)
-                .await
+            #[cfg(feature = "os")]
+            anyhow::bail!("Pioneer OS requires its system PostgreSQL cluster");
+            #[cfg(not(feature = "os"))]
             {
-                Ok(instance) => {
-                    let writer = instance.connect_options(2);
-                    let reader = instance.reader_options(2);
-                    owned = Some(instance);
-                    operator_pools(writer, reader, access).await?
-                }
-                Err(error)
-                    if access != OperatorAccess::Write
-                        && error
-                            .downcast_ref::<pioneer_postgres::ClusterBusy>()
-                            .is_some() =>
-                {
-                    let mut options = BundledPostgres::running_reader_options(runtime_home).await?;
-                    if access == OperatorAccess::ReadOnly {
-                        pioneer_postgres_pools::physical::protect_operator(&mut options);
+                let directory = pioneer_postgres::data_directory(runtime_home);
+                match std::fs::metadata(directory.join("PG_VERSION")) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error).context("inspect Gateway PostgreSQL data"),
+                    Ok(version) => {
+                        anyhow::ensure!(version.is_file(), "invalid PostgreSQL data version")
                     }
-                    let reader = Database::connect(options)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("connect to private PostgreSQL reader"))?;
-                    (reader.clone(), reader)
                 }
-                Err(error) => return Err(error),
-            };
-            (writer, reader, Some(directory), None)
+                let installed =
+                    pioneer_config::load_install_state(&app_config.install_state_path()?)?;
+                let executable = match installed {
+                    Some(installed) => installed.binary_path,
+                    None => std::env::current_exe().context("locate Gateway executable")?,
+                };
+                let (writer, reader) =
+                    match BundledPostgres::start_existing(runtime_home, &executable).await {
+                        Ok(instance) => {
+                            let writer = instance.connect_options(2);
+                            let reader = instance.reader_options(2);
+                            owned = Some(instance);
+                            operator_pools(writer, reader, access).await?
+                        }
+                        Err(error)
+                            if access != OperatorAccess::Write
+                                && error
+                                    .downcast_ref::<pioneer_postgres::ClusterBusy>()
+                                    .is_some() =>
+                        {
+                            let mut options =
+                                BundledPostgres::running_reader_options(runtime_home).await?;
+                            if access == OperatorAccess::ReadOnly {
+                                pioneer_postgres_pools::physical::protect_operator(&mut options);
+                            }
+                            let reader = Database::connect(options).await.map_err(|_| {
+                                anyhow::anyhow!("connect to private PostgreSQL reader")
+                            })?;
+                            (reader.clone(), reader)
+                        }
+                        Err(error) => return Err(error),
+                    };
+                (writer, reader, Some(directory), None)
+            }
         };
         let database = PostgresDatabase::from_executor_with_read_observer(
             reader,

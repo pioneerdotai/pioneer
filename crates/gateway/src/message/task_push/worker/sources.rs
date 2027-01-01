@@ -239,7 +239,7 @@ impl PushService {
                     });
             }
             // Raw runtime failures and private Workflow state are not public
-            // presentation text. Use the localized outcome with the exact title.
+            // presentation text. Use the localized outcome with a title preview.
             Source::Failed | Source::Workflow => {}
         }
         let Some(token) = self.load(&live.secret_ref).await? else {
@@ -310,18 +310,11 @@ fn notification(
     if let Some(category) = kind.category() {
         message["categoryId"] = json!(category);
     }
-    if let Some(body) = body.filter(|s| !s.trim().is_empty()) {
-        message["title"] = json!(title);
-        message["body"] = json!(body);
-    } else {
-        message["context"] = json!(title);
-    }
-    if kind == Source::Mention
-        && let Some(author) = string(&live.details, "author")
-    {
-        message["subtitle"] = json!(author);
-    }
-    message
+    let author = match kind {
+        Source::Mention => string(&live.details, "author"),
+        _ => None,
+    };
+    with_preview(message, title, body, author)
 }
 
 #[cfg(test)]
@@ -392,6 +385,31 @@ mod tests {
             assert_eq!(message["data"]["threadId"], "t");
             assert!(!message.to_string().contains("private"));
             assert_eq!(message["categoryId"].as_str(), kind.category());
+
+            let mut long = live;
+            long.label = Some("📌".repeat(500));
+            long.details["author"] = json!("人".repeat(500));
+            let answer = "🚀".repeat(5000);
+            let body = match kind {
+                Source::Failed | Source::Workflow => None,
+                _ => Some(answer.as_str()),
+            };
+            let bounded = notification(kind, &long, "phone", "event", "workspace", 42, body);
+            assert!(bounded.to_string().len() <= MAX_GATEWAY_BYTES);
+            assert_eq!(bounded["data"], message["data"]);
+            assert_eq!(bounded["type"], name);
+            if body.is_some() {
+                assert_eq!(bounded["title"], "📌".repeat(79) + "…");
+                assert_eq!(bounded["body"], "🚀".repeat(199) + "…");
+            } else {
+                assert_eq!(bounded["context"], "📌".repeat(79) + "…");
+                assert!(bounded.get("body").is_none());
+            }
+            if kind == Source::Mention {
+                assert_eq!(bounded["subtitle"], "人".repeat(47) + "…");
+            } else {
+                assert!(bounded.get("subtitle").is_none());
+            }
         }
         for name in [
             "turn.interrupted",

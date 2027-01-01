@@ -1,4 +1,4 @@
-//! Cluster administration for the private, bundled postmaster only.
+//! Cluster administration for a dedicated Pioneer cluster (bundled or OS-managed).
 //! CREATE DATABASE cannot run inside a transaction or bind identifiers. These
 //! operations never read or write Gateway tables. Package admission serializes mutations per installation.
 mod databases;
@@ -50,6 +50,24 @@ fn validate(id: &str) -> Result<()> {
 pub const APP_CONNECTIONS: u32 = 8;
 
 impl AppDatabases {
+    /// Never infer this from DATABASE_URL. Recovery owns cluster-wide roles and CONNECT grants.
+    pub fn dedicated_system_cluster(
+        port: u16,
+        secret: String,
+        pool_size: u32,
+        maintenance: bool,
+    ) -> Self {
+        Self {
+            port,
+            secret,
+            admission: tokio::sync::Mutex::new(()),
+            reserve: pool_size
+                .max(4)
+                .saturating_mul(2)
+                .saturating_add(6 + u32::from(maintenance)),
+        }
+    }
+
     async fn connect(&self, name: &str) -> Result<PgConnection> {
         let options = PgConnectOptions::new_without_pgpass()
             .disable_statement_logging()
@@ -185,4 +203,12 @@ mod bundled_tests {
         server.stop().await?;
         result
     }
+}
+
+#[cfg(test)]
+#[test]
+fn os_contract_dedicated_cluster_reserves_gateway_capacity() {
+    let cluster = AppDatabases::dedicated_system_cluster(5432, "a".repeat(64), 4, true);
+    assert_eq!(cluster.port(), 5432);
+    assert_eq!(cluster.reserve, 15);
 }

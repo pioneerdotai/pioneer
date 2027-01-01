@@ -32,7 +32,7 @@ pub const MAX_SIGNAL_BYTES: usize = 256 * 1024;
 
 pub struct LiveKit {
     binary: PathBuf,
-    config: NamedTempFile,
+    config: Option<NamedTempFile>,
     #[cfg(target_os = "macos")]
     ownership_lock: PathBuf,
     process: Mutex<Option<OwnedChild>>,
@@ -198,7 +198,7 @@ impl LiveKit {
 
         Ok(Self {
             binary,
-            config,
+            config: Some(config),
             #[cfg(target_os = "macos")]
             ownership_lock: runtime_home.join(macos::LOCK_FILE),
             process: Mutex::new(None),
@@ -217,7 +217,70 @@ impl LiveKit {
         })
     }
 
+    /// System mode never writes a server configuration or owns a child process.
+    pub fn system(
+        http_port: u16,
+        udp_port: u16,
+        signal_url: Option<Url>,
+        secret: &str,
+    ) -> Result<Self> {
+        ensure!(
+            http_port != 0 && udp_port != 0 && secret.len() >= 32,
+            "invalid system LiveKit configuration"
+        );
+        ensure!(
+            signal_url
+                .as_ref()
+                .is_none_or(|url| matches!(url.scheme(), "ws" | "wss")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()),
+            "invalid LiveKit signaling URL"
+        );
+        let relay_keys = signal_url.is_none().then(|| {
+            let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            (
+                EncodingKey::from_secret(key.as_bytes()),
+                DecodingKey::from_secret(key.as_bytes()),
+            )
+        });
+        Ok(Self {
+            binary: PathBuf::new(),
+            config: None,
+            #[cfg(target_os = "macos")]
+            ownership_lock: PathBuf::new(),
+            process: Mutex::new(None),
+            api: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(4))
+                .build()?,
+            api_url: Url::parse(&format!("http://127.0.0.1:{http_port}/"))?,
+            signal_url,
+            udp_port,
+            key_id: "pioneer-os".into(),
+            encoding: EncodingKey::from_secret(secret.as_bytes()),
+            decoding: DecodingKey::from_secret(secret.as_bytes()),
+            relay_keys,
+        })
+    }
+
     pub async fn ensure_running(&self) -> Result<()> {
+        if self.config.is_none() {
+            self.room_service::<Value>(
+                "ListRooms",
+                VideoGrants {
+                    room_list: true,
+                    ..Default::default()
+                },
+                json!({}),
+            )
+            .await?
+            .context("system LiveKit is unavailable")?;
+            return Ok(());
+        }
         let mut process = self.process.lock().await;
         if let Some(child) = process.as_mut()
             && child.try_wait()?.is_none()
@@ -264,7 +327,12 @@ impl LiveKit {
         let mut command = Command::new(&self.binary);
         command
             .arg("--config")
-            .arg(self.config.path())
+            .arg(
+                self.config
+                    .as_ref()
+                    .context("LiveKit owned configuration missing")?
+                    .path(),
+            )
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -306,7 +374,12 @@ impl LiveKit {
         command
             .arg(macos::ARGUMENT)
             .arg(&self.binary)
-            .arg(self.config.path())
+            .arg(
+                self.config
+                    .as_ref()
+                    .context("LiveKit owned configuration missing")?
+                    .path(),
+            )
             .arg(&self.ownership_lock);
         #[cfg(test)]
         command
@@ -316,7 +389,13 @@ impl LiveKit {
                 "--ignored",
             ])
             .env("PIONEER_TEST_SUPERVISOR_BINARY", &self.binary)
-            .env("PIONEER_TEST_SUPERVISOR_CONFIG", self.config.path())
+            .env(
+                "PIONEER_TEST_SUPERVISOR_CONFIG",
+                self.config
+                    .as_ref()
+                    .context("LiveKit owned configuration missing")?
+                    .path(),
+            )
             .env("PIONEER_TEST_SUPERVISOR_LOCK", &self.ownership_lock);
         command.spawn().context("launch LiveKit supervisor")
     }
@@ -679,4 +758,20 @@ mod tests {
         runtime.shutdown().await;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn os_contract_livekit_uses_system_key_without_a_child() -> Result<()> {
+    let url = Url::parse("wss://example.invalid/")?;
+    let media = LiveKit::system(7880, 7882, Some(url.clone()), &"a".repeat(64))?;
+    let peer = LiveKit::system(7880, 7882, Some(url), &"a".repeat(64))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let credentials = media.credentials("room", "agent", now)?;
+    assert!(peer.admission(&credentials.token).is_ok());
+    assert!(media.config.is_none() && media.process.lock().await.is_none());
+    media.shutdown().await;
+    Ok(())
 }

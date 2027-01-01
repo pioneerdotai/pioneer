@@ -16,6 +16,7 @@ members = [
   "crates/gateway-links",
   "crates/hooks",
   "crates/observability",
+  "crates/os-policy",
   "crates/desktop",
   "crates/desktop-foundation",
   "crates/desktop-thread",
@@ -95,6 +96,7 @@ pioneer-kividb = { path = "crates/kividb" }
 pioneer-gateway-links = { path = "crates/gateway-links" }
 pioneer-gateway = { path = "crates/gateway" }
 pioneer-hooks = { path = "crates/hooks" }
+pioneer-os-policy = { path = "crates/os-policy" }
 pioneer-observability = { path = "crates/observability" }
 pioneer-config = { path = "crates/config" }
 pioneer-desktop-foundation = { path = "crates/desktop-foundation" }
