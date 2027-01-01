@@ -1,6 +1,6 @@
 # Develop and inspect Apps with an agent
 
-This contract covers Gateway `1.15.0` and `pioneer-system-apps` `1.8.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
+This contract covers Gateway `1.16.0` and `pioneer-system-apps` `1.8.0`. Select **Apps** in the composer for the current turn. It works in an empty workspace. Selecting an installed App separately makes its permitted tools and skills available. The development skill grants no access to those tools.
 
 ## Discover a target
 

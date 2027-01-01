@@ -1,6 +1,6 @@
 # Apps agent integration · Stages 1–6
 
-Target release: Gateway `1.15.0`, system skill `pioneer-system-apps` `1.5.0`.
+Target release: Gateway `1.16.0`, system skill `pioneer-system-apps` `1.8.0`.
 This is a source review and an acceptance plan. The tests, documentation comparison, builds, real providers and deployed Gateways have not been run for this change. No row represents a passing runtime check.
 
 Paths below are relative to the Pioneer repository. The companion documentation lives in the separate `pioneer-docs` repository.
