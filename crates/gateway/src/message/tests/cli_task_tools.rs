@@ -1931,14 +1931,15 @@ fn cli_observation_tracks_the_child_outcome_across_same_run_resume() {
 
 #[test]
 fn cli_recovery_delivers_exact_task_facts_and_preserves_substantive_final() {
-    run_standard_stack_message_test("CLI task payload recovery", async {
-        for kind in [
-            CLIAgentRuntimeKind::Codex,
-            CLIAgentRuntimeKind::Claude,
-            CLIAgentRuntimeKind::OpenCode,
-        ] {
-            // 0: fresh recovery, 1: committed receipt before marker, 2: marker before provider start.
-            for window in 0..3 {
+    for kind in [
+        CLIAgentRuntimeKind::Codex,
+        CLIAgentRuntimeKind::Claude,
+        CLIAgentRuntimeKind::OpenCode,
+    ] {
+        // 0: fresh recovery, 1: committed receipt before marker, 2: marker before provider start.
+        for window in 0..3 {
+            // Release this case's PostgreSQL pools before opening the next fixture.
+            run_standard_stack_message_test("CLI task payload recovery", async move {
                 let config = review_enabled_task_runtime_config();
                 let (harness, processor, root) =
                     start_task_cli_fixture_with_task_config(kind, config).await;
@@ -2269,9 +2270,9 @@ fn cli_recovery_delivers_exact_task_facts_and_preserves_substantive_final() {
                     upper["reviewRequired"][0]["reviewContent"]["content"], final_text,
                     "upper parent gets the recovered substantive final"
                 );
-            }
+            });
         }
-    });
+    }
 }
 
 #[test]
@@ -2526,13 +2527,14 @@ fn cli_foreground_child_turn_admits_the_selected_runtime_before_tool_projection(
 
 #[test]
 fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
-    run_standard_stack_message_test("CLI orchestration skill name isolation", async {
-        for kind in [
-            CLIAgentRuntimeKind::Codex,
-            CLIAgentRuntimeKind::Claude,
-            CLIAgentRuntimeKind::OpenCode,
-        ] {
-            for user_name in ["tasks", "subagents", "workflows", "secrets"] {
+    for kind in [
+        CLIAgentRuntimeKind::Codex,
+        CLIAgentRuntimeKind::Claude,
+        CLIAgentRuntimeKind::OpenCode,
+    ] {
+        for user_name in ["tasks", "subagents", "workflows", "secrets"] {
+            // Release this case's PostgreSQL pools before opening the next fixture.
+            run_standard_stack_message_test("CLI orchestration skill name isolation", async move {
                 let harness = setup_cli_runtime_skill_preflight_harness(kind, false).await;
                 *harness.cli_session.projected_mcp_store.lock().await =
                     Some(harness.crud_store.clone());
@@ -2729,9 +2731,9 @@ fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
                 // Claude receives the same selected names/paths through the
                 // existing managed plugin snapshot builder (covered in claude_session tests).
                 drop(starts);
-            }
+            });
         }
-    });
+    }
 }
 
 #[test]
