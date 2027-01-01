@@ -188,8 +188,15 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
     let next_thread = "apps_other_thread";
     let next_turn = "apps_other_turn";
     seed_cli_runtime_skill_preflight_thread(&harness, next_thread).await;
+    // The first turn stays live while the second thread uses its own MCP
+    // projection. The recording runtime otherwise reuses native_turn_default.
+    harness
+        .cli_session
+        .set_next_native_turn_id("apps_other_native_turn")
+        .await;
+    let next_id = generate_test_request_id("apps", "other");
     let next_request = cli_runtime_turn_start_request_with_capabilities(
-        &generate_test_request_id("apps", "other"),
+        &next_id,
         next_thread,
         next_turn,
         &harness.runtime_id,
@@ -199,6 +206,7 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
     processor
         .process_request_for_connection(harness.connection_id, &next_request)
         .await;
+    let _ = recv_response_by_id(&mut harness.rx, &next_id).await;
     wait_for_task_cli_activation(&processor, next_turn).await;
     let list = invoke_cli(
         &processor,
@@ -563,7 +571,7 @@ fn selected_apps_in_a_user_thread_over_websocket() {
         );
         processor
             .provider_registry
-            .insert("sequenced-tools", model.clone())
+            .insert("openai", model.clone())
             .unwrap();
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let router = Router::new().route(
@@ -601,27 +609,34 @@ fn selected_apps_in_a_user_thread_over_websocket() {
         let (mut client, _) = connect_async(format!("ws://{address}/ws")).await.unwrap();
         let thread = "appsUserThread0000001";
         let turn = "appsUserTurn000000001";
-        timeout(Duration::from_secs(45), async {
+        let mut completed = false;
+        let mut phase = "connect";
+        let result = timeout(Duration::from_secs(45), async {
             for (method, params) in [
                 ("workspace/select", json!({"workspace_id":harness.workspace_id,"make_current":true})),
                 ("thread/start",json!({
                     "thread_id":thread,"workspace_id":harness.workspace_id,
-                    "name":"Apps discovery","model":"native-model","model_provider":"sequenced-tools",
+                    "name":"Apps discovery","model":"o4-mini","model_provider":"openai",
                     "sandbox":SandboxMode::FullAccess,"mode":"Agent","origin_kind":ThreadOriginKind::Collaborative,
                     "sidebar_visibility":"visible","visibility":"workspace"
                 })),
                 ("turn/start",json!({
                     "thread_id":thread,"turn_id":turn,
+                    "model":"o4-mini","model_provider":"openai","mode":"Agent",
+                    "permission_profile":{"mode":"full_access"},
                     "input":[{"type":"text","text":"Inspect the Gateway and my installed Apps."}],
                     "capabilities":[apps_selection()]
                 })),
             ] {
+                phase = method;
                 let id = generate_test_request_id("apps",method);
                 let message = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
                 client.send(Frame::Text(message.to_string().into())).await.unwrap();
                 loop {
                     if let Frame::Text(text) = client.next().await.unwrap().unwrap() {
                         let value: JsonValue = serde_json::from_str(&text).unwrap();
+                        completed |= text.contains("Apps discovery completed");
+                        assert_ne!(value["method"], "turn/failed", "{value}");
                         if value["id"] == id {
                             assert!(value.get("error").is_none(),"{method} failed: {value}");
                             break;
@@ -629,13 +644,20 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                     }
                 }
             }
-            loop {
-                if let Frame::Text(text) = client.next().await.unwrap().unwrap()
-                    && text.contains("Apps discovery completed") {
-                    break;
+            phase = "provider completion";
+            while !completed {
+                if let Frame::Text(text) = client.next().await.unwrap().unwrap() {
+                    let value: JsonValue = serde_json::from_str(&text).unwrap();
+                    assert_ne!(value["method"], "turn/failed", "{value}");
+                    completed = text.contains("Apps discovery completed");
                 }
             }
-        }).await.expect("four Apps results must reach the native provider over a normal turn");
+        }).await;
+        assert!(
+            result.is_ok(),
+            "Apps websocket stalled at {phase} after {} provider calls",
+            model.snapshot_requests().len()
+        );
         let requests = model.snapshot_requests();
         for (index, (name, expected)) in [
             ("read_skill", "apps_capabilities"),

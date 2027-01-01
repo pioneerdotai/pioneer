@@ -2171,6 +2171,14 @@ pub fn policy_denies_tool_name(
     {
         return Some(format!("tool `{tool_name}` requires local Dev App access"));
     }
+    // Cancellation mutates the queue without authorizing a new execution.
+    if normalized == "apps_update_cancel"
+        && policy.file_write != pioneer_protocol::PermissionBehavior::Allow
+    {
+        return Some(format!(
+            "tool `{tool_name}` requires permission to change queued updates"
+        ));
+    }
     if (normalized.starts_with("apps_project")
         || normalized.starts_with("apps_package_")
         || normalized == "apps_preview")

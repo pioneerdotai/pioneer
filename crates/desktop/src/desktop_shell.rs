@@ -144,7 +144,7 @@ pub(crate) struct DesktopShellView {
     _activation_subscription: Subscription,
     route_task: Option<Task<()>>,
     _review_alerts: Task<()>,
-    _dev_open_requests: Task<()>,
+    _dev_open_listener: Task<()>,
     close_task: Option<Task<()>>,
     mounted_route: Arc<DesktopRouteSnapshot>,
 }
@@ -645,7 +645,7 @@ impl DesktopShellView {
         });
         let mut requests = client.dev_open_requests();
         let dev_client = client.clone();
-        let dev_open_requests = cx.spawn_in(window, async move |shell, cx| {
+        let dev_open_listener = cx.spawn_in(window, async move |shell, cx| {
             loop {
                 let (generation, target) = match requests.recv().await {
                     Ok(message) => message,
@@ -787,7 +787,7 @@ impl DesktopShellView {
             parent_positions: MainThreadPositions::default(),
             thread_events: None,
             _review_alerts: review_alerts,
-            _dev_open_requests: dev_open_requests,
+            _dev_open_listener: dev_open_listener,
             file_viewer: None,
             main_app_contexts: MainAppContexts::default(),
             floating_chats: Vec::new(),
