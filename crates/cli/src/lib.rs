@@ -158,7 +158,18 @@ fn run() -> Result<()> {
 }
 
 fn run_with_args(mut args: impl Iterator<Item = String>) -> Result<()> {
-    match args.next().as_deref() {
+    let command = args.next();
+    if cfg!(feature = "os")
+        && matches!(
+            command.as_deref(),
+            Some("install" | "update" | "self-update" | "start" | "stop")
+        )
+    {
+        return Err(usage_error(
+            "Pioneer OS owns Gateway installation, updates and service lifecycle",
+        ));
+    }
+    match command.as_deref() {
         Some(command @ ("install" | "update" | "self-update")) => {
             let (options, json_output) = parse_install_command_options(command, args)?;
             let command = options.command;
@@ -625,17 +636,18 @@ fn print_start_report(mut report: service::GatewayServiceStartReport) -> Result<
 
 fn print_version(json_output: bool) -> Result<()> {
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "name": binary_display_name(),
-                "version": env!("CARGO_PKG_VERSION"),
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "computer_use": cfg!(feature = "computer-use"),
-                "compiled_database_migrations": pioneer_gateway::compiled_database_migration_names()
-            }))?
-        );
+        let mut version = json!({
+            "name": binary_display_name(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "computer_use": cfg!(feature = "computer-use"),
+            "compiled_database_migrations": pioneer_gateway::compiled_database_migration_names()
+        });
+        if cfg!(feature = "os") {
+            version["gateway_variant"] = json!("os");
+        }
+        println!("{}", serde_json::to_string_pretty(&version)?);
     } else {
         println!("{} {}", binary_display_name(), env!("CARGO_PKG_VERSION"));
     }
@@ -673,7 +685,11 @@ fn print_status(json_output: bool) -> Result<()> {
             install_state.updated_at_unix
         );
     } else {
-        println!("Install state: not found");
+        if cfg!(feature = "os") {
+            println!("Managed by: Pioneer OS");
+        } else {
+            println!("Install state: not found");
+        }
     }
 
     Ok(())
@@ -693,6 +709,9 @@ fn print_help() {
 }
 
 fn help_text() -> String {
+    if cfg!(feature = "os") {
+        return "Pioneer OS managed Gateway\nUsage: pioneer gateway-service | status | version | device create | diagnostics | secrets | task-invariants | dev".into();
+    }
     let command = binary_display_name();
     format!(
         "Usage:
@@ -820,5 +839,22 @@ mod tests {
         let error = run_with_args(args(&["task-invariants", "--unexpected"]))
             .expect_err("unknown task-invariants option should fail");
         assert!(is_usage_error(&error));
+    }
+}
+
+#[cfg(all(test, feature = "os"))]
+mod os_contract {
+    #[test]
+    fn rejects_user_installation_and_service_mutation_before_parsing() {
+        for name in ["install", "update", "self-update", "start", "stop"] {
+            let err = super::run_with_args([name.to_owned()].into_iter()).unwrap_err();
+            assert!(err.to_string().contains("Pioneer OS owns"));
+        }
+        assert!(super::help_text().contains("gateway-service"));
+        assert!(!super::help_text().contains("self-update"));
+        assert_eq!(
+            pioneer_config::RuntimeEnvironment::current(),
+            pioneer_config::RuntimeEnvironment::Production
+        );
     }
 }

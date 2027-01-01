@@ -187,7 +187,7 @@ struct IoEndpoint<T> {
 }
 
 struct StartingPty {
-    slave: Option<Box<dyn portable_pty::SlavePty>>,
+    slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
     input_start: Option<std::sync::mpsc::SyncSender<IoEndpoint<Box<dyn Write + Send>>>>,
     output_start: Option<std::sync::mpsc::SyncSender<IoEndpoint<Box<dyn Read + Send>>>>,
     pty: Option<Pty>,
@@ -547,8 +547,14 @@ impl PtyOwner {
                 // Serve ConPTY's cursor handshake before CreateProcess can
                 // depend on it. On spawn error the drainer remains alive.
                 let slave = startup.slave.take().expect("startup slave");
-                let child = slave.spawn_command(command);
-                drop(slave);
+                #[cfg(feature = "os")]
+                let child = pioneer_os_policy::spawn(move || slave.spawn_command(command));
+                #[cfg(not(feature = "os"))]
+                let child = {
+                    let result = slave.spawn_command(command);
+                    drop(slave);
+                    result
+                };
                 let child = child?;
                 process.lock().unwrap_or_else(|e| e.into_inner()).child = Some(child);
                 #[cfg(windows)]

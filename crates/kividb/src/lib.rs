@@ -20,9 +20,19 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+enum Backend {
+    Owned {
+        root: PathBuf,
+        credential: Arc<dyn Fn() -> Result<Zeroizing<Vec<u8>>> + Send + Sync>,
+    },
+    System {
+        port: u16,
+        password: Zeroizing<String>,
+    },
+}
+
 pub struct Service {
-    root: PathBuf,
-    credential: Arc<dyn Fn() -> Result<Zeroizing<Vec<u8>>> + Send + Sync>,
+    backend: Backend,
     process: Mutex<Option<Arc<Server>>>,
     closed: CancellationToken,
 }
@@ -51,26 +61,48 @@ impl Service {
         credential: impl Fn() -> Result<Zeroizing<Vec<u8>>> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            root,
-            credential: Arc::new(credential),
+            backend: Backend::Owned {
+                root,
+                credential: Arc::new(credential),
+            },
+            process: Mutex::default(),
+            closed: CancellationToken::new(),
+        }
+    }
+
+    pub fn system(port: u16, password: Zeroizing<String>) -> Self {
+        Self {
+            backend: Backend::System { port, password },
             process: Mutex::default(),
             closed: CancellationToken::new(),
         }
     }
 
     async fn admin_key(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let read = Arc::clone(&self.credential);
+        let Backend::Owned { credential, .. } = &self.backend else {
+            anyhow::bail!("system KiviDB has no process key")
+        };
+        let read = Arc::clone(credential);
         tokio::task::spawn_blocking(move || read()).await?
     }
 
     pub async fn has_storage(&self) -> Result<bool> {
-        Ok(tokio::fs::try_exists(self.root.join("users.acl")).await?)
+        match &self.backend {
+            Backend::Owned { root, .. } => Ok(tokio::fs::try_exists(root.join("users.acl")).await?),
+            Backend::System { .. } => {
+                self.ensure_running().await?;
+                Ok(true)
+            }
+        }
     }
 
     pub async fn recover(&mut self) -> Result<()> {
-        if tokio::fs::try_exists(self.root.join("owner.json")).await? {
+        let Backend::Owned { root, .. } = &self.backend else {
+            return self.server().await?.admin().await?.retire_leases().await;
+        };
+        if tokio::fs::try_exists(root.join("owner.json")).await? {
             let key = self.admin_key().await?;
-            Server::retire(&self.root, &key).await?;
+            Server::retire(root, &key).await?;
         }
         Ok(())
     }
@@ -82,8 +114,13 @@ impl Service {
         if let Some(server) = slot.as_ref().filter(|s| !s.exited.is_cancelled()) {
             return Ok(Arc::clone(server));
         }
-        let key = self.admin_key().await?;
-        let server = Arc::new(Server::start(&std::env::current_exe()?, &self.root, &key).await?);
+        let server = Arc::new(match &self.backend {
+            Backend::Owned { root, .. } => {
+                let key = self.admin_key().await?;
+                Server::start(&std::env::current_exe()?, root, &key).await?
+            }
+            Backend::System { port, password } => Server::attach(*port, password.clone()).await?,
+        });
         *slot = Some(Arc::clone(&server));
         Ok(server)
     }
@@ -119,6 +156,11 @@ impl Service {
 
     pub async fn revoke(&self, id: &str) -> Result<()> {
         validate(id)?;
+        // Losing our monitor is not proof that an OS service or its ACLs
+        // disappeared. Reconnect and require acknowledgement of the revoke.
+        if matches!(&self.backend, Backend::System { .. }) {
+            return self.server().await?.revoke(id).await;
+        }
         let current = self.process.lock().await.clone();
         if let Some(server) = current.filter(|s| !s.exited.is_cancelled()) {
             server.revoke(id).await?;
@@ -144,7 +186,9 @@ impl Service {
         validate(id)?;
         // users.acl is regenerated at process startup. Losing that file says
         // nothing about the persisted keys, so check the data directory itself.
-        if !tokio::fs::try_exists(&self.root).await? {
+        if let Backend::Owned { root, .. } = &self.backend
+            && !tokio::fs::try_exists(root).await?
+        {
             return Ok(());
         }
         self.server().await?.admin().await?.clear(id).await

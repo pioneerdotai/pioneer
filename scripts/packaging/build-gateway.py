@@ -33,8 +33,8 @@ def build(args):
         raise ValueError(f"Build output already exists: {args.out}")
     command = ["cargo", "build", "--timings", "--locked", "--release", "-p", "pioneer-cli",
                "--target", args.target, "--bin", "pioneer"]
-    if args.variant == "computer-use":
-        command += ["--features", "computer-use"]
+    if args.variant != "default":
+        command += ["--features", args.variant]
     environment = os.environ.copy()
     if args.variant == "computer-use" and "apple-darwin" in args.target:
         environment["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
@@ -54,7 +54,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=sorted(RUNTIME["PLATFORMS"]))
     parser.add_argument("--configure", action="store_true")
-    parser.add_argument("--variant", choices=("default", "computer-use"), default="default")
+    parser.add_argument("--variant", choices=("default", "computer-use", "os"), default="default")
     parser.add_argument("--asset")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()

@@ -1,0 +1,39 @@
+[Unit]
+Description=Pioneer OS Gateway
+Wants=network-online.target
+Requires=pioneer-postgres.service pioneer-kividb.service
+Wants=pioneer-livekit.service
+After=network-online.target pioneer-postgres.service pioneer-kividb.service pioneer-livekit.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=pioneer
+Group=pioneer
+SupplementaryGroups=kvm
+StateDirectory=pioneer pioneer-agents pioneer-workspaces
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/pioneer-agents
+Environment=PATH=/usr/local/bin:/usr/bin
+WorkingDirectory=/var/lib/pioneer-workspaces
+ExecStart=/usr/lib/pioneer/pioneer gateway-service
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=120s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+SocketBindDeny=tcp:5432
+SocketBindDeny=tcp:6379
+SocketBindDeny=tcp:7880
+SocketBindDeny=udp:7882
+
+[Install]
+WantedBy=multi-user.target

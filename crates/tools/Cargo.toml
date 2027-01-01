@@ -6,10 +6,12 @@ license.workspace = true
 authors.workspace = true
 
 [features]
+os = ["dep:pioneer-os-policy"]
 default = []
 computer-use = []
 
 [dependencies]
+pioneer-os-policy = { workspace = true, optional = true }
 anyhow.workspace = true
 async-trait.workspace = true
 pioneer-protocol.workspace = true

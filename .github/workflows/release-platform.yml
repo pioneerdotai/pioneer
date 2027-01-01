@@ -175,6 +175,87 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  build-gateway-os:
+    if: endsWith(fromJSON(inputs.platform).target, '-linux-gnu')
+    runs-on: ${{ fromJSON(inputs.platform).os }}
+    defaults:
+      run:
+        # Select the shell from workflow inputs before a runner is allocated.
+        # Native PowerShell avoids Git Bash converting CL=/EHsc to a path.
+        shell: ${{ contains(fromJSON(inputs.platform).target, 'windows') && 'pwsh' || 'bash' }}
+    env:
+      PIONEER_SENTRY_DSN: ${{ secrets.PIONEER_SENTRY_DSN }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - uses: ./.github/actions/download-release-input
+        with:
+          role: pioneer-release-model-catalog
+          path: release-model-catalog
+      - name: validate-target-and-variant
+        run: python scripts/packaging/release-preflight.py --target "${{ fromJSON(inputs.platform).target }}" --variant "os"
+      - uses: ./.github/actions/release-build-setup
+        with:
+          target: ${{ fromJSON(inputs.platform).target }}
+          component: gateway
+          variant: os
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-gateway-${{ fromJSON(inputs.platform).target }}-os-v2
+          cache-workspace-crates: false
+      - name: compile-gateway
+        run: >-
+          ${{ env.LINUX_BUILD_WRAPPER }}
+          python scripts/packaging/build-gateway.py --target "${{ fromJSON(inputs.platform).target }}"
+          --variant "os"
+          --asset "${{ fromJSON(inputs.platform).os_asset }}"
+          --out release-gateway
+      - *release-timings
+      - uses: actions/upload-artifact@v6
+        with:
+          name: symbol-inputs-gateway-${{ fromJSON(inputs.platform).target }}-os-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: release-gateway/symbol-inputs/
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+      - name: package-system-gateway
+        run: >-
+          python scripts/packaging/package-gateway.py --target "${{ fromJSON(inputs.platform).target }}"
+          --variant "os" --asset "${{ fromJSON(inputs.platform).os_asset }}"
+          --inputs release-gateway/runtime --out gateway-final
+      - name: verify-packaged-system-gateway
+        env:
+          OS_ASSET: ${{ fromJSON(inputs.platform).os_asset }}
+          TARGET: ${{ fromJSON(inputs.platform).target }}
+        run: |
+          set -euo pipefail
+          unzip -q "gateway-final/assets/$OS_ASSET" -d gateway-smoke
+          gateway-smoke/pioneer version --json > gateway-smoke-version.json
+          python - <<'PYCODE'
+          import json, os, pathlib
+          version = json.loads(pathlib.Path('gateway-smoke-version.json').read_text())
+          if (version.get('gateway_variant') != 'os' or version['computer_use']
+                  or version['os'] != 'linux' or version['arch'] != os.environ['TARGET'].split('-')[0]):
+              raise ValueError('Unexpected Gateway OS runtime identity')
+          PYCODE
+      - uses: actions/upload-artifact@v6
+        with:
+          name: symbol-mapping-gateway-${{ fromJSON(inputs.platform).target }}-os-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: gateway-final/symbols/
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: gateway-assets-${{ fromJSON(inputs.platform).target }}-os-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: gateway-final/assets/
+          retention-days: 7
+          if-no-files-found: error
+
   build-gateway-computer-use:
     runs-on: ${{ fromJSON(inputs.platform).os }}
     defaults:

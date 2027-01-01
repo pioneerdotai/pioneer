@@ -31,6 +31,8 @@ pub struct GatewayServiceStatus {
     pub service_active: bool,
     pub gateway_reachable: bool,
     pub runtime_home: String,
+    #[cfg(feature = "os")]
+    pub managed_by: String,
     pub install_state: Option<InstallState>,
 }
 
@@ -295,9 +297,14 @@ pub fn gateway_service_status() -> Result<GatewayServiceStatus> {
     let connect_timeout = Duration::from_millis(config.desktop.gateway.connect_timeout_ms.max(1));
     let gateway_reachable =
         is_gateway_reachable(config.gateway.listen_addr.as_str(), connect_timeout)?;
+    #[cfg(feature = "os")]
+    let install_state = None;
+    #[cfg(not(feature = "os"))]
     let install_state = load_install_state(&config.install_state_path()?)?;
 
     Ok(GatewayServiceStatus {
+        #[cfg(feature = "os")]
+        managed_by: "os".to_owned(),
         service_name: settings.service_name,
         listen_addr: config.gateway.listen_addr.trim().to_owned(),
         service_active,
@@ -385,6 +392,9 @@ fn load_service_settings_from_config(config: &AppConfig) -> Result<ServiceSettin
             .macos_associated_bundle_identifier
             .trim()
             .to_owned(),
+        #[cfg(feature = "os")]
+        managed_by: InstallManagedBy::Unknown,
+        #[cfg(not(feature = "os"))]
         managed_by: install_managed_by_from_env()
             .or(load_install_state(&config.install_state_path()?)?.map(|state| state.managed_by))
             .unwrap_or(InstallManagedBy::Manual),

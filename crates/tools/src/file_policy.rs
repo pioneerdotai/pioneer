@@ -83,6 +83,16 @@ pub(crate) struct FilePolicyCapability {
 impl FilePolicyCapability {
     fn capture_read(path: &Path) -> std::io::Result<Self> {
         let metadata = std::fs::symlink_metadata(path)?;
+        // Preserve descriptor-based, no-follow traversal. Check the same inode
+        // under the mandatory Nono policy before handing its capability out.
+        #[cfg(feature = "os")]
+        let checked = pioneer_os_policy::spawn(|| {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY)
+                .open(path)
+        })?;
         let target = if metadata.is_dir() {
             open_directory(path)?
         } else if metadata.is_file() {
@@ -105,6 +115,10 @@ impl FilePolicyCapability {
                 std::io::ErrorKind::PermissionDenied,
                 "filesystem policy target changed while its capability was captured",
             ));
+        }
+        #[cfg(feature = "os")]
+        if !same_filesystem_object(&checked.metadata()?, &target.metadata()?) {
+            return Err(std::io::Error::other("OS file capability changed"));
         }
         let anchor_path = if metadata.is_dir() {
             path.to_path_buf()
@@ -152,6 +166,9 @@ impl FilePolicyCapability {
 
     fn capture_write(path: &Path) -> Result<Self, FilePolicyDenyReason> {
         let anchor_path = resolve_existing_write_anchor(path)?;
+        #[cfg(feature = "os")]
+        let checked = pioneer_os_policy::spawn(|| std::fs::File::open(&anchor_path))
+            .map_err(|_| FilePolicyDenyReason::InvalidRoot)?;
         #[cfg(not(windows))]
         let anchor_metadata = std::fs::symlink_metadata(anchor_path.as_path())
             .map_err(|_| FilePolicyDenyReason::InvalidRoot)?;
@@ -163,6 +180,15 @@ impl FilePolicyCapability {
             &anchor
                 .metadata()
                 .map_err(|_| FilePolicyDenyReason::InvalidRoot)?,
+        ) {
+            return Err(FilePolicyDenyReason::InvalidRoot);
+        }
+        #[cfg(feature = "os")]
+        if !same_filesystem_object(
+            &checked
+                .metadata()
+                .map_err(|_| FilePolicyDenyReason::InvalidRoot)?,
+            &anchor_metadata,
         ) {
             return Err(FilePolicyDenyReason::InvalidRoot);
         }
@@ -183,6 +209,13 @@ impl FilePolicyCapability {
         operation: FilePolicyOperation,
         path: &Path,
     ) -> Result<Self, FilePolicyDenyReason> {
+        #[cfg(feature = "os")]
+        {
+            let resolved = resolve_requested_path(operation, path)?;
+            if !os_allowed(operation, path, &resolved) {
+                return Err(FilePolicyDenyReason::OutsideAllowedRoots);
+            }
+        }
         match operation {
             FilePolicyOperation::Read => {
                 Self::capture_read(path).map_err(|_| FilePolicyDenyReason::InvalidRoot)
@@ -265,6 +298,12 @@ pub enum FilePolicyDenyReason {
     InvalidRoot,
 }
 
+#[cfg(feature = "os")]
+fn os_allowed(operation: FilePolicyOperation, path: &Path, resolved: &Path) -> bool {
+    let write = operation == FilePolicyOperation::Write;
+    pioneer_os_policy::permits(path, write) && pioneer_os_policy::permits(resolved, write)
+}
+
 pub struct FilePolicyChecker;
 
 impl FilePolicyChecker {
@@ -276,9 +315,15 @@ impl FilePolicyChecker {
         operation: FilePolicyOperation,
     ) -> Vec<PathBuf> {
         if snapshot.sandbox.filesystem.kind == TurnFilesystemSandboxKind::Unrestricted {
-            return vec![normalize_lexically(PathBuf::from(
-                snapshot.sandbox.cwd.as_str(),
-            ))];
+            let cwd = normalize_lexically(PathBuf::from(snapshot.sandbox.cwd.as_str()));
+            #[cfg(feature = "os")]
+            if !cwd
+                .canonicalize()
+                .is_ok_and(|p| os_allowed(operation, &cwd, &p))
+            {
+                return Vec::new();
+            }
+            return vec![cwd];
         }
 
         let mut roots = BTreeSet::new();
@@ -296,6 +341,10 @@ impl FilePolicyChecker {
             };
             let absolute = normalize_lexically(absolute);
             if let Ok(root) = resolve_policy_root(operation, absolute.as_path()) {
+                #[cfg(feature = "os")]
+                if !os_allowed(operation, &absolute, &root) {
+                    continue;
+                }
                 roots.insert(root);
             }
         }
@@ -341,6 +390,16 @@ impl FilePolicyChecker {
             Ok(path) => path,
             Err(deny) => return deny_for(operation, absolute_path, None, deny),
         };
+
+        #[cfg(feature = "os")]
+        if !os_allowed(operation, &absolute_path, &resolved_path) {
+            return deny_for(
+                operation,
+                absolute_path,
+                Some(resolved_path),
+                FilePolicyDenyReason::OutsideAllowedRoots,
+            );
+        }
 
         if snapshot.sandbox.filesystem.kind == TurnFilesystemSandboxKind::Unrestricted {
             return allowed_grant(
@@ -1074,4 +1133,24 @@ mod tests {
         opened.read_to_string(&mut content).expect("read value");
         assert_eq!(content, "value");
     }
+}
+
+#[cfg(all(test, feature = "os"))]
+#[test]
+fn os_contract_full_access_cannot_grant_system_paths() {
+    let snapshot = TurnExecutionSecuritySnapshot::unrestricted_full_access("/".to_owned(), 0);
+    for path in [
+        "/",
+        "/etc/passwd",
+        "/etc/pioneer/gateway.toml",
+        "/var/lib/pioneer/identity.json",
+    ] {
+        assert!(!FilePolicyChecker::check_write(&snapshot, Path::new(path)).is_allowed());
+    }
+    assert!(!FilePolicyChecker::check_read(&snapshot, Path::new("/")).is_allowed());
+    assert!(!os_allowed(
+        FilePolicyOperation::Read,
+        Path::new("/tmp/link"),
+        Path::new("/etc/pioneer/credentials/postgres")
+    ));
 }
