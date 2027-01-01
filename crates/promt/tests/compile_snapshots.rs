@@ -216,7 +216,7 @@ fn shared_prompt_snapshot(compiled: &CompiledPromptBundle) -> String {
     let text = &compiled.full_system_text;
     #[cfg(feature = "os")]
     {
-        let section = "## PioneerOS\nYou are running on PioneerOS, a headless operating system designed for AI agents.\n\n- Read `/usr/share/pioneer-os/AGENTS.md` when you need guidance on working with the operating system.\n- Call `pioneer_os_capabilities` to discover installed tools, runtimes, libraries, and system capabilities.\n\n";
+        let section = "## PioneerOS\nYou are running on PioneerOS, a headless operating system designed for AI agents.\n\n- Read `/usr/share/pioneer-os/AGENTS.md` when you need guidance on working with the operating system.\n- Call `pioneer_os_capabilities` to discover installed tools, runtimes, libraries, and system capabilities.\n- Use `pioneer_os_doctor` to diagnose the operating system and its services when needed.\n\n";
         assert!(compiled.stable_system_text.contains(section));
         assert!(
             !compiled

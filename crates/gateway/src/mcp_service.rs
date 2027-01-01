@@ -3992,7 +3992,7 @@ impl TurnMcpValidatedExecution for McpService {
             #[cfg(not(feature = "os"))]
             let native_builtin = false;
             let bundles = if native_builtin {
-                // The shared tool runtime registers the image reader itself.
+                // The shared tool runtime registers the PioneerOS builtins.
                 Vec::new()
             } else if native_shared {
                 self.materialize_cli_task_tools(&validated).await?

@@ -15,6 +15,8 @@ pub mod observation;
 mod orchestrator;
 #[cfg(feature = "os")]
 pub mod os_capabilities;
+#[cfg(feature = "os")]
+pub mod os_doctor;
 mod output_dynamic_policy;
 mod output_policy;
 mod output_projection;
@@ -488,6 +490,8 @@ pub fn build_tools_with_environment_and_security_snapshot(
     builder.register_handler("write_stdin", unified_exec_handler.clone());
     #[cfg(feature = "os")]
     builder.register_handler(os_capabilities::NAME, Arc::new(os_capabilities::Handler));
+    #[cfg(feature = "os")]
+    builder.register_handler(os_doctor::NAME, Arc::new(os_doctor::Handler));
     builder.register_handler("read_file", Arc::new(ReadFileHandler));
     builder.register_handler("list_dir", Arc::new(ListDirHandler));
     builder.register_handler("grep_files", Arc::new(GrepHandler));
@@ -1881,7 +1885,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn os_contract_capabilities_are_core_only_on_pioneer_os() {
+    async fn os_contract_host_tools_are_core_only_on_pioneer_os() {
         let built = build_builtin_tools(
             ".",
             "turn_os",
@@ -1889,31 +1893,38 @@ mod tests {
             test_web_config(),
             test_computer_use_config(),
         );
-        let name = "pioneer_os_capabilities";
         let enabled = cfg!(feature = "os");
-        assert_eq!(built.router.has_handler(name), enabled);
-        assert_eq!(
-            built.router.core_tool_names().iter().any(|n| n == name),
-            enabled
-        );
-        assert_eq!(built.router.is_model_visible_tool(name).await, enabled);
-        assert!(
-            !crate::builtin_tool_domain_map()
-                .iter()
-                .any(|(_, names)| names.contains(&name))
-        );
-        if enabled {
-            let call = |args: &str| {
-                built.router.build_tool_call(RawToolCall {
-                    call_id: "os_lookup".into(),
-                    tool_name: name.into(),
-                    arguments: args.into(),
-                })
-            };
-            assert!(call("{}").is_ok());
-            assert!(call(r#"{"tool":"ffmpeg"}"#).is_ok());
-            assert!(call(r#"{"section":"fonts"}"#).is_ok());
-            assert!(call(r#"{"path":"/tmp/alternate.json"}"#).is_err());
+        for name in ["pioneer_os_capabilities", "pioneer_os_doctor"] {
+            assert_eq!(built.router.has_handler(name), enabled);
+            assert_eq!(
+                built.router.core_tool_names().iter().any(|n| n == name),
+                enabled
+            );
+            assert_eq!(built.router.is_model_visible_tool(name).await, enabled);
+            assert!(
+                !crate::builtin_tool_domain_map()
+                    .iter()
+                    .any(|(_, names)| names.contains(&name))
+            );
+            if enabled {
+                let call = |args: &str| {
+                    built.router.build_tool_call(RawToolCall {
+                        call_id: "os_lookup".into(),
+                        tool_name: name.into(),
+                        arguments: args.into(),
+                    })
+                };
+                assert!(call("{}").is_ok());
+                assert!(call(r#"{"path":"/tmp/alternate.json"}"#).is_err());
+                if name == "pioneer_os_doctor" {
+                    assert!(call(r#"{"full":true}"#).is_ok());
+                    assert!(call(r#"{"full":"yes"}"#).is_err());
+                    assert!(call(r#"{"args":["--version"]}"#).is_err());
+                } else {
+                    assert!(call(r#"{"tool":"ffmpeg"}"#).is_ok());
+                    assert!(call(r#"{"section":"fonts"}"#).is_ok());
+                }
+            }
         }
     }
 

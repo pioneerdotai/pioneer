@@ -5379,17 +5379,18 @@ impl MessageProcessor {
                     !context.is_linked() && context.grants_action(ResourceAction::McpUse)
                 }
             };
-            if allowed
-                && pioneer_tools::policy_denies_tool_name(
-                    &permission.effective_policy,
-                    pioneer_tools::os_capabilities::NAME,
-                )
-                .is_none()
-            {
+            if allowed {
                 definitions.extend(
                     NativeToolFamily::PioneerOs
                         .definitions()
                         .into_iter()
+                        .filter(|spec| {
+                            pioneer_tools::policy_denies_tool_name(
+                                &permission.effective_policy,
+                                &spec.spec.name,
+                            )
+                            .is_none()
+                        })
                         .map(|spec| (NativeToolFamily::PioneerOs, spec)),
                 );
             }
@@ -16106,6 +16107,8 @@ mod tests {
                 "html_render",
                 #[cfg(feature = "os")]
                 "pioneer_os_capabilities",
+                #[cfg(feature = "os")]
+                "pioneer_os_doctor",
                 "task_get",
                 "threads_list",
                 "workflow_validate",

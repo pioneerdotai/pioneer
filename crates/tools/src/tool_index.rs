@@ -14,6 +14,8 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "request_tools",
     #[cfg(feature = "os")]
     crate::os_capabilities::NAME,
+    #[cfg(feature = "os")]
+    crate::os_doctor::NAME,
 ];
 
 /// Stable model-facing filesystem catalog used by prompt/evaluation snapshots.

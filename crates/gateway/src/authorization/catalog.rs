@@ -194,6 +194,16 @@ const INTERNAL_TOOL_RECORDS: &[AuthorizationCatalogRecord] = &[
         "read",
         true,
     ),
+    #[cfg(feature = "os")]
+    record(
+        AuthorizationCatalogSurface::InternalTool,
+        pioneer_tools::os_doctor::NAME,
+        "os_diagnostics_run",
+        "host_diagnostics",
+        "forbidden",
+        "execution",
+        true,
+    ),
     record(
         AuthorizationCatalogSurface::InternalTool,
         "request_tools",

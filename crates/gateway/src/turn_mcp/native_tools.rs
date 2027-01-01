@@ -92,9 +92,14 @@ impl NativeToolFamily {
         match self {
             #[cfg(feature = "os")]
             Self::PioneerOs => {
-                static OS: std::sync::OnceLock<[ConfiguredToolSpec; 1]> =
+                static OS: std::sync::OnceLock<[ConfiguredToolSpec; 2]> =
                     std::sync::OnceLock::new();
-                OS.get_or_init(|| [pioneer_tools::os_capabilities::spec()])
+                OS.get_or_init(|| {
+                    [
+                        pioneer_tools::os_capabilities::spec(),
+                        pioneer_tools::os_doctor::spec(),
+                    ]
+                })
             }
             Self::Html => HTML.get_or_init(pioneer_tools::html::html_tool_specs),
             #[cfg(feature = "computer-use")]
@@ -169,7 +174,9 @@ impl NativeToolFamily {
         match self {
             #[cfg(feature = "os")]
             Self::PioneerOs => match name {
-                pioneer_tools::os_capabilities::NAME => Ok(ResourceAction::McpUse),
+                pioneer_tools::os_capabilities::NAME | pioneer_tools::os_doctor::NAME => {
+                    Ok(ResourceAction::McpUse)
+                }
                 _ => Err(pioneer_tools::ToolError::NotFound(
                     "unknown PioneerOS operation".into(),
                 )),
@@ -436,8 +443,18 @@ pub(crate) fn exact_definition(tool: &ResolvedMcpTurnTool) -> Option<NativeToolF
     .then_some(family)
 }
 
-pub(crate) fn requires_extended_provider_deadline(tool: &ResolvedMcpTurnTool) -> bool {
-    exact_definition(tool).is_some() && tool.timeout_ms == 0
+pub(crate) fn provider_deadline_secs(tool: &ResolvedMcpTurnTool) -> Option<u64> {
+    exact_definition(tool)?;
+    if tool.timeout_ms == 0 {
+        return Some(crate::cli_runtime::mcp::limits::MANAGED_DURABLE_TOOL_TIMEOUT_SECS);
+    }
+    // A message turn may expose Doctor without any long-running task tools.
+    // Give the Gateway time to return its own bounded timeout and cleanup.
+    #[cfg(feature = "os")]
+    if tool.raw_tool_name == pioneer_tools::os_doctor::NAME {
+        return Some(tool.timeout_ms.div_ceil(1_000) + 10);
+    }
+    None
 }
 
 pub(crate) fn is_task_operation(tool: &ResolvedMcpTurnTool) -> bool {
@@ -641,12 +658,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn os_contract_image_inventory_requires_the_exact_native_binding() {
+    fn os_contract_host_tools_require_exact_native_bindings() {
         let family = NativeToolFamily::from_server_id("pioneer-os-tools-v1");
         assert_eq!(family.is_some(), cfg!(feature = "os"));
         let Some(family) = family else { return };
-        let name = "pioneer_os_capabilities";
-        assert_eq!(family.action(name).unwrap(), ResourceAction::McpUse);
+
         assert!(family.action("other").is_err());
         let mut projection = ResolvedMcpTurnProjection::empty("workspace", "turn")
             .with_native_tools(
@@ -658,17 +674,27 @@ mod tests {
                 McpProjectionLimits::default(),
             )
             .unwrap();
-        assert_eq!(projection.tools.len(), 1);
-        let tool = &mut projection.tools[0];
-        assert_eq!(tool.canonical_callable_name, name);
-        let builtin = pioneer_tools::builtin_tool_specs()
-            .into_iter()
-            .find(|configured| configured.spec.name == name)
-            .unwrap();
-        assert_eq!(tool.input_schema, builtin.spec.parameters);
-        assert_eq!(exact_definition(tool), Some(family));
-        tool.input_schema["properties"]["path"] = json!({"type": "string"});
-        assert!(exact_definition(tool).is_none());
+        assert_eq!(projection.tools.len(), 2);
+        for name in ["pioneer_os_capabilities", "pioneer_os_doctor"] {
+            assert_eq!(family.action(name).unwrap(), ResourceAction::McpUse);
+            let tool = projection
+                .tools
+                .iter_mut()
+                .find(|tool| tool.canonical_callable_name == name)
+                .unwrap();
+            let builtin = pioneer_tools::builtin_tool_specs()
+                .into_iter()
+                .find(|configured| configured.spec.name == name)
+                .unwrap();
+            assert_eq!(tool.input_schema, builtin.spec.parameters);
+            assert_eq!(exact_definition(tool), Some(family));
+            if name == "pioneer_os_doctor" {
+                assert!(provider_deadline_secs(tool).unwrap() * 1000 > tool.timeout_ms);
+            }
+            tool.input_schema["properties"]["path"] = json!({"type": "string"});
+            assert!(exact_definition(tool).is_none());
+            assert!(provider_deadline_secs(tool).is_none());
+        }
     }
 
     #[test]
@@ -965,13 +991,15 @@ mod tests {
                     .any(|tool| tool.canonical_callable_name == "html_render")
             );
             assert_eq!(projection.native_tool_count(), native_count);
-            assert_eq!(
-                projection
-                    .tools
-                    .iter()
-                    .any(|tool| tool.canonical_callable_name == "pioneer_os_capabilities"),
-                cfg!(feature = "os")
-            );
+            for name in ["pioneer_os_capabilities", "pioneer_os_doctor"] {
+                assert_eq!(
+                    projection
+                        .tools
+                        .iter()
+                        .any(|tool| tool.canonical_callable_name == name),
+                    cfg!(feature = "os")
+                );
+            }
             let budget =
                 crate::cli_runtime::mcp::limits::CliMcpFacadeProjectionLimits::transport_bounded(
                     external,
@@ -1042,7 +1070,7 @@ mod tests {
                 .unwrap();
             wait.server_installation_id = "external-task-wait".into();
             assert!(
-                !requires_extended_provider_deadline(wait),
+                provider_deadline_secs(wait).is_none(),
                 "a matching external name cannot select native deadline policy"
             );
             assert_eq!(

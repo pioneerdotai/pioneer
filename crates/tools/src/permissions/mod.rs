@@ -201,6 +201,27 @@ fn extract_shell_permission_intent(invocation: &ToolInvocation) -> Option<Permis
 
 fn extract_network_permission_intent(invocation: &ToolInvocation) -> Option<PermissionIntent> {
     match invocation.tool_name.as_str() {
+        #[cfg(feature = "os")]
+        crate::os_doctor::NAME => {
+            let full = function_arguments(invocation)
+                .and_then(|args| crate::os_doctor::full_mode(args).ok())?;
+            let mut scope = base_scope(invocation);
+            apply_url_scope(&mut scope, crate::os_doctor::DNS_ORIGIN);
+            scope.entries.insert("full".into(), full.to_string());
+            let summary = if full {
+                for (index, dir) in crate::os_doctor::WRITE_DIRS.iter().enumerate() {
+                    scope.entries.insert(format!("path.{index}"), (*dir).into());
+                }
+                "Run full PioneerOS diagnostics including DNS for example.com, temporary writes, CLI tools, Chromium and a disposable 512 MiB microVM"
+            } else {
+                "Run quick PioneerOS host checks including DNS for example.com"
+            };
+            Some(PermissionIntent {
+                action: PermissionActionKind::Network,
+                scope,
+                summary: Some(summary.into()),
+            })
+        }
         "web_search" => Some(web_search_intent(invocation)),
         "web_fetch" => Some(network_url_intent(invocation, "web fetch", "GET")),
         "download_url" => Some(network_url_intent(invocation, "download url", "GET")),
@@ -1850,6 +1871,27 @@ impl ToolPermissionEvaluator for ProfileToolPermissionEvaluator {
         }
         let policy = &context.permission_profile.effective_policy;
         let mut behavior = behavior_for_action(policy, intent.action);
+        #[cfg(feature = "os")]
+        if invocation.tool_name == crate::os_doctor::NAME {
+            behavior = most_restrictive_behavior(behavior, policy.file_read);
+            if intent
+                .scope
+                .entries
+                .get("full")
+                .is_some_and(|v| v == "true")
+            {
+                behavior = most_restrictive_behavior(behavior, policy.file_write);
+                behavior = most_restrictive_behavior(behavior, policy.shell_command);
+                let writes =
+                    PermissionIntent::new(PermissionActionKind::FileWrite, intent.scope.clone());
+                if let Some(message) = policy_denies_intent_paths(policy, &writes) {
+                    return PermissionDecision::Deny {
+                        reason: PermissionDecisionReason::PolicyDeniesAction,
+                        message,
+                    };
+                }
+            }
+        }
         let defers_to_nested_target = intent.action == PermissionActionKind::Internal
             && invocation
                 .permission_metadata
@@ -2210,6 +2252,63 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "os")]
+    #[test]
+    fn os_contract_doctor_full_requires_separate_authority() {
+        let call = |full| {
+            invocation_for_tool(
+                crate::os_doctor::NAME,
+                ToolPayload::Function {
+                    arguments: serde_json::json!({"full":full}),
+                },
+            )
+        };
+        let quick = call(false);
+        let full = call(true);
+        let quick_intent = extract_permission_intent(&quick);
+        let full_intent = extract_permission_intent(&full);
+        assert_ne!(
+            quick_intent.scope.normalized_hash(),
+            full_intent.scope.normalized_hash()
+        );
+        assert_eq!(quick_intent.scope.entries["domain"], "example.com");
+        let mut context = test_context(pioneer_protocol::TurnPermissionMode::FullAccess);
+        let evaluate = |ctx: &PermissionEvaluationContext,
+                        invocation: &ToolInvocation,
+                        intent: &PermissionIntent| {
+            ProfileToolPermissionEvaluator.evaluate(ctx, invocation, intent)
+        };
+        assert!(matches!(
+            evaluate(&context, &full, &full_intent),
+            PermissionDecision::Allow { .. }
+        ));
+        context.permission_profile.effective_policy.file_write = PermissionBehavior::Deny;
+        assert!(matches!(
+            evaluate(&context, &quick, &quick_intent),
+            PermissionDecision::Allow { .. }
+        ));
+        assert!(matches!(
+            evaluate(&context, &full, &full_intent),
+            PermissionDecision::Deny { .. }
+        ));
+        context.permission_profile.effective_policy.file_write = PermissionBehavior::Allow;
+        context.permission_profile.effective_policy.shell_command = PermissionBehavior::Ask;
+        assert!(matches!(
+            evaluate(&context, &full, &full_intent),
+            PermissionDecision::Ask { .. }
+        ));
+        context.permission_profile.effective_policy.allowed_paths = vec!["/tmp".into()];
+        assert!(matches!(
+            evaluate(&context, &full, &full_intent),
+            PermissionDecision::Deny { .. }
+        ));
+        context.permission_profile.effective_policy.network = PermissionBehavior::Deny;
+        assert!(matches!(
+            evaluate(&context, &quick, &quick_intent),
+            PermissionDecision::Deny { .. }
+        ));
+    }
+
     #[test]
     fn every_registered_native_tool_has_the_expected_three_mode_permission_matrix() {
         let expected_actions = [
@@ -2224,6 +2323,8 @@ mod tests {
             ("download_url", PermissionActionKind::Network),
             #[cfg(feature = "os")]
             (crate::os_capabilities::NAME, PermissionActionKind::Internal),
+            #[cfg(feature = "os")]
+            (crate::os_doctor::NAME, PermissionActionKind::Network),
             ("request_tools", PermissionActionKind::Internal),
             ("memory_search", PermissionActionKind::Internal),
             ("memory_list", PermissionActionKind::Internal),

@@ -1009,6 +1009,11 @@ mod tests {
             assert_eq!(text.matches("pioneer_os_capabilities").count(), 1);
         }
         assert!(!plan.turn_context.text.contains("pioneer_os_capabilities"));
+        assert!(!plan.turn_context.text.contains("pioneer_os_doctor"));
+        assert_eq!(
+            text.matches("pioneer_os_doctor").count(),
+            usize::from(cfg!(feature = "os"))
+        );
         let mut previous = None;
         for heading in [
             "Safety and authority",

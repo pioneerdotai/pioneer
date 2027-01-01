@@ -433,6 +433,8 @@ pub fn builtin_tool_specs() -> Vec<ConfiguredToolSpec> {
         ),
         #[cfg(feature = "os")]
         crate::os_capabilities::spec(),
+        #[cfg(feature = "os")]
+        crate::os_doctor::spec(),
     ]
 }
 

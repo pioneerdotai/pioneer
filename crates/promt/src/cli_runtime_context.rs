@@ -767,6 +767,15 @@ mod tests {
                 cfg!(feature = "os")
             );
             assert!(!second.turn_context.text.contains("pioneer_os_capabilities"));
+            assert!(!second.turn_context.text.contains("pioneer_os_doctor"));
+            assert_eq!(
+                second
+                    .provider_instructions
+                    .text
+                    .matches("pioneer_os_doctor")
+                    .count(),
+                usize::from(cfg!(feature = "os"))
+            );
             assert!(!second.provider_instructions.text.contains("SOUL.md"));
             assert!(
                 second

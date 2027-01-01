@@ -3279,7 +3279,7 @@ async fn capability_persistence_order_impl() {
                 "threads_turn_start",
             ];
             let expected_mcp_bindings =
-                2 + usize::from(cfg!(feature = "os")) + if cfg!(feature = "computer-use") {
+                2 + 2 * usize::from(cfg!(feature = "os")) + if cfg!(feature = "computer-use") {
                     pioneer_protocol::CUA_TOOL_NAMES.len()
                 } else {
                     0
