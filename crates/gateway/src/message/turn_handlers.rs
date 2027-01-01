@@ -5360,15 +5360,44 @@ impl MessageProcessor {
             .into_iter()
             .map(|spec| (NativeToolFamily::Html, spec))
             .collect::<Vec<_>>();
-        if mode == pioneer_protocol::ThreadMode::Message {
-            return Ok(definitions);
-        }
-        let binding = self.agent_action_binding(&params.turn_id).await;
         let permission_cap = match authority {
             TurnExecutionAuthority::Fresh(admission) => admission.permission_profile_cap(),
             TurnExecutionAuthority::Durable { context, .. } => context.permission_profile_cap(),
         };
         let permission = pioneer_protocol::task_permission_cap_snapshot(permission_cap);
+
+        #[cfg(feature = "os")]
+        {
+            use crate::authorization::ResourceAction;
+            let allowed = match authority {
+                TurnExecutionAuthority::Fresh(admission) => {
+                    admission
+                        .project_root_action(self.crud_store.as_ref(), ResourceAction::McpUse)
+                        .await?
+                }
+                TurnExecutionAuthority::Durable { context, .. } => {
+                    !context.is_linked() && context.grants_action(ResourceAction::McpUse)
+                }
+            };
+            if allowed
+                && pioneer_tools::policy_denies_tool_name(
+                    &permission.effective_policy,
+                    pioneer_tools::os_capabilities::NAME,
+                )
+                .is_none()
+            {
+                definitions.extend(
+                    NativeToolFamily::PioneerOs
+                        .definitions()
+                        .into_iter()
+                        .map(|spec| (NativeToolFamily::PioneerOs, spec)),
+                );
+            }
+        }
+        if mode == pioneer_protocol::ThreadMode::Message {
+            return Ok(definitions);
+        }
+        let binding = self.agent_action_binding(&params.turn_id).await;
 
         // Freeze the same passive CUA catalog that native/provider tools use.
         // Runtime ComputerUse approval still evaluates every complete call.
@@ -16044,6 +16073,8 @@ mod tests {
                     crate::cli_runtime::skills::partition_cli_runtime_capabilities(&[]).unwrap(),
                     [
                         NativeToolFamily::Html,
+                        #[cfg(feature = "os")]
+                        NativeToolFamily::PioneerOs,
                         NativeToolFamily::Tasks,
                         NativeToolFamily::Threads,
                         NativeToolFamily::Workflows,
@@ -16072,6 +16103,8 @@ mod tests {
             );
             for name in [
                 "html_render",
+                #[cfg(feature = "os")]
+                "pioneer_os_capabilities",
                 "task_get",
                 "threads_list",
                 "workflow_validate",

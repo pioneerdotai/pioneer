@@ -17,6 +17,8 @@ use pioneer_tools::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeToolFamily {
+    #[cfg(feature = "os")]
+    PioneerOs,
     Html,
     ComputerUse,
     Tasks,
@@ -40,6 +42,8 @@ fn launch_catalog_specs(options: &str, models: &str) -> [ConfiguredToolSpec; 2] 
 impl NativeToolFamily {
     pub(crate) fn from_server_id(id: &str) -> Option<Self> {
         match id {
+            #[cfg(feature = "os")]
+            "pioneer-os-tools-v1" => Some(Self::PioneerOs),
             pioneer_tools::html::HTML_SERVER_ID => Some(Self::Html),
             #[cfg(feature = "computer-use")]
             "pioneer-cua-688c5fd62a9f-v1" => Some(Self::ComputerUse),
@@ -52,6 +56,8 @@ impl NativeToolFamily {
 
     pub(crate) fn server_id(self) -> &'static str {
         match self {
+            #[cfg(feature = "os")]
+            Self::PioneerOs => "pioneer-os-tools-v1",
             Self::Html => pioneer_tools::html::HTML_SERVER_ID,
             Self::ComputerUse => "pioneer-cua-688c5fd62a9f-v1",
             Self::Tasks => "pioneer-task-tools-v1",
@@ -62,6 +68,8 @@ impl NativeToolFamily {
 
     pub(crate) fn server_name(self) -> &'static str {
         match self {
+            #[cfg(feature = "os")]
+            Self::PioneerOs => "pioneer_os",
             Self::Html => pioneer_tools::html::HTML_SERVER_NAME,
             Self::ComputerUse => "pioneer_cua",
             Self::Tasks => "pioneer_tasks",
@@ -82,6 +90,12 @@ impl NativeToolFamily {
         static WORKFLOWS: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         static TASKS: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         match self {
+            #[cfg(feature = "os")]
+            Self::PioneerOs => {
+                static OS: std::sync::OnceLock<[ConfiguredToolSpec; 1]> =
+                    std::sync::OnceLock::new();
+                OS.get_or_init(|| [pioneer_tools::os_capabilities::spec()])
+            }
             Self::Html => HTML.get_or_init(pioneer_tools::html::html_tool_specs),
             #[cfg(feature = "computer-use")]
             Self::ComputerUse => CUA.get_or_init(pioneer_tools::computer_use_tool_specs),
@@ -153,6 +167,13 @@ impl NativeToolFamily {
 
     pub(crate) fn action(self, name: &str) -> Result<ResourceAction, pioneer_tools::ToolError> {
         match self {
+            #[cfg(feature = "os")]
+            Self::PioneerOs => match name {
+                pioneer_tools::os_capabilities::NAME => Ok(ResourceAction::McpUse),
+                _ => Err(pioneer_tools::ToolError::NotFound(
+                    "unknown PioneerOS operation".into(),
+                )),
+            },
             Self::Html => Ok(ResourceAction::McpUse),
             Self::ComputerUse if pioneer_tools::is_computer_use_tool(name) => {
                 Ok(ResourceAction::McpUse)
@@ -620,6 +641,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn os_contract_image_inventory_requires_the_exact_native_binding() {
+        let family = NativeToolFamily::from_server_id("pioneer-os-tools-v1");
+        assert_eq!(family.is_some(), cfg!(feature = "os"));
+        let Some(family) = family else { return };
+        let name = "pioneer_os_capabilities";
+        assert_eq!(family.action(name).unwrap(), ResourceAction::McpUse);
+        assert!(family.action("other").is_err());
+        let mut projection = ResolvedMcpTurnProjection::empty("workspace", "turn")
+            .with_native_tools(
+                family
+                    .definitions()
+                    .into_iter()
+                    .map(|spec| (family, spec))
+                    .collect(),
+                McpProjectionLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(projection.tools.len(), 1);
+        let tool = &mut projection.tools[0];
+        assert_eq!(tool.canonical_callable_name, name);
+        let builtin = pioneer_tools::builtin_tool_specs()
+            .into_iter()
+            .find(|configured| configured.spec.name == name)
+            .unwrap();
+        assert_eq!(tool.input_schema, builtin.spec.parameters);
+        assert_eq!(exact_definition(tool), Some(family));
+        tool.input_schema["properties"]["path"] = json!({"type": "string"});
+        assert!(exact_definition(tool).is_none());
+    }
+
+    #[test]
     fn task_bindings_from_before_media_modes_keep_the_acp_runtime() {
         let family = NativeToolFamily::Tasks;
         for name in ["task_create", "task_update"] {
@@ -855,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn every_provider_preserves_native_catalog_with_full_external_allowance() {
+    fn os_contract_every_provider_preserves_native_catalog_with_full_external_allowance() {
         for external in [8, 128, 512] {
             let limits = McpProjectionLimits {
                 max_tools: external,
@@ -883,6 +935,8 @@ mod tests {
             }
             let definitions = [
                 NativeToolFamily::Html,
+                #[cfg(feature = "os")]
+                NativeToolFamily::PioneerOs,
                 NativeToolFamily::ComputerUse,
                 NativeToolFamily::Tasks,
                 NativeToolFamily::Threads,
@@ -911,6 +965,13 @@ mod tests {
                     .any(|tool| tool.canonical_callable_name == "html_render")
             );
             assert_eq!(projection.native_tool_count(), native_count);
+            assert_eq!(
+                projection
+                    .tools
+                    .iter()
+                    .any(|tool| tool.canonical_callable_name == "pioneer_os_capabilities"),
+                cfg!(feature = "os")
+            );
             let budget =
                 crate::cli_runtime::mcp::limits::CliMcpFacadeProjectionLimits::transport_bounded(
                     external,
@@ -950,6 +1011,8 @@ mod tests {
             );
             for family in [
                 NativeToolFamily::Html,
+                #[cfg(feature = "os")]
+                NativeToolFamily::PioneerOs,
                 NativeToolFamily::ComputerUse,
                 NativeToolFamily::Tasks,
                 NativeToolFamily::Threads,

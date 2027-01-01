@@ -503,6 +503,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 "assistant_safety",
+                #[cfg(feature = "os")]
+                "pioneer_os",
                 "tool_usage_policy",
                 "pioneer_cli_runtime_instructions",
                 "tasks_policy",
@@ -572,6 +574,8 @@ mod tests {
             section_ids,
             vec![
                 "assistant_safety",
+                #[cfg(feature = "os")]
+                "pioneer_os",
                 "tool_usage_policy",
                 "pioneer_cli_runtime_instructions",
                 "tasks_policy",
@@ -669,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_rules_are_stable_across_turn_facts_and_empty_selection() {
+    fn os_contract_cli_rules_are_stable_across_turn_facts_and_empty_selection() {
         let root = temp_workspace("stable_rules");
         for kind in [
             CLIAgentRuntimeKind::Codex,
@@ -751,6 +755,18 @@ mod tests {
                     .count(),
                 1
             );
+            assert_eq!(
+                second.provider_instructions.text.contains("## PioneerOS\n"),
+                cfg!(feature = "os")
+            );
+            assert_eq!(
+                second
+                    .provider_instructions
+                    .text
+                    .contains("pioneer_os_capabilities"),
+                cfg!(feature = "os")
+            );
+            assert!(!second.turn_context.text.contains("pioneer_os_capabilities"));
             assert!(!second.provider_instructions.text.contains("SOUL.md"));
             assert!(
                 second
@@ -762,6 +778,8 @@ mod tests {
                 second.provider_instructions.section_ids,
                 vec![
                     "assistant_safety",
+                    #[cfg(feature = "os")]
+                    "pioneer_os",
                     "tool_usage_policy",
                     "pioneer_cli_runtime_instructions",
                     "tasks_policy",
@@ -885,6 +903,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 "assistant_safety",
+                #[cfg(feature = "os")]
+                "pioneer_os",
                 "tool_usage_policy",
                 "pioneer_cli_runtime_instructions",
                 "tasks_policy",

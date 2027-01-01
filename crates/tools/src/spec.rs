@@ -431,6 +431,8 @@ pub fn builtin_tool_specs() -> Vec<ConfiguredToolSpec> {
                 max_wall_clock_secs: None,
             },
         ),
+        #[cfg(feature = "os")]
+        crate::os_capabilities::spec(),
     ]
 }
 
@@ -441,7 +443,7 @@ pub fn builtin_tool_recovery_metadata(tool_name: &str) -> Option<ToolRecoveryMet
         .map(|configured| configured.spec.recovery)
 }
 
-fn configured_builtin_spec(
+pub(crate) fn configured_builtin_spec(
     name: impl Into<String>,
     description: impl Into<String>,
     parameters: JsonValue,

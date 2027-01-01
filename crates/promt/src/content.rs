@@ -1,3 +1,9 @@
+#[cfg(feature = "os")]
+pub const PIONEER_OS_PROMPT: &str = "You are running on PioneerOS, a headless operating system designed for AI agents.
+
+- Read `/usr/share/pioneer-os/AGENTS.md` when you need guidance on working with the operating system.
+- Call `pioneer_os_capabilities` to discover installed tools, runtimes, libraries, and system capabilities.";
+
 pub const SECTION_TITLE_IDENTITY_BASE: &str = "Identity";
 pub const SECTION_TITLE_ASSISTANT_SAFETY: &str = "Safety";
 pub const SECTION_TITLE_ARTIFACT_OUTPUT_CONTRACT: &str = "Artifact output contract";

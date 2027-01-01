@@ -169,6 +169,8 @@ impl PromptRuntimeSectionId {
 pub enum PromptSectionId {
     IdentityBase,
     AssistantSafety,
+    #[cfg(feature = "os")]
+    PioneerOs,
     ArtifactOutputContract,
     ToolUsagePolicy,
     SoulCore,
@@ -210,6 +212,8 @@ impl PromptSectionId {
             Self::IdentityCore => 12,
             Self::UserPersona => 13,
             Self::ToolRecoveryPolicy => 70,
+            #[cfg(feature = "os")]
+            Self::PioneerOs => 20,
             Self::AgentsMd => 21,
             // Untyped caller rules retain their legacy precedence after the
             // known Pioneer policies; do not merge them into Pioneer Safety.
@@ -245,6 +249,8 @@ impl PromptSectionId {
 
     pub fn manifest_id(&self) -> String {
         let id = match self {
+            #[cfg(feature = "os")]
+            Self::PioneerOs => "pioneer_os",
             Self::IdentityBase => "identity_base",
             Self::AssistantSafety => "assistant_safety",
             Self::ArtifactOutputContract => "artifact_output_contract",
@@ -279,6 +285,10 @@ impl PromptSectionId {
     }
 
     pub fn is_builtin_manifest_id(value: &str) -> bool {
+        #[cfg(feature = "os")]
+        if value == "pioneer_os" {
+            return true;
+        }
         matches!(
             value,
             "identity_base"

@@ -3987,7 +3987,14 @@ impl TurnMcpValidatedExecution for McpService {
                 || native_family == Some(crate::turn_mcp::native_tools::NativeToolFamily::Threads);
             let native_stable_call = native_shared
                 && native_family.is_some_and(|family| !family.is_thread_reader(&validated.binding.raw_tool_name));
-            let bundles = if native_shared {
+            #[cfg(feature = "os")]
+            let native_builtin = native_family == Some(crate::turn_mcp::native_tools::NativeToolFamily::PioneerOs);
+            #[cfg(not(feature = "os"))]
+            let native_builtin = false;
+            let bundles = if native_builtin {
+                // The shared tool runtime registers the image reader itself.
+                Vec::new()
+            } else if native_shared {
                 self.materialize_cli_task_tools(&validated).await?
             } else {
                 let annotations = serde_json::from_str::<pioneer_tools::McpDynamicToolAnnotations>(
@@ -4145,7 +4152,7 @@ impl TurnMcpValidatedExecution for McpService {
                     "shared MCP tool result projection is unavailable",
                 )
             })?;
-            if native_shared {
+            if native_shared || native_builtin {
                 let payload = projection.llm_payload();
                 let text = serde_json::to_string(&payload).map_err(|_| TurnMcpInvocationError::new(
                     TurnMcpInvocationErrorCode::ResultInvalid, "native output cannot be serialized",

@@ -550,6 +550,8 @@ fn extract_memory_permission_intent(invocation: &ToolInvocation) -> Option<Permi
 fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<PermissionIntent> {
     let tool_name = invocation.tool_name.as_str();
     let operation = match invocation.tool_name.as_str() {
+        #[cfg(feature = "os")]
+        crate::os_capabilities::NAME => Some("read PioneerOS image capabilities"),
         "request_tools" => Some("request tools"),
         "read_skill" => Some("read skill"),
         tool_name if MEMORY_DOMAIN_TOOL_NAMES.contains(&tool_name) => Some("memory bookkeeping"),
@@ -2220,6 +2222,8 @@ mod tests {
             ("web_search", PermissionActionKind::Network),
             ("web_fetch", PermissionActionKind::Network),
             ("download_url", PermissionActionKind::Network),
+            #[cfg(feature = "os")]
+            (crate::os_capabilities::NAME, PermissionActionKind::Internal),
             ("request_tools", PermissionActionKind::Internal),
             ("memory_search", PermissionActionKind::Internal),
             ("memory_list", PermissionActionKind::Internal),

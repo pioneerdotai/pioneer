@@ -597,6 +597,21 @@ pub fn compile_prompt(input: PromptCompileInput) -> anyhow::Result<CompiledPromp
         sections.push(build_safety_section(has_cli_supplement));
     }
 
+    #[cfg(feature = "os")]
+    if matches!(
+        profile,
+        PromptProfile::AssistantFull | PromptProfile::AssistantMinimal
+    ) || has_cli_supplement
+    {
+        sections.push(PromptSection {
+            id: PromptSectionId::PioneerOs,
+            stability: PromptStability::Stable,
+            title: "PioneerOS".to_owned(),
+            content: content::PIONEER_OS_PROMPT.to_owned(),
+            sources: Vec::new(),
+        });
+    }
+
     if policy::include_artifact_output_contract(profile) {
         sections.push(build_artifact_output_contract_section());
     }
@@ -871,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_section_order_is_deterministic() {
+    fn os_contract_runtime_section_order_is_deterministic() {
         let root = temp_workspace("runtime_order");
         std::fs::write(root.join("SOUL.md"), "Voice: direct and concise").expect("write SOUL");
         std::fs::write(root.join("IDENTITY.md"), "Name: Pioneer").expect("write IDENTITY");
@@ -909,6 +924,8 @@ mod tests {
                 PromptSectionId::SoulCore,
                 PromptSectionId::IdentityCore,
                 PromptSectionId::UserPersona,
+                #[cfg(feature = "os")]
+                PromptSectionId::PioneerOs,
                 PromptSectionId::ToolUsagePolicy,
                 PromptSectionId::Dynamic(
                     PromptDynamicSectionId::new(FILESYSTEM_CAPABILITY_RUNTIME_SECTION_ID).unwrap()
@@ -961,6 +978,8 @@ mod tests {
                 "soul_core",
                 "identity_core",
                 "user_persona",
+                #[cfg(feature = "os")]
+                "pioneer_os",
                 "agents_md",
                 "agents_md",
                 "tool_usage_policy",
@@ -977,10 +996,25 @@ mod tests {
             ]
         );
         let text = &plan.provider_instructions.text;
+        let os = plan.sections.iter().find(|s| s.section_id == "pioneer_os");
+        assert_eq!(os.is_some(), cfg!(feature = "os"));
+        if let Some(section) = os {
+            assert_eq!(
+                section.channel,
+                crate::InstructionDeliveryChannel::ProviderInstructions
+            );
+            assert_eq!(section.scope, crate::InstructionScope::Thread);
+            assert_eq!(section.trust, crate::InstructionTrust::Pioneer);
+            assert!(text.contains("/usr/share/pioneer-os/AGENTS.md"));
+            assert_eq!(text.matches("pioneer_os_capabilities").count(), 1);
+        }
+        assert!(!plan.turn_context.text.contains("pioneer_os_capabilities"));
         let mut previous = None;
         for heading in [
             "Safety and authority",
             "Agent profile",
+            #[cfg(feature = "os")]
+            "PioneerOS",
             "Project instructions",
             "Tools and capabilities",
             "Outputs",

@@ -13,6 +13,8 @@ mod network_policy;
 mod no_progress_guard;
 pub mod observation;
 mod orchestrator;
+#[cfg(feature = "os")]
+pub mod os_capabilities;
 mod output_dynamic_policy;
 mod output_policy;
 mod output_projection;
@@ -484,6 +486,8 @@ pub fn build_tools_with_environment_and_security_snapshot(
     let unified_exec_handler = Arc::new(UnifiedExecHandler::default());
     builder.register_handler("exec_command", unified_exec_handler.clone());
     builder.register_handler("write_stdin", unified_exec_handler.clone());
+    #[cfg(feature = "os")]
+    builder.register_handler(os_capabilities::NAME, Arc::new(os_capabilities::Handler));
     builder.register_handler("read_file", Arc::new(ReadFileHandler));
     builder.register_handler("list_dir", Arc::new(ListDirHandler));
     builder.register_handler("grep_files", Arc::new(GrepHandler));
@@ -1874,6 +1878,43 @@ mod tests {
                 "https://instant.internal.example/api/".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn os_contract_capabilities_are_core_only_on_pioneer_os() {
+        let built = build_builtin_tools(
+            ".",
+            "turn_os",
+            test_permission_context("turn_os"),
+            test_web_config(),
+            test_computer_use_config(),
+        );
+        let name = "pioneer_os_capabilities";
+        let enabled = cfg!(feature = "os");
+        assert_eq!(built.router.has_handler(name), enabled);
+        assert_eq!(
+            built.router.core_tool_names().iter().any(|n| n == name),
+            enabled
+        );
+        assert_eq!(built.router.is_model_visible_tool(name).await, enabled);
+        assert!(
+            !crate::builtin_tool_domain_map()
+                .iter()
+                .any(|(_, names)| names.contains(&name))
+        );
+        if enabled {
+            let call = |args: &str| {
+                built.router.build_tool_call(RawToolCall {
+                    call_id: "os_lookup".into(),
+                    tool_name: name.into(),
+                    arguments: args.into(),
+                })
+            };
+            assert!(call("{}").is_ok());
+            assert!(call(r#"{"tool":"ffmpeg"}"#).is_ok());
+            assert!(call(r#"{"section":"fonts"}"#).is_ok());
+            assert!(call(r#"{"path":"/tmp/alternate.json"}"#).is_err());
+        }
     }
 
     #[tokio::test]
