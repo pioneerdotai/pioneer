@@ -131,6 +131,7 @@ impl MessageProcessor {
             let db = self.crud_store.database_connection();
             if read_all {
                 let change = db.work_signal("tasks.inbox").changing();
+                let wake = db.work_signal("tasks.push").changing();
                 let changed = pioneer_crud::mark_all_task_completion_inbox_read(
                     &db.maintenance(),
                     &access,
@@ -138,6 +139,7 @@ impl MessageProcessor {
                 )
                 .await?;
                 change.completed(changed);
+                wake.completed(changed);
                 if changed {
                     self.notify_task_completion_inbox_read_legacy(
                         context,
@@ -221,6 +223,7 @@ impl MessageProcessor {
             let db = self.crud_store.database_connection();
             if mark_read {
                 let change = db.work_signal("tasks.inbox").changing();
+                let wake = db.work_signal("tasks.push").changing();
                 let at = chrono::Utc::now().to_rfc3339();
                 let changed = pioneer_crud::mark_task_completion_inbox_read(
                     &db,
@@ -230,6 +233,7 @@ impl MessageProcessor {
                 )
                 .await?;
                 change.completed(changed);
+                wake.completed(changed);
                 if changed {
                     self.notify_task_completion_inbox_read_legacy(
                         context,
@@ -308,6 +312,7 @@ impl MessageProcessor {
         }
         let db = self.crud_store.database_connection();
         let change = db.work_signal("tasks.inbox").changing();
+        let wake = db.work_signal("tasks.push").changing();
         let result = pioneer_crud::mark_viewed_task_completion_inbox_read_with_changes(
             &db,
             &access,
@@ -319,6 +324,7 @@ impl MessageProcessor {
             Ok(viewed) => {
                 let changed = !viewed.changed_run_ids.is_empty();
                 change.completed(changed);
+                wake.completed(changed);
                 if changed {
                     self.notify_task_completion_inbox_read_legacy(
                         context,

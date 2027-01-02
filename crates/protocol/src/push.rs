@@ -95,6 +95,22 @@ pub struct Resolve {
     pub event_id: String,
 }
 
+pub const MAX_DISMISS_EVENTS: usize = 48;
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Reconcile {
+    pub subscription_id: String,
+    pub event_ids: Vec<String>,
+}
+
+/// Only positive receipts. A missing event is not proof of a read.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Reconciled {
+    pub event_ids: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestState {

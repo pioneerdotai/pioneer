@@ -73202,7 +73202,7 @@ async fn clear_synthetic_semantic_projection(db: &DatabaseTransaction, thread_id
         .expect("synthetic work projections should clear");
 }
 
-fn synthetic_user_timeline_block(
+pub(super) fn synthetic_user_timeline_block(
     workspace_id: &str,
     thread_id: &str,
     turn_id: &str,
@@ -73266,7 +73266,7 @@ fn semantic_fixture_datetime_millis(timestamp_millis: i64) -> DateTimeWithTimeZo
         .fixed_offset()
 }
 
-fn semantic_block_sort_key(
+pub(super) fn semantic_block_sort_key(
     timestamp_millis: i64,
     turn_id: &str,
     rank: u16,

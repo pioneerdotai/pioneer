@@ -151,6 +151,25 @@ impl PushService {
             return Ok(None);
         };
         let route = &live.source;
+        if string(route, "type") == Some("notification.dismiss") {
+            let ids: Vec<String> = serde_json::from_value(route["eventIds"].clone())?;
+            if !valid_batch(&ids) || ids.iter().any(|id| id == event) {
+                return Ok(None);
+            }
+            let Some(token) = self.load(&live.secret_ref).await? else {
+                return Ok(None);
+            };
+            if db.push_live_source(&job.claim, origin).await?.as_ref() != Some(&live) {
+                return Ok(None);
+            }
+            return Ok(Some((
+                token,
+                json!({
+                    "type":"notification.dismiss", "subscriptionId":job.subscription_id,
+                    "eventId":event, "expiresAt":job.expires_at, "data":{"eventIds":ids}
+                }),
+            )));
+        }
         let Some(kind) = Source::parse(route) else {
             return Ok(None);
         };

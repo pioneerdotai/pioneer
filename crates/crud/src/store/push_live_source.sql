@@ -1,7 +1,24 @@
 -- Keep the existing lease function for regular sources. Include the runtime
 -- kind in both snapshots so the worker can apply the same check as Respond.
 WITH base AS MATERIALIZED (SELECT push_live_source($1,$2) AS doc)
-SELECT COALESCE((
+SELECT CASE WHEN EXISTS (SELECT FROM push_delivery j JOIN push_event e USING(event_id)
+  WHERE j.claim=$1 AND e.source_info->>'type' IN ('workflow.completed','workflow.failed') AND push_was_read(e))
+THEN NULL ELSE COALESCE((
+    -- A control carries only opaque IDs for the original subscription. Never
+    -- resolve a thread, render fallback text or follow fan-out for this job.
+    SELECT jsonb_build_object('secret_ref',b.secret_ref,'principal_kind',p.kind,
+      'source',e.source_info,'session',s.id,'details','{}'::jsonb)
+    FROM push_delivery j JOIN push_event e USING(event_id)
+    JOIN push_binding b ON b.device_id=j.device_id AND b.subscription_id=j.subscription_id AND b.revision=j.revision
+    JOIN gateway_principal p ON p.id=b.principal_id AND p.id=e.principal_id AND p.gateway_id=b.gateway_id
+    JOIN device d ON d.id=b.device_id AND d.principal_id=p.id AND d.gateway_id=b.gateway_id
+    JOIN auth_session s ON s.id=b.session_id AND s.principal_id=p.id AND s.device_id=d.id AND s.gateway_id=b.gateway_id
+    WHERE j.claim=$1 AND j.next_at>extract(epoch FROM now()) AND b.origin=$2 AND b.secret_ref IS NOT NULL
+      AND e.source_info->>'type'='notification.dismiss' AND e.expires_at>extract(epoch FROM now())
+      AND p.kind IN ('user','superuser') AND p.status='active' AND p.removed_at IS NULL
+      AND d.status='active' AND d.revoked_at IS NULL AND s.status='active' AND s.revoked_at IS NULL
+      AND (s.refresh_expires_at IS NULL OR s.refresh_expires_at>now())
+), (
     SELECT CASE WHEN doc#>>'{source,type}' IN ('approval.requested','input.requested')
                 THEN jsonb_set(doc,'{details,runtimeKind}',to_jsonb(r.runtime_kind))
                 ELSE doc END
@@ -79,4 +96,4 @@ SELECT COALESCE((
       AND (s.refresh_expires_at IS NULL OR s.refresh_expires_at>now())
       AND h.status<>'closed' AND h.sidebar_visibility='visible' AND h.access_class<>'internal'
       AND h.origin_kind IN ('user','collaborative','pioneer','direct_message')
-)) AS result
+)) END AS result

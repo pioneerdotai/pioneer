@@ -20,6 +20,17 @@ use pioneer_protocol::{TaskEventPayload, TaskEventsResponse};
 use sea_orm::TransactionTrait;
 use std::{future::Future, time::Duration};
 
+fn changes_review(event: &TaskEventPayload) -> bool {
+    matches!(
+        event,
+        TaskEventPayload::TaskRunEnteredReview { .. }
+            | TaskEventPayload::TaskResultCandidateAccepted { .. }
+            | TaskEventPayload::TaskResultCandidateRejected { .. }
+            | TaskEventPayload::TaskResultCandidateCancelled { .. }
+            | TaskEventPayload::TaskRevisionRequested { .. }
+    )
+}
+
 #[derive(Clone)]
 pub struct TaskEventStore<B> {
     pub(crate) connection: PostgresDatabase,
@@ -72,8 +83,8 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         event: TaskEventPayload,
         event_timestamp_secs: i64,
     ) -> Result<AppendedTaskEvent> {
-        let push = matches!(&event, TaskEventPayload::TaskRunEnteredReview { .. })
-            .then(|| self.connection.work_signal("tasks.push").changing());
+        let push =
+            changes_review(&event).then(|| self.connection.work_signal("tasks.push").changing());
         let change = crate::work_change::TaskWorkChange::for_tasks(
             &self.connection,
             [event.task_id().to_owned()],
@@ -101,7 +112,7 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
     ) -> Result<Vec<AppendedTaskEvent>> {
         let push = events
             .iter()
-            .any(|e| matches!(e, TaskEventPayload::TaskRunEnteredReview { .. }))
+            .any(changes_review)
             .then(|| self.connection.work_signal("tasks.push").changing());
         let change = crate::work_change::TaskWorkChange::for_tasks(
             &self.connection,

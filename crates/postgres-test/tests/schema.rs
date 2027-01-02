@@ -63,6 +63,26 @@ async fn baseline_install_reset_and_reapply() -> Result<()> {
 }
 
 #[tokio::test]
+async fn push_dismiss_upgrade_rollback_and_reapply() -> Result<()> {
+    with_empty_database(async |database| {
+        let db = database.connection();
+        let preceding = Migrator::migrations().iter()
+            .position(|m| m.name() == "m20270102_000033_push_dismiss")
+            .context("push dismissal migration")?;
+        Migrator::up(db, Some(u32::try_from(preceding)?)).await?;
+        let installed = "SELECT count(*) AS value FROM pg_trigger WHERE tgname IN ('push_cursor_read','push_inbox_read','push_receipt_read','push_request_answer','push_candidate_done','push_review_done')";
+        assert_eq!(scalar::<i64>(db, installed, []).await?, 0);
+        Migrator::up(db, Some(1)).await?;
+        assert_eq!(scalar::<i64>(db, installed, []).await?, 6);
+        Migrator::down(db, Some(1)).await?;
+        assert_eq!(scalar::<i64>(db, installed, []).await?, 0);
+        Migrator::up(db, None).await?;
+        assert_eq!(scalar::<i64>(db, installed, []).await?, 6);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
 async fn push_source_guards_upgrade_and_rollback_preserve_opaque_workflow_records() -> Result<()> {
     with_empty_database(async |database| {
         let db = database.connection();

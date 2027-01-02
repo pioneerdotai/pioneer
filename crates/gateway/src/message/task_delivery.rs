@@ -198,6 +198,7 @@ impl MessageProcessor {
         }
         let db = self.crud_store.database_connection();
         let change = db.work_signal("tasks.inbox").changing();
+        let wake = db.work_signal("tasks.push").changing();
         let (row, changed) = match pioneer_crud::acknowledge_user_notification(
             &db,
             workspace.workspace_id(),
@@ -210,6 +211,7 @@ impl MessageProcessor {
             Ok(Some(row)) => row,
             Ok(None) => {
                 change.completed(false);
+                wake.completed(false);
                 self.send_error(
                     connection_id,
                     AuthorizationExternalError::NotFound.response(request_id),
@@ -232,6 +234,7 @@ impl MessageProcessor {
             }
         };
         change.completed(changed);
+        wake.completed(changed);
         let notification = match task_user_notification_from_row(row) {
             Ok(notification) => notification,
             Err(error) => {

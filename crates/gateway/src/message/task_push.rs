@@ -13,7 +13,7 @@ use pioneer_keystore::{SecretFilter, SecretId, SecretKind, SecretMeta, SecretSto
 use pioneer_protocol::{
     JsonRpcErrorResponse, RequestId,
     constants::methods,
-    push::{Bind, Mode, Status, Unbind},
+    push::{Bind, MAX_DISMISS_EVENTS, Mode, Reconcile, Reconciled, Status, Unbind},
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -48,6 +48,13 @@ fn trusted_origin(raw: &str) -> Option<String> {
 }
 fn valid_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+}
+fn valid_batch(ids: &[String]) -> bool {
+    (1..=MAX_DISMISS_EVENTS).contains(&ids.len())
+        && ids
+            .iter()
+            .enumerate()
+            .all(|(i, id)| valid_id(id) && !ids[..i].contains(id))
 }
 fn valid_token(token: &str) -> bool {
     token.len() == 43
@@ -110,7 +117,38 @@ impl MessageProcessor {
         ) {
             Err(DENIED)
         } else if let Some(service) = &self.push_service {
-            if method == methods::PUSH_RESOLVE {
+            if method == methods::PUSH_RECONCILE {
+                match (
+                    service.origin.as_deref(),
+                    serde_json::from_value::<Reconcile>(params),
+                ) {
+                    (Some(origin), Ok(query))
+                        if valid_id(&query.subscription_id) && valid_batch(&query.event_ids) =>
+                    {
+                        let user = ctx.principal();
+                        let who = Subject {
+                            gateway: user.gateway_id.as_str(),
+                            principal: user.principal_id.as_str(),
+                            device: user.device_id.as_str(),
+                            session: user.session_id.as_str(),
+                        };
+                        match self
+                            .crud_store
+                            .reconcile_push(who, origin, &query.subscription_id, &query.event_ids)
+                            .await
+                        {
+                            Ok(event_ids) => {
+                                return self
+                                    .send_auth_result(ctx, id, &Reconciled { event_ids })
+                                    .await;
+                            }
+                            Err(_) => Err(UNAVAILABLE),
+                        }
+                    }
+                    (None, _) => Err(UNAVAILABLE),
+                    _ => Err(INVALID),
+                }
+            } else if method == methods::PUSH_RESOLVE {
                 match serde_json::from_value::<pioneer_protocol::push::Resolve>(params) {
                     Ok(query) => match self.resolve_push_target(ctx, service, &query).await {
                         Ok(target) => return self.send_auth_result(ctx, id, &target).await,
@@ -295,6 +333,25 @@ impl PushService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn push_reconcile_accepts_only_bounded_unique_routes() {
+        let mut ids: Vec<_> = (0..MAX_DISMISS_EVENTS)
+            .map(|_| Uuid::new_v4().to_string())
+            .collect();
+        assert!(valid_batch(&ids));
+        assert!(!valid_batch(&[]));
+        assert!(!valid_batch(&[ids[0].clone(), ids[0].clone()]));
+        assert!(!valid_batch(&["not-an-event".into()]));
+        ids.push(Uuid::new_v4().to_string());
+        assert!(!valid_batch(&ids));
+        assert!(
+            serde_json::from_value::<Reconcile>(json!({
+                "subscriptionId": ids[0], "eventIds": [ids[1]], "principalId": "other"
+            }))
+            .is_err()
+        );
+    }
+
     #[test]
     fn push_notification_origin_and_capability_are_strict() {
         assert_eq!(

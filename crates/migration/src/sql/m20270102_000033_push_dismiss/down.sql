@@ -1,0 +1,14 @@
+DROP TRIGGER push_cursor_read ON thread_read_cursor;
+DROP TRIGGER push_inbox_read ON task_run_read;
+DROP TRIGGER push_receipt_read ON user_notification_outbox;
+DROP TRIGGER push_request_answer ON cli_runtime_pending_request;
+DROP TRIGGER push_candidate_done ON task_result_candidate;
+DROP TRIGGER push_review_done ON task_run;
+DROP FUNCTION push_mark_dismiss();
+DROP FUNCTION push_dismiss_page(bigint);
+DROP FUNCTION push_was_read(push_event);
+DELETE FROM push_event WHERE source_info->>'type'='notification.dismiss';
+UPDATE push_delivery SET failure_class='accepted' WHERE failure_class IN ('dismiss_pending','dismiss_queued');
+DROP INDEX idx_push_dismiss_pending;
+DROP INDEX idx_push_read_thread;
+DROP INDEX idx_push_read_review;
