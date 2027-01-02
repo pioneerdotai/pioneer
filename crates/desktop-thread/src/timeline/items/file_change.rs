@@ -27,7 +27,6 @@ impl RowPresentation {
         &self,
         entry: &TimelineEntry,
         item_view: &ItemView,
-        content: &pioneer_client::timeline::item_presentation::TimelineItemPresentation,
         item: &TurnItem,
         top_spacing: TimelineRowTopSpacing,
         is_last_row: bool,
@@ -89,10 +88,6 @@ impl RowPresentation {
         entry.id.hash(&mut toggle_id_hasher);
         let toggle_id = toggle_id_hasher.finish();
 
-        let status = content
-            .final_status
-            .expect("captured published file change status");
-        let is_successful = status.successful;
         let details = self.body_element().unwrap_or_else(|| {
             let output = match item {
                 TurnItem::FileChange { stdout, stderr, .. } => {
@@ -166,22 +161,7 @@ impl RowPresentation {
                                 .justify_between()
                                 .gap_3()
                                 .child(summary_row())
-                                .child(
-                                    h_flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_sm()
-                                        .child(
-                                            Icon::new(if is_successful {
-                                                IconName::Check
-                                            } else {
-                                                IconName::TriangleAlert
-                                            })
-                                            .size_3p5(),
-                                        )
-                                        .child(self.work_disclosure(open)),
-                                ),
+                                .child(self.finished_work_disclosure(open)),
                         )
                         .on_click({
                             let entry_id = entry_id.clone();

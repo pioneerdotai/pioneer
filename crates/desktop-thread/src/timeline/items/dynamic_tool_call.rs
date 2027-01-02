@@ -20,7 +20,6 @@ use pioneer_client::timeline::labels::McpTimelineMetadataDetailValue;
 use pioneer_client::timeline::labels::TaskWaitReviewDetailKind;
 use pioneer_client::timeline::labels::TaskWaitReviewDetailRow;
 use pioneer_client::timeline::labels::TaskWaitReviewDisplay;
-use pioneer_client::timeline::labels::final_dynamic_tool_status;
 use pioneer_client::timeline::labels::pretty_json;
 use pioneer_client::timeline::labels::task_wait_review_display;
 use pioneer_client::timeline::types::TurnItem;
@@ -39,11 +38,9 @@ impl RowPresentation {
         expanded: bool,
         cx: &mut App,
     ) -> AnyElement {
-        let (tool_name, success) = match item {
-            TurnItem::DynamicToolCall {
-                tool_name, success, ..
-            } => (tool_name.as_str(), *success),
-            _ => ("tool", None),
+        let tool_name = match item {
+            TurnItem::DynamicToolCall { tool_name, .. } => tool_name.as_str(),
+            _ => "tool",
         };
         let mcp_metadata = self.tool_content().and_then(|tool| tool.mcp.as_ref());
         let mcp_tool_label = mcp_metadata.map(McpTimelineMetadata::label);
@@ -89,8 +86,6 @@ impl RowPresentation {
         entry.id.hash(&mut toggle_id_hasher);
         let toggle_id = toggle_id_hasher.finish();
 
-        let status = final_dynamic_tool_status(item_view.status, success);
-        let is_successful = status.successful;
         let details = self.body_element().unwrap_or_else(|| {
             let (arguments, display_text, task_wait_review) = match item {
                 TurnItem::DynamicToolCall {
@@ -179,22 +174,7 @@ impl RowPresentation {
                                 .justify_between()
                                 .gap_3()
                                 .child(tool_row())
-                                .child(
-                                    h_flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_sm()
-                                        .child(
-                                            Icon::new(if is_successful {
-                                                IconName::Check
-                                            } else {
-                                                IconName::TriangleAlert
-                                            })
-                                            .size_3p5(),
-                                        )
-                                        .child(self.work_disclosure(open)),
-                                ),
+                                .child(self.finished_work_disclosure(open)),
                         )
                         .on_click({
                             let entry_id = entry_id.clone();

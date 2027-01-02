@@ -84,6 +84,23 @@ fn task_status_label(status: TaskStatus) -> String {
 }
 
 impl RowPresentation {
+    fn finished_work_disclosure(&self, open: bool) -> AnyElement {
+        let unsuccessful = self
+            .snapshot
+            .content()
+            .and_then(|content| content.final_status)
+            .is_some_and(|status| !status.successful);
+        h_flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .when(unsuccessful, |this| {
+                this.child(Icon::new(IconName::TriangleAlert).size_3p5())
+            })
+            .child(self.work_disclosure(open))
+            .into_any_element()
+    }
+
     fn work_disclosure(&self, open: bool) -> AnyElement {
         if let Some(spinner) = &self.detail_spinner {
             return spinner.clone().into_any_element();
@@ -298,7 +315,6 @@ impl RowPresentation {
             TurnItem::FileChange { .. } => self.render_item_file_change(
                 entry,
                 item_view,
-                content,
                 item,
                 top_spacing,
                 is_last_row,

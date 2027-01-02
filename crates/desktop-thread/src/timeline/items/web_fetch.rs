@@ -10,8 +10,6 @@ use gpui_kit::*;
 use pioneer_client::conversation::reducer::ItemView;
 use pioneer_client::conversation::reducer::TimelineEntry;
 use pioneer_client::conversation::reducer::TimelineEntryStatus;
-use pioneer_client::timeline::labels::TimelineFinalStatusKind;
-use pioneer_client::timeline::labels::final_web_fetch_status;
 use pioneer_client::timeline::labels::web_fetch_display_url;
 use pioneer_client::timeline::types::TurnItem;
 use std::hash::Hash;
@@ -29,21 +27,14 @@ impl RowPresentation {
         expanded: bool,
         cx: &mut App,
     ) -> AnyElement {
-        let (display_url, status_code, success, meta_favicon) = match item {
+        let display_url = match item {
             TurnItem::WebFetch {
                 arguments,
                 url,
                 final_url,
-                status_code,
-                success,
                 ..
-            } => (
-                web_fetch_display_url(arguments, url.as_deref(), final_url.as_deref()),
-                *status_code,
-                *success,
-                None,
-            ),
-            _ => (None, None, None, None),
+            } => web_fetch_display_url(arguments, url.as_deref(), final_url.as_deref()),
+            _ => None,
         };
 
         let requested_url = display_url
@@ -53,7 +44,7 @@ impl RowPresentation {
             host_from_url(requested_url.as_str()).unwrap_or_else(|| requested_url.clone());
         let is_running = item_view.status == TimelineEntryStatus::Running;
 
-        let favicon_url = self.timeline_favicon_url(meta_favicon, requested_url.as_str());
+        let favicon_url = self.timeline_favicon_url(None, requested_url.as_str());
         let host_with_loader =
             h_flex()
                 .w_full()
@@ -81,10 +72,6 @@ impl RowPresentation {
         let mut toggle_id_hasher = std::collections::hash_map::DefaultHasher::new();
         entry.id.hash(&mut toggle_id_hasher);
         let toggle_id = toggle_id_hasher.finish();
-
-        let status = final_web_fetch_status(item_view.status, success, status_code);
-        let final_status = web_fetch_status_label(status.kind);
-        let is_successful = status.successful;
 
         let full_url_row = if display_url.is_none() {
             div()
@@ -122,23 +109,6 @@ impl RowPresentation {
                 .gap_2()
                 .pt_1()
                 .child(full_url_row)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .text_sm()
-                        .when(!is_running, |this| {
-                            this.child(
-                                Icon::new(if is_successful {
-                                    IconName::Check
-                                } else {
-                                    IconName::TriangleAlert
-                                })
-                                .size_3p5(),
-                            )
-                        })
-                        .child(final_status),
-                )
                 .into_any_element()
         });
         if self.body_only {
@@ -203,13 +173,7 @@ impl RowPresentation {
                                 .justify_between()
                                 .gap_3()
                                 .child(host_with_favicon_collapsed)
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_sm()
-                                        .child(self.work_disclosure(open)),
-                                ),
+                                .child(self.finished_work_disclosure(open)),
                         )
                         .on_click({
                             let entry_id = entry_id.clone();
@@ -223,15 +187,5 @@ impl RowPresentation {
         };
 
         self.render_item_row(top_spacing, is_last_row, content_width, content)
-    }
-}
-
-fn web_fetch_status_label(kind: TimelineFinalStatusKind) -> String {
-    match kind {
-        TimelineFinalStatusKind::Cancelled => t!("timeline.web_fetch.cancelled").to_string(),
-        TimelineFinalStatusKind::Blocked => t!("timeline.web_fetch.blocked").to_string(),
-        TimelineFinalStatusKind::Failed => t!("timeline.web_fetch.failed").to_string(),
-        TimelineFinalStatusKind::Running => t!("timeline.web_fetch.running").to_string(),
-        TimelineFinalStatusKind::Completed => t!("timeline.web_fetch.completed").to_string(),
     }
 }
