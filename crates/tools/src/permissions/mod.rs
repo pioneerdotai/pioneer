@@ -171,6 +171,18 @@ impl PermissionRequestScope {
 
 fn extract_file_permission_intent(invocation: &ToolInvocation) -> Option<PermissionIntent> {
     match invocation.tool_name.as_str() {
+        #[cfg(feature = "os")]
+        crate::os_doctor::NAME
+            if function_arguments(invocation).is_some_and(crate::os_doctor::resources_only) =>
+        {
+            let mut scope = base_scope(invocation);
+            scope.entries.insert("section".into(), "resources".into());
+            Some(PermissionIntent {
+                action: PermissionActionKind::FileRead,
+                scope,
+                summary: Some("Read live PioneerOS resource counters".into()),
+            })
+        }
         "read_file" => Some(file_path_intent(
             invocation,
             PermissionActionKind::FileRead,
@@ -2250,6 +2262,26 @@ mod tests {
             apply_patch_preflight: None,
             cancellation: CancellationToken::new(),
         }
+    }
+
+    #[cfg(feature = "os")]
+    #[test]
+    fn os_contract_doctor_resources_use_only_read_permission() {
+        let call = invocation_for_tool(
+            crate::os_doctor::NAME,
+            ToolPayload::Function {
+                arguments: serde_json::json!({"section":"resources"}),
+            },
+        );
+        let intent = extract_permission_intent(&call);
+        assert_eq!(intent.action, PermissionActionKind::FileRead);
+        assert!(!intent.scope.entries.contains_key("domain"));
+        let mut context = full_access_context();
+        context.permission_profile.effective_policy.file_read = PermissionBehavior::Deny;
+        assert!(matches!(
+            ProfileToolPermissionEvaluator.evaluate(&context, &call, &intent),
+            PermissionDecision::Deny { .. }
+        ));
     }
 
     #[cfg(feature = "os")]

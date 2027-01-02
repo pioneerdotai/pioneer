@@ -7,6 +7,73 @@ and owns replacement, restart and rollback. The archive includes no service
 runtimes, state or credentials. Build the os feature of pioneer-cli separately
 from computer-use. Use the same Gateway protocol and client pairing flow.
 
+## Process groups
+
+The system unit requires unified cgroups v2 and systemd support for
+`DelegateSubgroup`. Keep the full hierarchy visible. Gateway runs in the
+`gateway` child of its service and writes only inside that service. It fails
+startup if delegation is unavailable. The `work` sibling holds one group per
+thread or independent service instance. Each launch gets its own leaf.
+Gateway runs the provider protocol and native agent loop outside these leaves.
+
+The host keeps 2 GiB of headroom. Gateway divides available growth among
+owners and then among their leaves before each launch. Releasing a process
+lease wakes the worker to reclaim empty leaves and redistribute their
+allowances. A surviving background process keeps its leaf until the last
+member exits. A single worker waits in epoll for lease releases, changes to
+`cgroup.events` and `memory.events.local`, and host memory pressure. The PSI
+trigger fires at 100 ms of accumulated memory stalls in a two-second window.
+After a burst of limit events the worker batches further limit notifications
+for 200 ms. This delay does not apply to process exits.
+
+Each rebalance reads current RAM and swap usage. On launches, exits and
+pressure events, Gateway compares the target limits with the values it last
+read or successfully wrote for each leaf. A failed write invalidates the
+cached value. Periodic checks read all three limits from the kernel again.
+Comparisons use whole pages.
+
+A process can free memory silently. While work remains, Gateway verifies
+the limits every ten seconds. Launches and exits do not postpone this check.
+If PSI or a leaf subscription is unavailable, Gateway checks once a second
+and retries the missing subscriptions during that check. Once coverage is
+restored, the ten-second interval resumes. When the last group disappears,
+the worker closes the PSI monitor and waits indefinitely for the next launch.
+
+Each leaf keeps its existing charges. The kernel starts reclaim halfway
+through the growth allowance. RAM and swap ceilings follow current counters.
+CPU and I/O use
+relative weights under contention where the device supports weighting.
+The task ceilings are 4,096 per owner and 32,768 across work. The unit keeps
+running after an OOM. A provider may lose only a child. A command, terminal
+or browser loses its whole leaf on a local OOM.
+
+For diagnosis, read `memory.events.local` on the leaf and its parents.
+A kill in a leaf does not by itself prove that the leaf hit its own maximum.
+The shared host can still experience global memory pressure. The resource
+tool returns current counters only for the calling thread and the host.
+
+### Reproduce the local OOM test
+
+Use a disposable Linux guest with the image sandbox directories. Build the
+`pioneer-process` library test binary with the `os` feature and copy it to
+`/usr/bin/test-process` in the guest. Run the ignored test in its own service.
+
+```sh
+systemd-run --unit=pioneer-process-test --wait --pipe --collect \
+    -p User=pioneer -p Group=pioneer -p 'Delegate=cpu memory io pids' \
+    -p DelegateSubgroup=gateway -p OOMPolicy=continue -p NoNewPrivileges=yes \
+    -p CapabilityBoundingSet= -p ProtectSystem=strict -p ReadOnlyPaths=/sys/fs/cgroup \
+    -p ReadWritePaths=/sys/fs/cgroup/system.slice/pioneer-process-test.service \
+    /usr/bin/test-process --include-ignored --nocapture --test-threads=1
+```
+
+The test caps its own work subtree at 256 MiB, uses 19 sleeping processes as
+provider stand-ins and forces an allocation failure in a separate command.
+It checks the local OOM counters, sibling survival, prompt response to
+`memory.high`, recovery with a missing watch, and removal of all watches.
+An ordinary exit code of 137 must not produce a memory error. Run the guest
+with both `psi=1` and `psi=0` to exercise both refresh intervals.
+
 ## Files and account
 
 Provision the unprivileged pioneer user and group, with access to /dev/kvm via

@@ -95,7 +95,8 @@ pub(crate) fn prepare(home: &Path) -> Result<()> {
         .write(true)
         .open("/dev/kvm")
         .context("Pioneer OS requires access to KVM")?;
-    check_native_sandbox(home).context("check mandatory native sandbox")
+    check_native_sandbox(home).context("check mandatory native sandbox")?;
+    pioneer_process::initialize().context("initialize delegated PioneerOS process groups")
 }
 
 fn check_native_sandbox(home: &Path) -> Result<()> {

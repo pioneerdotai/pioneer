@@ -29,10 +29,11 @@ static FULL_PROBE: Semaphore = Semaphore::const_new(1);
 pub fn spec() -> ConfiguredToolSpec {
     configured_builtin_spec(
         NAME,
-        "Diagnose PioneerOS host readiness and services without making repairs. Start with {}. Both modes resolve example.com. Read status, checks and remedies even when the host is degraded or blocked.",
+        "Diagnose PioneerOS host readiness and services without making repairs. Start with {}. Quick and full checks resolve example.com. For live resource counters alone, request section resources. Read status, checks and remedies even when the host is degraded or blocked.",
         json!({
             "type": "object",
             "properties": {
+                "section":{"type":"string","enum":["resources"],"description":"Read current RAM, swap, CPU, I/O, shared quota and this thread’s process limits without probes or DNS. Omit full."},
                 "full": {"type": "boolean", "default": false, "description": "Only for deeper diagnostics. Writes temporary files, exercises installed tools, renders a local page in Chromium and starts a disposable 512 MiB microVM."}
             },
             "additionalProperties": false
@@ -61,7 +62,7 @@ pub(crate) fn full_mode(args: &Value) -> Result<bool, ToolError> {
         }
     }
     Err(ToolError::invalid_arguments(
-        "Expected only an optional boolean full",
+        r#"Expected {}, {"full":true/false} or {"section":"resources"}"#,
     ))
 }
 
@@ -165,6 +166,8 @@ async fn run(
     wrapped.wrap(KillOnDrop);
     #[cfg(unix)]
     wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
+    let lease = pioneer_process::prepare_doctor(wrapped.command_mut())
+        .map_err(|_| ToolError::execution_failed("Could not isolate PioneerOS Doctor"))?;
     let mut child = wrapped
         .spawn()
         .map_err(|_| ToolError::execution_failed("Could not start PioneerOS Doctor"))?;
@@ -196,7 +199,14 @@ async fn run(
         result = tokio::time::timeout(deadline, operation) => result.unwrap_or_else(|_| Err(ToolError::execution_failed("PioneerOS diagnostics timed out"))),
     };
     match result {
-        Ok(status) => report(&bytes, status.code(), full),
+        Ok(status) => {
+            if !status.success()
+                && let Some(cause) = lease.limit()
+            {
+                return Err(ToolError::execution_failed(cause.message()));
+            }
+            report(&bytes, status.code(), full)
+        }
         Err(error) => {
             let _ = tokio::time::timeout(Duration::from_secs(5), Box::into_pin(child.kill())).await;
             Err(error)
@@ -224,7 +234,13 @@ fn check_permissions(
     Ok(())
 }
 
-pub(crate) struct Handler;
+pub(crate) struct Handler(pub(crate) pioneer_process::Owner);
+
+pub(crate) fn resources_only(args: &Value) -> bool {
+    args.as_object().is_some_and(|fields| {
+        fields.len() == 1 && fields.get("section").and_then(Value::as_str) == Some("resources")
+    })
+}
 
 #[async_trait]
 impl ToolHandler for Handler {
@@ -236,13 +252,26 @@ impl ToolHandler for Handler {
         let ToolPayload::Function { arguments } = invocation.payload else {
             return Err(ToolError::invalid_arguments("Expected function arguments"));
         };
-        let full = full_mode(&arguments)?;
         let snapshot = invocation
             .execution_security_snapshot
             .as_ref()
             .ok_or_else(|| {
                 ToolError::Rejected("Missing PioneerOS diagnostic permissions".into())
             })?;
+        if resources_only(&arguments) {
+            if invocation.cancellation.is_cancelled() {
+                return Err(ToolError::cancelled("PioneerOS diagnostics cancelled"));
+            }
+            let payload = pioneer_process::resources(&self.0).map_err(|_| {
+                ToolError::execution_failed("Could not read PioneerOS resource counters")
+            })?;
+            return Ok(Box::new(FunctionToolOutput::with_payload(
+                payload.to_string(),
+                true,
+                payload,
+            )));
+        }
+        let full = full_mode(&arguments)?;
         check_permissions(snapshot, full)?;
         let payload = run(
             full,
@@ -262,6 +291,18 @@ impl ToolHandler for Handler {
 mod tests {
     use super::*;
 
+    #[test]
+    fn os_contract_resource_report_is_exclusive() {
+        assert!(resources_only(&json!({"section":"resources"})));
+        for args in [
+            json!({"section":"resources","full":false}),
+            json!({"section":"other"}),
+            json!({"section":"resources","owner":"x"}),
+        ] {
+            assert!(!resources_only(&args));
+            assert!(full_mode(&args).is_err());
+        }
+    }
     #[test]
     fn os_contract_doctor_only_accepts_two_fixed_invocations() {
         for (args, full) in [

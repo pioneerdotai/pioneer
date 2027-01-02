@@ -901,8 +901,11 @@ impl CLIAgentRuntimeSessionFactory for ClaudeCLIAgentRuntimeSessionFactory {
         .with_process_generation(process_instance.generation())
         .context("failed to bind Claude process generation")?;
         startup.check_admission()?;
-        let process = spawn_cli_agent_process(&process_config)
-            .with_context(|| format!("failed to spawn Claude CLI for runtime `{}`", instance.id))?;
+        let process = pioneer_cli_agent_runtime::process::spawn_cli_agent_process_for(
+            &process_config,
+            &process_instance.owner(),
+        )
+        .with_context(|| format!("failed to spawn Claude CLI for runtime `{}`", instance.id))?;
         let managed_mcp_config = managed_mcp_guard.disarm();
         let process = Arc::new(Mutex::new(process));
         startup.retain_process(

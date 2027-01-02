@@ -9,10 +9,11 @@ authors.workspace = true
 # Compile only deterministic native OAuth audit fixtures.
 oauth-test-support = ["pioneer-mcp-oauth/test-support"]
 default = []
-os = ["pioneer-config/os", "pioneer-skills/os", "pioneer-cli-agent-runtime/os", "pioneer-tools/os", "pioneer-promt/os", "pioneer-mcp/os", "dep:pioneer-os-policy"]
+os = ["pioneer-process/os", "pioneer-config/os", "pioneer-skills/os", "pioneer-cli-agent-runtime/os", "pioneer-tools/os", "pioneer-promt/os", "pioneer-mcp/os", "dep:pioneer-os-policy"]
 computer-use = ["dep:cua-driver-sdk", "pioneer-tools/computer-use"]
 
 [dependencies]
+pioneer-process.workspace = true
 pioneer-os-policy = { workspace = true, optional = true }
 pioneer-gateway-links.workspace = true
 portable-pty = "0.9"

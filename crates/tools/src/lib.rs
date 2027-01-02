@@ -486,13 +486,23 @@ pub fn build_tools_with_environment_and_security_snapshot(
         builder.push_configured_spec(configured_spec);
     }
 
-    let unified_exec_handler = Arc::new(UnifiedExecHandler::default());
+    let owner = pioneer_process::Owner::thread(
+        permission_context
+            .workspace_id
+            .as_deref()
+            .expect("validated workspace"),
+        permission_context
+            .thread_id
+            .as_deref()
+            .expect("validated thread"),
+    );
+    let unified_exec_handler = Arc::new(UnifiedExecHandler::default().with_owner(owner.clone()));
     builder.register_handler("exec_command", unified_exec_handler.clone());
     builder.register_handler("write_stdin", unified_exec_handler.clone());
     #[cfg(feature = "os")]
     builder.register_handler(os_capabilities::NAME, Arc::new(os_capabilities::Handler));
     #[cfg(feature = "os")]
-    builder.register_handler(os_doctor::NAME, Arc::new(os_doctor::Handler));
+    builder.register_handler(os_doctor::NAME, Arc::new(os_doctor::Handler(owner)));
     builder.register_handler("read_file", Arc::new(ReadFileHandler));
     builder.register_handler("list_dir", Arc::new(ListDirHandler));
     builder.register_handler("grep_files", Arc::new(GrepHandler));
@@ -1918,6 +1928,8 @@ mod tests {
                 assert!(call("{}").is_ok());
                 assert!(call(r#"{"path":"/tmp/alternate.json"}"#).is_err());
                 if name == "pioneer_os_doctor" {
+                    assert!(call(r#"{"section":"resources"}"#).is_ok());
+                    assert!(call(r#"{"section":"all"}"#).is_err());
                     assert!(call(r#"{"full":true}"#).is_ok());
                     assert!(call(r#"{"full":"yes"}"#).is_err());
                     assert!(call(r#"{"args":["--version"]}"#).is_err());

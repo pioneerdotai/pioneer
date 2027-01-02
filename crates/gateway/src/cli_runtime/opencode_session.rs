@@ -1104,7 +1104,7 @@ async fn spawn_opencode_server(
     instance: &EffectiveGatewayCliAgentRuntimeInstanceConfig,
     cwd: &Path,
     environment: &SensitiveEnvironment,
-    process_generation: Option<u64>,
+    instance_id: Option<&CliSessionInstanceId>,
     managed_data_home: &Path,
     startup: &crate::cli_runtime::manager::CLIAgentRuntimeSessionStartup,
 ) -> Result<OpenCodeServerProcess> {
@@ -1118,7 +1118,7 @@ async fn spawn_opencode_server(
             instance,
             cwd,
             environment,
-            process_generation,
+            instance_id,
             managed_data_home,
             deadline,
             startup,
@@ -1174,7 +1174,7 @@ async fn spawn_opencode_server_attempt(
     instance: &EffectiveGatewayCliAgentRuntimeInstanceConfig,
     cwd: &Path,
     environment: &SensitiveEnvironment,
-    process_generation: Option<u64>,
+    instance_id: Option<&CliSessionInstanceId>,
     managed_data_home: &Path,
     deadline: Instant,
     startup: &crate::cli_runtime::manager::CLIAgentRuntimeSessionStartup,
@@ -1294,7 +1294,7 @@ async fn spawn_opencode_server_attempt(
         env_remove,
         stderr_ring_lines: instance.stderr_ring_lines.max(1),
         process_group: true,
-        process_generation,
+        process_generation: instance_id.map(CliSessionInstanceId::generation),
     };
     process_config
         .args
@@ -1302,8 +1302,14 @@ async fn spawn_opencode_server_attempt(
     if Instant::now() >= deadline {
         return Err(OpenCodeStartupPreparationTimeout("before spawn").into());
     }
-    let process = spawn_cli_agent_process(&process_config)
-        .with_context(|| format!("failed to spawn OpenCode server `{}`", instance.binary_path))?;
+    let process = match instance_id {
+        Some(id) => pioneer_cli_agent_runtime::process::spawn_cli_agent_process_for(
+            &process_config,
+            &id.owner(),
+        ),
+        None => spawn_cli_agent_process(&process_config),
+    }
+    .with_context(|| format!("failed to spawn OpenCode server `{}`", instance.binary_path))?;
     let owner = OpenCodeStartupOwner::new(process, catalog_plugin, startup);
     let mut process_guard = owner.process.lock().await;
     let process = &mut *process_guard;
@@ -3813,7 +3819,7 @@ impl CLIAgentRuntimeSessionFactory for OpenCodeCLIAgentRuntimeSessionFactory {
             &instance,
             cwd.as_path(),
             &launch_spec.options.env,
-            Some(process_instance.generation()),
+            Some(&process_instance),
             &opencode_managed_data_home(&self.runtime_home, &instance),
             startup,
         )

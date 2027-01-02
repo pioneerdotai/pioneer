@@ -1,7 +1,6 @@
 //! Shared browser process and CDP session ownership.
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
-use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -17,18 +16,6 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use tokio_util::sync::CancellationToken;
-
-fn owned_process(command: Command) -> CommandWrap {
-    // The same process ownership primitives as Pioneer CLI runtimes: a new
-    // Unix group or Windows Job Object, never an existing skill browser/process.
-    let mut wrapped = CommandWrap::from(command);
-    wrapped.wrap(KillOnDrop);
-    #[cfg(unix)]
-    wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
-    #[cfg(windows)]
-    wrapped.wrap(process_wrap::tokio::JobObject);
-    wrapped
-}
 
 #[cfg(not(feature = "os"))]
 static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -258,9 +245,9 @@ async fn ensure_browser(cancel: &CancellationToken) -> Result<PathBuf> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = owned_process(installer)
-        .spawn()
-        .context("browser missing; install the pioneer/browser skill's agent-browser CLI")?;
+    let (mut child, _lease) =
+        pioneer_process::spawn(installer, true, pioneer_process::Role::Service, None)
+            .context("browser missing; install the pioneer/browser skill's agent-browser CLI")?;
     let mut observation = pioneer_observability::resources::ChildRegistration::register(
         child.id(),
         pioneer_observability::resources::ChildRole::Browser,
@@ -488,14 +475,12 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    let result = pioneer_process::spawn(command, true, pioneer_process::Role::Browser, None);
     #[cfg(feature = "os")]
-    let result = pioneer_os_policy::spawn(|| owned_process(command).spawn());
+    let (mut child, lease) =
+        result.context("could not start PioneerOS Chromium at /usr/bin/chromium")?;
     #[cfg(not(feature = "os"))]
-    let result = owned_process(command).spawn();
-    #[cfg(feature = "os")]
-    let mut child = result.context("could not start PioneerOS Chromium at /usr/bin/chromium")?;
-    #[cfg(not(feature = "os"))]
-    let mut child =
+    let (mut child, lease) =
         result.context("could not start skill-installed browser on execution Gateway")?;
     let mut observation = pioneer_observability::resources::ChildRegistration::register(
         child.id(),
@@ -548,9 +533,12 @@ where
         };
         operation(&mut cdp).await
     };
-    let result = tokio::select! {
-        _ = cancel.cancelled() => Err(anyhow!("preview cancelled")),
-        result = tokio::time::timeout(deadline, operation) => result.unwrap_or_else(|_| Err(anyhow!("preview capture deadline exceeded"))),
+    let (result, inspect_limits) = tokio::select! {
+        _ = cancel.cancelled() => (Err(anyhow!("preview cancelled")), false),
+        result = tokio::time::timeout(deadline, operation) => match result {
+            Ok(result) => (result, true),
+            Err(_) => (Err(anyhow!("preview capture deadline exceeded")), false),
+        },
     };
     // Kill only the process we created, then remove its profile after exit.
     Box::into_pin(child.kill())
@@ -559,7 +547,14 @@ where
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
         .context("preview process cleanup deadline exceeded")?;
-    observe_browser_wait(&mut observation, status)?;
+    let status = observe_browser_wait(&mut observation, status)?;
+    if inspect_limits
+        && result.is_err()
+        && !status.success()
+        && let Some(cause) = lease.limit()
+    {
+        anyhow::bail!("{}", cause.message())
+    }
     profile.close().context("preview profile cleanup failed")?;
     result
 }

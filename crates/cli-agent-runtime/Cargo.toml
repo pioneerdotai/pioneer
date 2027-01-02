@@ -6,11 +6,11 @@ license.workspace = true
 authors.workspace = true
 
 [features]
-os = ["dep:pioneer-os-policy"]
+os = ["pioneer-process/os"]
 test-support = []
 
 [dependencies]
-pioneer-os-policy = { workspace = true, optional = true }
+pioneer-process.workspace = true
 agent-client-protocol = "=5.7.0"
 anyhow.workspace = true
 chrono.workspace = true

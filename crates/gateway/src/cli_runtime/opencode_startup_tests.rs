@@ -1064,7 +1064,7 @@ impl CLIAgentRuntimeSessionFactory for DeadlineStartupFactory {
                     &self.instance,
                     &self.root,
                     &SensitiveEnvironment::new(),
-                    Some(instance.generation()),
+                    Some(instance),
                     &self.root.join("data"),
                     startup,
                 ),

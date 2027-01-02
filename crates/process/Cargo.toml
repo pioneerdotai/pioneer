@@ -1,0 +1,17 @@
+[package]
+name = "pioneer-process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+os = ["dep:pioneer-os-policy", "dep:serde_json", "dep:libc", "dep:rustix"]
+
+[dependencies]
+process-wrap.workspace = true
+tokio.workspace = true
+serde_json = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+pioneer-os-policy = { workspace = true, optional = true }
+rustix = { version = "1", features = ["event", "fs"], optional = true }
