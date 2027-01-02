@@ -733,9 +733,10 @@ async fn prepare_native_projection_with_prepared(
                     }),
             )
             .await?;
-            let layout = NativeHistoryLayout::from_messages(
+            let layout = NativeHistoryLayout::for_working_context(
                 workspace,
                 thread,
+                &context.turn_id,
                 &full.request.messages,
                 message_tokens,
             )?;
