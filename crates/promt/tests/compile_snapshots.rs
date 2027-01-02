@@ -210,6 +210,25 @@ fn assert_continuation_prompt_contract(compiled: &CompiledPromptBundle) {
     }
 }
 
+// Compare both builds against the same baseline. The OS variant must add
+// exactly the agreed static section and leave every other byte alone.
+fn shared_prompt_snapshot(compiled: &CompiledPromptBundle) -> String {
+    let text = &compiled.full_system_text;
+    #[cfg(feature = "os")]
+    {
+        let section = "## PioneerOS\nYou are running on PioneerOS, a headless operating system designed for AI agents.\n\n- Read `/usr/share/pioneer-os/AGENTS.md` when you need guidance on working with the operating system.\n- Call `pioneer_os_capabilities` to discover installed tools, runtimes, libraries, and system capabilities.\n- Use `pioneer_os_doctor` to diagnose the operating system and its services when needed.\n\n";
+        assert!(compiled.stable_system_text.contains(section));
+        assert!(
+            !compiled
+                .dynamic_system_text
+                .contains("pioneer_os_capabilities")
+        );
+        text.replacen(section, "", 1)
+    }
+    #[cfg(not(feature = "os"))]
+    text.clone()
+}
+
 #[test]
 fn assistant_full_snapshot() {
     let root = fixture_root("full");
@@ -233,7 +252,7 @@ fn assistant_full_snapshot() {
     })
     .expect("compile full");
 
-    insta::assert_snapshot!("assistant_full", compiled.full_system_text);
+    insta::assert_snapshot!("assistant_full", shared_prompt_snapshot(&compiled));
     assert!(
         compiled
             .full_system_text
@@ -277,7 +296,7 @@ fn assistant_minimal_snapshot() {
     })
     .expect("compile minimal");
 
-    insta::assert_snapshot!("assistant_minimal", compiled.full_system_text);
+    insta::assert_snapshot!("assistant_minimal", shared_prompt_snapshot(&compiled));
 }
 
 #[test]
@@ -464,6 +483,8 @@ Previous attempt was interrupted by output limits. Continue from where it stoppe
                     .collect::<Vec<_>>()
                     .join("\n")
             };
+        #[cfg(feature = "os")]
+        let expected = expected.replace("- user_persona\n", "- user_persona\n- pioneer_os\n");
         pretty_assertions::assert_eq!(
             continuation_snapshot_view(PromptProfile::AssistantFull, &compiled),
             expected.trim_end_matches('\n'),
@@ -529,6 +550,8 @@ Previous attempt was interrupted by output limits. Continue from where it stoppe
                     .collect::<Vec<_>>()
                     .join("\n")
             };
+        #[cfg(feature = "os")]
+        let expected = expected.replace("- user_persona\n", "- user_persona\n- pioneer_os\n");
         pretty_assertions::assert_eq!(
             continuation_snapshot_view(PromptProfile::AssistantMinimal, &compiled),
             expected.trim_end_matches('\n'),
@@ -621,7 +644,7 @@ fn truncation_snapshot() {
     })
     .expect("compile truncation");
 
-    insta::assert_snapshot!("truncation_full", compiled.full_system_text);
+    insta::assert_snapshot!("truncation_full", shared_prompt_snapshot(&compiled));
     let truncated_count = compiled
         .diagnostics
         .iter()

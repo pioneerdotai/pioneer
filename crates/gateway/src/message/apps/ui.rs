@@ -152,10 +152,15 @@ impl MessageProcessor {
                 // worker finishes cleanup. Let this opening retry on its ticket.
                 if self.app_runtime.is_cleaning_up(&parent.id).await {
                     service.finish_pending_app(connection, &params.app_id, params.opening_id);
-                    if self.app_runtime.status(&parent.id).await.failure.as_deref()
-                        == Some("apps.disk_capacity")
+                    if let Some(code) = self
+                        .app_runtime
+                        .status(&parent.id)
+                        .await
+                        .failure
+                        .as_deref()
+                        .and_then(super::storage::AppStorage::disk_code)
                     {
-                        anyhow::bail!("apps.disk_capacity");
+                        anyhow::bail!(code);
                     }
                     anyhow::bail!("apps.not_ready");
                 }
@@ -189,8 +194,12 @@ impl MessageProcessor {
             if execution_id.is_none() || (!development && attempt.is_none()) {
                 if matches!(status.state.as_str(), "failed" | "unavailable") {
                     service.finish_pending_app(connection, &params.app_id, params.opening_id);
-                    if status.failure.as_deref() == Some("apps.disk_capacity") {
-                        anyhow::bail!("apps.disk_capacity");
+                    if let Some(code) = status
+                        .failure
+                        .as_deref()
+                        .and_then(super::storage::AppStorage::disk_code)
+                    {
+                        anyhow::bail!(code);
                     }
                 } else if let Some(hold) = hold {
                     service
@@ -324,8 +333,8 @@ impl MessageProcessor {
                 );
                 self.send_error(context.connection_id(), response).await;
             }
-            Err(error) if error.to_string() == "apps.disk_capacity" => {
-                let response = super::super::packages::plugin_error(&id, "apps.disk_capacity");
+            Err(error) if super::storage::AppStorage::disk_code(&error.to_string()).is_some() => {
+                let response = super::super::packages::plugin_error(&id, &error.to_string());
                 self.send_error(context.connection_id(), response).await;
             }
             Err(error) if error.to_string() == "apps.view_denied" => {

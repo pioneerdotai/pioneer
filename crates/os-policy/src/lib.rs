@@ -190,6 +190,8 @@ mod tests {
             "/etc/pioneer/credentials/postgres",
             "/var/lib/pioneer",
             "/var/lib/pioneer-home-old",
+            "/var/lib/pioneer-agents",
+            "/var/lib/pioneer-workspaces",
             "/var/lib/postgresql",
             "/var/lib/pioneer-workdir/../../etc/shadow",
             "/proc/self/environ",
@@ -211,6 +213,8 @@ mod tests {
         assert!(!permits(&ws.join("blobs/test"), false));
         assert!(permits(Path::new("/usr/bin/git"), false));
         assert!(!permits(Path::new("/usr/bin/git"), true));
+        assert!(permits(Path::new("/var/lib/pioneer-workdir/file"), true));
+        assert!(permits(Path::new("/var/lib/pioneer-home/file"), true));
         assert!(permits(
             Path::new("/var/lib/pioneer-workdir/project/file"),
             true

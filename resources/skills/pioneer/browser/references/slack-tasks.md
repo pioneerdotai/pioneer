@@ -4,8 +4,7 @@
 
 Use these patterns after [Slack](slack.md). All commands explicitly carry the
 task-selected unique `$browser_session`; set that variable in each command
-process. Refs are examples to replace with observed ones. Prefer an available
-Slack connector for supported operations, especially complete searches/exports.
+process. Refs are examples to replace with observed ones. Use only the workspace and channels in scope.
 
 ## Unread channels and direct messages
 
@@ -102,9 +101,7 @@ the composer rather than navigate. Scroll the message container, inspect each
 new range, and open relevant thread replies with current refs.
 
 For a bounded current-turn check, record the last observed message id/time and
-the check time. For user-requested future or recurring monitoring, use
-`system:pioneer/tasks` only when that skill and task tools are actually
-available; this guide neither schedules work nor authorizes sending alerts.
+the check time.
 
 ## Extract who said what
 

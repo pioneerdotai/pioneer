@@ -401,8 +401,19 @@ impl AcpClient {
         budget: NativeEventBudget,
         write_timeout: Duration,
     ) -> Result<(Self, mpsc::Receiver<JsonlRpcIncomingMessage>, u32)> {
+        Self::spawn_for(config, budget, write_timeout, None).await
+    }
+    pub async fn spawn_for(
+        config: &CLIAgentProcessSpawnConfig,
+        budget: NativeEventBudget,
+        write_timeout: Duration,
+        owner: Option<&pioneer_process::Owner>,
+    ) -> Result<(Self, mpsc::Receiver<JsonlRpcIncomingMessage>, u32)> {
         ensure!(budget.is_valid(), "invalid ACP frame budget");
-        let mut process = spawn_cli_agent_process(config)?;
+        let mut process = match owner {
+            Some(o) => crate::process::spawn_cli_agent_process_for(config, o),
+            None => spawn_cli_agent_process(config),
+        }?;
         let pid = process
             .id()
             .context("ACP process identity is unavailable")?;

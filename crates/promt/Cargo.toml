@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+os = ["pioneer-tools/os"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true

@@ -1431,7 +1431,7 @@ impl MessageProcessor {
                     Err(error) => {
                         let disk = AppStorage::disk_error(&error);
                         if disk.is_some()
-                            && guard.parent.kind == PackageKind::App
+                            && (guard.parent.kind == PackageKind::App || cfg!(feature = "os"))
                             && registry_release.is_none()
                         {
                             self.abort_invalid_materialized_upload(&owner, &source, request)
@@ -2292,9 +2292,7 @@ impl MessageProcessor {
             }
         }
         let disk_failure = result.as_ref().err().and_then(|error| {
-            AppStorage::disk_error(error).or_else(|| {
-                (error.to_string() == "apps.disk_capacity").then_some("apps.disk_capacity")
-            })
+            AppStorage::disk_error(error).or_else(|| AppStorage::disk_code(&error.to_string()))
         });
         if let Some(code) = disk_failure
             && action.kind == "install"

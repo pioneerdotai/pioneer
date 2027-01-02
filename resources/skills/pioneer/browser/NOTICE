@@ -1,7 +1,7 @@
 Pioneer browser skill
 
-Source: agent-browser 0.39.4, Vercel Labs.
-https://github.com/vercel-labs/agent-browser
+Source: agent-browser 0.45.1, Vercel Labs.
+https://github.com/vercel-labs/agent-browser/tree/e8d8cd2531f4b945c2d442b23cdadad7f80d3b80
 Source paths: skills/agent-browser and skill-data.
 License: Apache-2.0; the original license is included in LICENSE.
 

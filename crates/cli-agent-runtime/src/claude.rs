@@ -1619,11 +1619,8 @@ async fn run_initialize_probe(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    #[cfg(feature = "os")]
-    let result = pioneer_os_policy::spawn(|| command.spawn());
-    #[cfg(not(feature = "os"))]
-    let result = command.spawn();
-    let mut child = result.map_err(|error| ClaudeInitializeProbeError::SpawnFailed {
+    let result = pioneer_process::spawn_service(&mut command);
+    let (mut child, _lease) = result.map_err(|error| ClaudeInitializeProbeError::SpawnFailed {
         message: format!("failed to spawn Claude CLI initialize probe: {error}"),
         stderr: Vec::new(),
     })?;
@@ -2668,7 +2665,9 @@ mod terminal_result_tests {
 async fn probe_output(command: &mut Command) -> std::io::Result<std::process::Output> {
     #[cfg(feature = "os")]
     {
-        pioneer_os_policy::output(command).await
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (child, _lease) = pioneer_process::spawn_service(command)?;
+        child.wait_with_output().await
     }
     #[cfg(not(feature = "os"))]
     {

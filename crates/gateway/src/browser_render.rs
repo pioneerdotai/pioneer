@@ -1,7 +1,6 @@
 //! Shared browser process and CDP session ownership.
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
-use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -11,7 +10,6 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::Command,
-    sync::Mutex,
 };
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -19,20 +17,10 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-fn owned_process(command: Command) -> CommandWrap {
-    // The same process ownership primitives as Pioneer CLI runtimes: a new
-    // Unix group or Windows Job Object, never an existing skill browser/process.
-    let mut wrapped = CommandWrap::from(command);
-    wrapped.wrap(KillOnDrop);
-    #[cfg(unix)]
-    wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
-    #[cfg(windows)]
-    wrapped.wrap(process_wrap::tokio::JobObject);
-    wrapped
-}
-
-static INSTALL: Mutex<()> = Mutex::const_new(());
+#[cfg(not(feature = "os"))]
+static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const MAX_DIAGNOSTICS: usize = 16_384;
+#[cfg(not(feature = "os"))]
 async fn discover() -> Result<Option<PathBuf>> {
     // This is the current agent-browser installation convention. Do not invent
     // another cache or independently download Chromium/headless-shell.
@@ -180,6 +168,7 @@ async fn discover() -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+#[cfg(not(feature = "os"))]
 async fn cached_browser(root: &Path, prefix: &str, relatives: &[&str]) -> Result<Option<PathBuf>> {
     let mut entries = match tokio::fs::read_dir(root).await {
         Ok(entries) => entries,
@@ -206,6 +195,39 @@ async fn cached_browser(root: &Path, prefix: &str, relatives: &[&str]) -> Result
     Ok(None)
 }
 
+// PioneerOS owns the launcher and its sandbox settings. Never consult user
+// configuration, search caches or provision another browser in this build.
+#[cfg(feature = "os")]
+async fn ensure_browser(_cancel: &CancellationToken) -> Result<PathBuf> {
+    system_chromium(Path::new("/usr/bin/chromium")).await
+}
+
+#[cfg(feature = "os")]
+async fn system_chromium(path: &Path) -> Result<PathBuf> {
+    let metadata = tokio::fs::metadata(path).await.with_context(|| {
+        format!(
+            "PioneerOS Chromium is unavailable at {}. Check the OS image",
+            path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o111 != 0,
+            "PioneerOS Chromium is not executable at {}",
+            path.display()
+        );
+    }
+    anyhow::ensure!(
+        metadata.is_file(),
+        "Expected the PioneerOS Chromium launcher at {}",
+        path.display()
+    );
+    Ok(path.to_owned())
+}
+
+#[cfg(not(feature = "os"))]
 async fn ensure_browser(cancel: &CancellationToken) -> Result<PathBuf> {
     if let Some(path) = discover().await? {
         return Ok(path);
@@ -223,12 +245,9 @@ async fn ensure_browser(cancel: &CancellationToken) -> Result<PathBuf> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(feature = "os")]
-    let result = pioneer_os_policy::spawn(|| owned_process(installer).spawn());
-    #[cfg(not(feature = "os"))]
-    let result = owned_process(installer).spawn();
-    let mut child =
-        result.context("browser missing; install the pioneer/browser skill's agent-browser CLI")?;
+    let (mut child, _lease) =
+        pioneer_process::spawn(installer, true, pioneer_process::Role::Service, None)
+            .context("browser missing; install the pioneer/browser skill's agent-browser CLI")?;
     let mut observation = pioneer_observability::resources::ChildRegistration::register(
         child.id(),
         pioneer_observability::resources::ChildRole::Browser,
@@ -428,7 +447,7 @@ where
     if cancel.is_cancelled() {
         bail!("preview cancelled before browser startup");
     }
-    // The installer owns cancellation and reaping. Do not race it with an
+    // Outside PioneerOS the installer owns cancellation and reaping. Avoid an
     // outer select that could drop its cleanup branch before child.wait().
     let browser = ensure_browser(cancel).await?;
     if cancel.is_cancelled() {
@@ -456,11 +475,12 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    let result = pioneer_process::spawn(command, true, pioneer_process::Role::Browser, None);
     #[cfg(feature = "os")]
-    let result = pioneer_os_policy::spawn(|| owned_process(command).spawn());
+    let (mut child, lease) =
+        result.context("could not start PioneerOS Chromium at /usr/bin/chromium")?;
     #[cfg(not(feature = "os"))]
-    let result = owned_process(command).spawn();
-    let mut child =
+    let (mut child, lease) =
         result.context("could not start skill-installed browser on execution Gateway")?;
     let mut observation = pioneer_observability::resources::ChildRegistration::register(
         child.id(),
@@ -513,9 +533,12 @@ where
         };
         operation(&mut cdp).await
     };
-    let result = tokio::select! {
-        _ = cancel.cancelled() => Err(anyhow!("preview cancelled")),
-        result = tokio::time::timeout(deadline, operation) => result.unwrap_or_else(|_| Err(anyhow!("preview capture deadline exceeded"))),
+    let (result, inspect_limits) = tokio::select! {
+        _ = cancel.cancelled() => (Err(anyhow!("preview cancelled")), false),
+        result = tokio::time::timeout(deadline, operation) => match result {
+            Ok(result) => (result, true),
+            Err(_) => (Err(anyhow!("preview capture deadline exceeded")), false),
+        },
     };
     // Kill only the process we created, then remove its profile after exit.
     Box::into_pin(child.kill())
@@ -524,7 +547,14 @@ where
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
         .context("preview process cleanup deadline exceeded")?;
-    observe_browser_wait(&mut observation, status)?;
+    let status = observe_browser_wait(&mut observation, status)?;
+    if inspect_limits
+        && result.is_err()
+        && !status.success()
+        && let Some(cause) = lease.limit()
+    {
+        anyhow::bail!("{}", cause.message())
+    }
     profile.close().context("preview profile cleanup failed")?;
     result
 }
@@ -539,3 +569,28 @@ pub(crate) fn observe_browser_wait(
 
 mod assets;
 pub(crate) use assets::{AssetSource, RENDER_ORIGIN};
+
+#[cfg(all(test, feature = "os", unix))]
+mod os_tests {
+    use super::system_chromium;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn only_accept_an_executable_os_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chromium");
+        assert!(
+            system_chromium(&path)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("PioneerOS Chromium")
+        );
+        assert!(system_chromium(dir.path()).await.is_err());
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(system_chromium(&path).await.is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(system_chromium(&path).await.unwrap(), path);
+    }
+}

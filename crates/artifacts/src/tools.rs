@@ -297,7 +297,8 @@ impl ArtifactToolHandler {
             .await
             .map_err(|error| {
                 ToolError::execution_failed(format!(
-                    "failed to create artifact output dir `{output_dir}`: {error}"
+                    "failed to create artifact output dir `{output_dir}`: {}",
+                    pioneer_tools::storage::describe_io(&error)
                 ))
             })?;
         let output_dir = tokio::fs::canonicalize(output_dir).await.map_err(|error| {
@@ -412,7 +413,13 @@ impl ArtifactToolHandler {
                 metadata: Default::default(),
             })
             .await
-            .map_err(|_| ToolError::execution_failed("artifact creation failed"))?;
+            .map_err(|error| {
+                ToolError::execution_failed(
+                    error
+                        .storage_issue()
+                        .map_or("artifact creation failed", |issue| issue.message()),
+                )
+            })?;
         self.emit_artifact_register_notifications(&summary).await;
         let data = json!({"artifactId":summary.artifact.artifact_id,"versionId":summary.artifact.version_id});
         Ok(Box::new(

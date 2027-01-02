@@ -970,6 +970,7 @@ async fn download_to_file(
     })?;
     let staged = StagedFile::create_at(&anchor, capability.relative_path(), target, create_dirs)
         .map_err(|error| {
+            let error = crate::storage::describe_io(&error);
             ToolError::execution_failed(format!(
                 "failed to securely stage download destination `{}`: {error}",
                 destination.display()
@@ -1009,6 +1010,7 @@ async fn download_to_file(
         }
 
         file.write_all(chunk.as_ref()).await.map_err(|error| {
+            let error = crate::storage::describe_io(&error);
             ToolError::execution_failed(format!(
                 "failed to write `{}`: {error}",
                 destination.display()
@@ -1019,6 +1021,7 @@ async fn download_to_file(
     }
 
     file.flush().await.map_err(|error| {
+        let error = crate::storage::describe_io(&error);
         ToolError::execution_failed(format!(
             "failed to flush `{}`: {error}",
             destination.display()
@@ -1026,6 +1029,7 @@ async fn download_to_file(
     })?;
     if let Some(permissions) = replacement_permissions {
         file.set_permissions(permissions).await.map_err(|error| {
+            let error = crate::storage::describe_io(&error);
             ToolError::execution_failed(format!(
                 "failed to preserve destination permissions for `{}`: {error}",
                 destination.display()
@@ -1033,6 +1037,7 @@ async fn download_to_file(
         })?;
     }
     file.sync_all().await.map_err(|error| {
+        let error = crate::storage::describe_io(&error);
         ToolError::execution_failed(format!(
             "failed to sync staged download `{}`: {error}",
             destination.display()
@@ -1055,7 +1060,7 @@ async fn download_to_file(
             ToolError::execution_failed(format!(
                 "failed to publish staged download `{}`: {}",
                 destination.display(),
-                error.source
+                crate::storage::describe_io(&error.source)
             ))
         }
     })?;
@@ -1066,6 +1071,7 @@ async fn download_to_file(
         );
     }
     let durability_warning = published_parent.sync_all().err().map(|error| {
+            let error = crate::storage::describe_io(&error);
         let warning = format!(
             "download is committed at `{}` but parent-directory durability could not be confirmed: {error}",
             destination.display()

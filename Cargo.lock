@@ -12360,7 +12360,7 @@ dependencies = [
  "hex",
  "libc",
  "pioneer-observability",
- "pioneer-os-policy",
+ "pioneer-process",
  "pioneer-protocol",
  "pioneer-runtime-events",
  "process-wrap 10.0.2",
@@ -13141,6 +13141,7 @@ dependencies = [
  "pioneer-postgres",
  "pioneer-postgres-pools",
  "pioneer-postgres-test",
+ "pioneer-process",
  "pioneer-promt",
  "pioneer-protocol",
  "pioneer-provider",
@@ -13268,7 +13269,7 @@ dependencies = [
  "http",
  "libc",
  "pioneer-observability",
- "pioneer-os-policy",
+ "pioneer-process",
  "process-wrap 10.0.2",
  "reqwest 0.13.6",
  "rmcp",
@@ -13481,6 +13482,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pioneer-process"
+version = "1.16.0"
+dependencies = [
+ "libc",
+ "pioneer-os-policy",
+ "process-wrap 10.0.2",
+ "rustix 1.1.7",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "pioneer-promt"
 version = "1.16.0"
 dependencies = [
@@ -13640,6 +13653,7 @@ dependencies = [
  "pioneer-os-policy",
  "pioneer-postgres-pools",
  "pioneer-postgres-test",
+ "pioneer-process",
  "pioneer-protocol",
  "pioneer-provider",
  "pioneer-skills",

@@ -49,6 +49,10 @@ impl CliSessionInstanceId {
         })
     }
 
+    pub(crate) fn owner(&self) -> pioneer_process::Owner {
+        pioneer_process::Owner::thread(&self.key.workspace_id, &self.key.thread_id)
+    }
+
     pub(crate) fn key(&self) -> &CLIAgentRuntimeSessionKey {
         &self.key
     }
