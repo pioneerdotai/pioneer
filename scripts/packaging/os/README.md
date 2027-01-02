@@ -49,8 +49,18 @@ or browser loses its whole leaf on a local OOM.
 
 For diagnosis, read `memory.events.local` on the leaf and its parents.
 A kill in a leaf does not by itself prove that the leaf hit its own maximum.
-The shared host can still experience global memory pressure. The resource
-tool returns current counters only for the calling thread and the host.
+The shared host can still experience global memory pressure. Use
+`pioneer_os_doctor({"section":"resources"})` to inspect the host, Gateway
+and the calling thread. The report includes aggregate task counts for
+`system.slice`, the service and its work subtree. It exposes individual
+process groups only for the calling thread.
+
+The service sets the soft file descriptor limit to 65,536 and the hard
+limit to 524,288. Children inherit these limits. The report distinguishes
+Gateway's open descriptors from per-user limits for tasks and inotify.
+The inotify counters cover the resource supervisor only. Missing watches
+or an unavailable PSI monitor activate the one-second fallback while work
+is running. No additional polling is needed to produce the report.
 
 ### Reproduce the local OOM test
 

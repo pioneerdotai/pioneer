@@ -528,6 +528,31 @@ fn quota(data: &Value, now: u64) -> Option<u64> {
     .then_some(available)
 }
 
+fn task_limit(dir: &Path) -> io::Result<Value> {
+    let value = fs::read_to_string(dir.join("pids.max"))?;
+    match value.trim() {
+        "max" => Ok(json!("max")),
+        n => Ok(json!(n.parse::<u64>().map_err(io::Error::other)?)),
+    }
+}
+
+fn task_counts(dir: &Path) -> io::Result<Value> {
+    Ok(json!({"current":number(dir,"pids.current")?, "max":task_limit(dir)?}))
+}
+
+fn rlimits(resource: rustix::process::Resource) -> Value {
+    let limit = rustix::process::getrlimit(resource);
+    let value = |n: Option<u64>| n.map_or(json!("unlimited"), Value::from);
+    json!({"soft":value(limit.current), "hard":value(limit.maximum)})
+}
+
+fn open_fds() -> io::Result<usize> {
+    // Exclude the descriptor opened by read_dir itself.
+    fs::read_dir("/proc/self/fd")?
+        .try_fold(0usize, |n, entry| entry.map(|_| n + 1))
+        .map(|n| n.saturating_sub(1))
+}
+
 pub fn resources(owner: &Owner) -> io::Result<Value> {
     let host = Host::read()?;
     let m = manager()?;
@@ -535,9 +560,33 @@ pub fn resources(owner: &Owner) -> io::Result<Value> {
     let mut leaves = Vec::new();
     let mut total = Usage::default();
     let mut tasks = 0;
+    let mut owner_limit = json!(OWNER_TASKS);
+    let mut missing = 0usize;
+    let mut installed = 0usize;
+    for watch in m
+        .groups
+        .values()
+        .flat_map(|g| &g.leaves)
+        .flat_map(|l| &l.watches)
+    {
+        if watch.is_some() {
+            installed += 1;
+        } else {
+            missing += 1;
+        }
+    }
+    let sources = MANAGER
+        .get()
+        .expect("manager initialized")
+        .events
+        .source_count();
+    let psi = m.host_pressure.is_some();
+    let fallback = !m.groups.is_empty() && (!psi || missing != 0);
+    let work = m.work.clone();
     if let Some(g) = m.groups.get(&Key::Thread(owner.clone())) {
         total = usage(&g.path)?;
         tasks = number(&g.path, "pids.current")?;
+        owner_limit = task_limit(&g.path)?;
         for leaf in &g.leaves {
             let p = &leaf.path;
             let used = usage(p)?;
@@ -549,11 +598,16 @@ pub fn resources(owner: &Owner) -> io::Result<Value> {
                 "swap_bytes":used.swap,
                 "swap_max_bytes":number(p,"memory.swap.max")?,
                 "tasks":number(p,"pids.current")?,
+                "task_limit":task_limit(p)?,
                 "cpu_usage_usec":field(&fs::read_to_string(p.join("cpu.stat"))?,"usage_usec")?,
             }));
         }
     }
     drop(m);
+    let service = work.parent().expect("service subtree");
+    let slice = service.parent().expect("system slice");
+    let inotify = Path::new("/proc/sys/fs/inotify");
+    use rustix::process::Resource;
     let pressure = |name: &str| fs::read_to_string(format!("/proc/pressure/{name}")).ok();
     Ok(json!({
         "memory_total_bytes":host.total,
@@ -565,7 +619,26 @@ pub fn resources(owner: &Owner) -> io::Result<Value> {
         "load_average":fs::read_to_string("/proc/loadavg")?.split_whitespace().take(3).collect::<Vec<_>>(),
         "pressure":{"cpu":pressure("cpu"),"memory":pressure("memory"),"io":pressure("io")},
         "storage_available_bytes":storage_available(),
-        "owner_task_limit":OWNER_TASKS,
+        "gateway":{
+            "open_fds":open_fds().ok(),
+            "nofile":rlimits(Resource::Nofile),
+            "nproc_per_uid":rlimits(Resource::Nproc),
+        },
+        "inotify":{
+            "max_user_instances":number(inotify,"max_user_instances").ok(),
+            "max_user_watches":number(inotify,"max_user_watches").ok(),
+            "max_queued_events":number(inotify,"max_queued_events").ok(),
+            "supervisor_instances":sources,
+            "supervisor_watches":installed,
+            "missing_watches":missing
+        },
+        "supervisor":{"host_psi_active":psi, "fallback_active":fallback},
+        "task_groups":{
+            "system_slice":task_counts(slice).ok(),
+            "service":task_counts(service).ok(),
+            "work":task_counts(&work)?,
+        },
+        "owner_task_limit":owner_limit,
         "owner_tasks":tasks,
         "owner_memory_bytes":total.ram,
         "owner_swap_bytes":total.swap,
@@ -929,7 +1002,15 @@ mod tests {
             .env("PIONEER_TEST_TOUCH_MEMORY", "1");
         let (mut child, lease) = spawn_shell(cmd, Some(&owner))?;
         assert_eq!(number(lease.path(), "memory.oom.group")?, 1);
-        assert_eq!(resources(&owner)?["processes"].as_array().unwrap().len(), 1);
+        let sample = resources(&owner)?;
+        assert_eq!(sample["processes"].as_array().unwrap().len(), 1);
+        assert_eq!(sample["processes"][0]["task_limit"], OWNER_TASKS);
+        assert_eq!(sample["owner_task_limit"], OWNER_TASKS);
+        assert_eq!(sample["task_groups"]["work"]["max"], WORK_TASKS);
+        assert!(sample["gateway"]["open_fds"].as_u64().unwrap() > 0);
+        assert_eq!(sample["inotify"]["supervisor_instances"], 2);
+        assert_eq!(sample["inotify"]["missing_watches"], 0);
+        assert_eq!(sample["supervisor"]["fallback_active"], !psi_available);
         assert!(!child.wait().await?.success());
         assert_eq!(lease.limit(), Some(Limit::Memory));
         assert!(

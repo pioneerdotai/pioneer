@@ -62,6 +62,34 @@ impl Lease {
     }
 }
 
+/// Only classify direct OS errors from Gateway operations, never a child's
+/// stderr, exit status or the resource usage of another launch.
+#[cfg(feature = "os")]
+pub fn launch_hint(error: &io::Error) -> Option<&'static str> {
+    match error.raw_os_error()? {
+        libc::EMFILE => {
+            Some("EMFILE: check the launching process's open descriptors and LimitNOFILE.")
+        }
+        libc::ENFILE => Some("ENFILE: check the system open file table and per-user pipe limits."),
+        libc::EAGAIN => Some(
+            "EAGAIN: check pids.current, pids.max, LimitNPROC and system thread limits before retrying.",
+        ),
+        libc::ENOMEM => Some("ENOMEM: check available memory and cgroup limits before retrying."),
+        _ => None,
+    }
+}
+
+fn launch_error(error: io::Error) -> io::Error {
+    #[cfg(feature = "os")]
+    if let Some(hint) = launch_hint(&error) {
+        return io::Error::new(
+            error.kind(),
+            format!("PioneerOS process launch failed ({error}). {hint}"),
+        );
+    }
+    error
+}
+
 /// Group shutdown on Unix and Job Object ownership on Windows. The OS edition
 /// also places each launch in a fresh leaf, even on session replacement.
 pub fn spawn(
@@ -78,14 +106,14 @@ pub fn spawn(
         #[cfg(windows)]
         wrapped.wrap(process_wrap::tokio::JobObject);
     }
-    let lease = Lease::prepare(role, owner, wrapped.command_mut())?;
-    let child = launch(|| wrapped.spawn())?;
+    let lease = Lease::prepare(role, owner, wrapped.command_mut()).map_err(launch_error)?;
+    let child = launch(|| wrapped.spawn()).map_err(launch_error)?;
     Ok((child, lease))
 }
 
 pub fn spawn_service(command: &mut Command) -> io::Result<(tokio::process::Child, Lease)> {
-    let lease = Lease::prepare(Role::Service, None, command)?;
-    Ok((launch(|| command.spawn())?, lease))
+    let lease = Lease::prepare(Role::Service, None, command).map_err(launch_error)?;
+    Ok((launch(|| command.spawn()).map_err(launch_error)?, lease))
 }
 
 pub fn launch<T: Send, E: From<io::Error> + Send>(
@@ -111,7 +139,7 @@ pub fn spawn_shell(mut command: Command, owner: Option<&Owner>) -> io::Result<(S
     command.kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let lease = Lease::prepare(Role::Shell, owner, &mut command)?;
+    let lease = Lease::prepare(Role::Shell, owner, &mut command).map_err(launch_error)?;
     #[cfg(windows)]
     let child = {
         use process_wrap::tokio::{CreationFlags, JobObject};
@@ -122,7 +150,7 @@ pub fn spawn_shell(mut command: Command, owner: Option<&Owner>) -> io::Result<(S
         wrapped.spawn()?
     };
     #[cfg(not(windows))]
-    let child = launch(|| command.spawn())?;
+    let child = launch(|| command.spawn()).map_err(launch_error)?;
     Ok((child, lease))
 }
 
@@ -142,4 +170,25 @@ mod tests {
         assert_eq!(lease.limit(), None);
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "os"))]
+#[test]
+fn only_direct_launch_errors_receive_resource_hints() {
+    for (errno, label) in [
+        (libc::EMFILE, "EMFILE"),
+        (libc::ENFILE, "ENFILE"),
+        (libc::EAGAIN, "EAGAIN"),
+        (libc::ENOMEM, "ENOMEM"),
+    ] {
+        let original = io::Error::from_raw_os_error(errno);
+        let kind = original.kind();
+        let error = launch_error(original);
+        assert_eq!(error.kind(), kind);
+        assert!(error.to_string().contains(label));
+    }
+    let missing = launch_error(io::Error::from_raw_os_error(libc::ENOENT));
+    assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
+    assert!(launch_hint(&io::Error::other("EMFILE")).is_none());
+    assert!(launch_hint(&io::Error::from_raw_os_error(libc::ENOSPC)).is_none());
 }

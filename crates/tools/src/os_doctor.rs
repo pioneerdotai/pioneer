@@ -143,6 +143,13 @@ fn command(full: bool) -> Command {
     cmd
 }
 
+fn doctor_error(message: &'static str, error: std::io::Error) -> ToolError {
+    match pioneer_process::launch_hint(&error) {
+        Some(hint) => ToolError::execution_failed(format!("{message}. {hint}")),
+        None => ToolError::execution_failed(message),
+    }
+}
+
 async fn run(
     full: bool,
     cancel: CancellationToken,
@@ -167,10 +174,10 @@ async fn run(
     #[cfg(unix)]
     wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
     let lease = pioneer_process::prepare_doctor(wrapped.command_mut())
-        .map_err(|_| ToolError::execution_failed("Could not isolate PioneerOS Doctor"))?;
+        .map_err(|error| doctor_error("Could not isolate PioneerOS Doctor", error))?;
     let mut child = wrapped
         .spawn()
-        .map_err(|_| ToolError::execution_failed("Could not start PioneerOS Doctor"))?;
+        .map_err(|error| doctor_error("Could not start PioneerOS Doctor", error))?;
     let mut bytes = Vec::new();
     let operation = async {
         let stdout = child
@@ -262,8 +269,8 @@ impl ToolHandler for Handler {
             if invocation.cancellation.is_cancelled() {
                 return Err(ToolError::cancelled("PioneerOS diagnostics cancelled"));
             }
-            let payload = pioneer_process::resources(&self.0).map_err(|_| {
-                ToolError::execution_failed("Could not read PioneerOS resource counters")
+            let payload = pioneer_process::resources(&self.0).map_err(|error| {
+                doctor_error("Could not read PioneerOS resource counters", error)
             })?;
             return Ok(Box::new(FunctionToolOutput::with_payload(
                 payload.to_string(),

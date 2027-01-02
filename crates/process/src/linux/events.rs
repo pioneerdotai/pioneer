@@ -98,6 +98,10 @@ impl Events {
         }
     }
 
+    pub fn source_count(&self) -> usize {
+        usize::from(self.population.get().is_some()) + usize::from(self.limits.get().is_some())
+    }
+
     #[cfg(test)]
     pub fn watch_count(&self) -> io::Result<usize> {
         use std::os::fd::AsRawFd;

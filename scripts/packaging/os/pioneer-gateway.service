@@ -32,6 +32,7 @@ Delegate=cpu memory io pids
 DelegateSubgroup=gateway
 OOMPolicy=continue
 TasksMax=infinity
+LimitNOFILE=65536:524288
 ReadOnlyPaths=/sys/fs/cgroup
 ReadWritePaths=/sys/fs/cgroup/system.slice/pioneer-gateway.service
 RestrictSUIDSGID=yes

@@ -209,6 +209,17 @@ pub(super) struct PtyOwner {
     sessions: BTreeMap<String, Pty>,
     creates: BTreeMap<String, (String, Value)>,
 }
+#[cfg(feature = "os")]
+fn pty_launch_error(error: anyhow::Error) -> anyhow::Error {
+    match error
+        .downcast_ref::<std::io::Error>()
+        .and_then(pioneer_process::launch_hint)
+    {
+        Some(hint) => error.context(format!("PioneerOS PTY launch failed. {hint}")),
+        None => error,
+    }
+}
+
 impl PtyOwner {
     pub(super) fn with_output(output: Arc<tokio::sync::Notify>) -> Self {
         Self {
@@ -510,7 +521,10 @@ impl PtyOwner {
                 drop(output_worker);
                 #[cfg(windows)]
                 super::windows::check_supported()?;
-                let pair = portable_pty::native_pty_system().openpty(p.dimensions.size()?)?;
+                let pair = portable_pty::native_pty_system().openpty(p.dimensions.size()?);
+                #[cfg(feature = "os")]
+                let pair = pair.map_err(pty_launch_error);
+                let pair = pair?;
                 #[cfg(unix)]
                 let fd = {
                     let fd = pair
@@ -558,7 +572,8 @@ impl PtyOwner {
                     let shell = command.get_shell();
                     let lease =
                         pioneer_process::Lease::prepare_pty(command.get_argv_mut(), &shell)?;
-                    let mut child = pioneer_process::launch(move || slave.spawn_command(command))?;
+                    let mut child = pioneer_process::launch(move || slave.spawn_command(command))
+                        .map_err(pty_launch_error)?;
                     if let Err(e) = lease.resume_pty(child.process_id()) {
                         let _ = child.kill();
                         let _ = child.wait();
