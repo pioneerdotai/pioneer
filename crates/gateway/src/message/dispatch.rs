@@ -6239,6 +6239,25 @@ impl MessageProcessor {
                         }
                     }
                 }
+                methods::PROVIDER_MODEL_DISPLAY => {
+                    let params_value = request.params.unwrap_or_else(empty_object_value);
+                    match serde_json::from_value::<pioneer_protocol::ProviderModelDisplayParams>(
+                        params_value,
+                    ) {
+                        Ok(params) => {
+                            self.provider_model_display(&context, request.id, params).await;
+                        }
+                        Err(error) => {
+                            self.send_invalid_params_error(
+                                connection_id,
+                                request.id,
+                                methods::PROVIDER_MODEL_DISPLAY,
+                                error,
+                            )
+                            .await;
+                        }
+                    }
+                }
                 methods::PROVIDER_MODELS_LIST => {
                     let params_value = request.params.unwrap_or_else(empty_object_value);
                     match serde_json::from_value::<ProviderListModelsParams>(params_value) {

@@ -1201,6 +1201,18 @@ impl ClientCore {
                             == plan.destination.as_ref()
                         && (if current.targets.saved.is_some() {
                             current.targets.discovery_ticket == Some(ticket)
+                        } else if current.model_display_is_optional() {
+                            ticket.1.is_some()
+                                && current.selected_permission_mode_allowed()
+                                && plan.authorization_fingerprint.is_some()
+                                && plan.model_scope.as_ref().is_some_and(|(auth, workspace)| {
+                                    *auth == ticket
+                                        && coordinator
+                                            .as_ref()
+                                            .is_some_and(|c| &c.workspace_id == workspace)
+                                })
+                                && current.authorization_fingerprint()
+                                    == plan.authorization_fingerprint.as_deref()
                         } else {
                             current.model_display().is_some_and(|display| {
                                 display.auth_ticket == ticket

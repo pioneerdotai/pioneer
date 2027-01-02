@@ -93,6 +93,7 @@ pub mod methods {
     pub const VOICE_SESSION_CANCEL: &str = "voice/session/cancel";
     pub const PROVIDER_LIST: &str = "provider/list";
     pub const PROVIDER_MODELS_LIST: &str = "provider/models/list";
+    pub const PROVIDER_MODEL_DISPLAY: &str = "provider/model/display";
     pub const PROVIDER_DECISION_MODELS_LIST: &str = "provider/decision_models/list";
     pub const PROVIDER_EMBEDDING_MODELS_LIST: &str = "provider/embedding_models/list";
     pub const PROVIDER_TRANSCRIPTION_MODELS_LIST: &str = "provider/transcription_models/list";
@@ -311,6 +312,7 @@ pub mod methods {
         VOICE_SESSION_CANCEL,
         PROVIDER_LIST,
         PROVIDER_MODELS_LIST,
+        PROVIDER_MODEL_DISPLAY,
         PROVIDER_EMBEDDING_MODELS_LIST,
         PROVIDER_DECISION_MODELS_LIST,
         PROVIDER_TRANSCRIPTION_MODELS_LIST,
@@ -457,6 +459,7 @@ pub fn is_catalog_read(method: &str) -> bool {
         method,
         methods::PROVIDER_LIST
                 | methods::PROVIDER_MODELS_LIST
+                | methods::PROVIDER_MODEL_DISPLAY
                 | methods::PROVIDER_DECISION_MODELS_LIST
                 | methods::PROVIDER_EMBEDDING_MODELS_LIST
                 | methods::PROVIDER_TRANSCRIPTION_MODELS_LIST

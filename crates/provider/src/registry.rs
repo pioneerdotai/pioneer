@@ -1362,6 +1362,40 @@ impl ProviderRegistry {
         Ok(())
     }
 
+    /// Resolve a presentation hint from the local snapshot only. Do not construct
+    /// an adapter, load its credentials, or populate execution/discovery state.
+    pub fn catalog_model_display_name(
+        &self,
+        workspace_id: &str,
+        provider_name: &str,
+        model: &str,
+    ) -> Option<String> {
+        let provider = crate::provider_definition(provider_name)?.name;
+        if matches!(provider, "local" | "custom") {
+            return None;
+        }
+        let catalog = crate::catalog::model_catalog().ok()?;
+        let name = catalog.model(provider, model)?.name.trim();
+        if name.is_empty() || name == model {
+            return None;
+        }
+
+        // Apply the picker's authority boundary even on a cold registry.
+        let _scope = self.lock_authority_scope(Some(workspace_id), provider);
+        if self
+            .injected
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(provider)
+        {
+            return None;
+        }
+        let base_url = (self.base_url_resolver)(Some(workspace_id), provider).ok()?;
+        ProviderOrigin::Factory
+            .use_public_catalog(provider, base_url.as_deref())
+            .then(|| name.to_owned())
+    }
+
     pub fn authority_fingerprint_for_workspace(
         &self,
         workspace_id: &str,

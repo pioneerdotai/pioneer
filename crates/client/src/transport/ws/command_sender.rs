@@ -1885,6 +1885,18 @@ where
     )
 }
 
+pub(crate) fn provider_model_display(
+    transport: &impl JsonRpcRequestTransport,
+    params: pioneer_protocol::ProviderModelDisplayParams,
+) -> Result<pioneer_protocol::ProviderModelDisplayResponse> {
+    send_json_rpc_request_typed(
+        transport,
+        methods::PROVIDER_MODEL_DISPLAY,
+        &params,
+        RPC_REQUEST_TIMEOUT,
+    )
+}
+
 pub fn provider_list_models<TTransport>(
     transport: &TTransport,
     params: ProviderListModelsParams,

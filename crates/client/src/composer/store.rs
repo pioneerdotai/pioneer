@@ -102,6 +102,9 @@ impl ComposerOperationIdentity {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ComposerOperationPlan {
+    // Bind submission to the session and workspace, not to a label lookup.
+    #[serde(skip)]
+    pub(super) model_scope: Option<((u64, Option<u64>), String)>,
     #[serde(skip)]
     pub(super) captured_skills: Option<super::skill_selection::ComposerSkillPickerProjection>,
     #[serde(skip)]
@@ -317,8 +320,18 @@ impl ComposerPublication {
     pub fn selected_permission_mode_allowed(&self) -> bool {
         self.selected_permission_mode_allowed
     }
-    /// Use the selected route's existing lookup. A label or an effort
-    /// description is optional, but the model itself must be confirmed.
+    /// API Agent labels are presentation only. Runtime and media discovery
+    /// still supply execution contracts, and saved targets own their checks.
+    pub fn model_display_is_optional(&self) -> bool {
+        self.targets.saved.is_none()
+            && self.domain().selected_mode == pioneer_protocol::ThreadMode::Agent
+            && self
+                .domain()
+                .selected_provider
+                .as_deref()
+                .is_some_and(crate::providers::list::is_api_provider_key)
+    }
+
     pub fn selected_model_request(
         &self,
     ) -> Option<&super::model_display::ComposerModelDisplayRequestState> {
@@ -340,6 +353,7 @@ impl ComposerPublication {
             || self.domain().workflow_answer().is_some()
             || (self.has_complete_model_selection()
                 && (self.targets.saved.is_some()
+                    || self.model_display_is_optional()
                     || matches!(
                         self.selected_model_request(),
                         Some(super::model_display::ComposerModelDisplayRequestState::Ready)
@@ -371,7 +385,8 @@ impl ComposerPublication {
                 || (self.targets.saved == current.targets.saved
                     && self.domain().selected_provider == current.domain().selected_provider
                     && self.domain().selected_model == current.domain().selected_model
-                    && self.selected_model_request() == current.selected_model_request()
+                    && (current.model_display_is_optional()
+                        || self.selected_model_request() == current.selected_model_request())
                     && self.selected_provider_ready() == current.selected_provider_ready()
                     && (current.selected_provider_ready()
                         || self.runtime_selection() == current.runtime_selection())))
@@ -382,7 +397,9 @@ impl ComposerPublication {
     }
     pub(super) fn refresh_runtime_readiness(&mut self) {
         let policy = self.domain().mode_policy();
-        if self.mode_policy.purpose != policy.purpose {
+        // Agent and Chat share a purpose, but a presentation-only response
+        // must never satisfy a mode that requires confirmed discovery.
+        if self.mode_policy.mode != policy.mode || self.mode_policy.purpose != policy.purpose {
             self.model_display = None;
         }
         self.mode_policy = policy;
@@ -549,6 +566,7 @@ pub enum ComposerIntent {
 
 #[derive(Default)]
 pub(crate) struct ComposerStore {
+    pub(super) model_labels: super::model_display::ModelLabels,
     pub(super) voice_sessions: BTreeMap<u64, super::voice::VoiceSessionCleanup>,
     pub(super) voice_readiness: BTreeMap<String, super::voice_readiness::VoiceReadinessRequest>,
     pub(super) runtimes: BTreeMap<String, super::runtime_selection::ComposerRuntimeState>,
@@ -570,6 +588,7 @@ pub(crate) struct ComposerStore {
 
 impl ComposerStore {
     pub(crate) fn fence_authorization(&mut self) -> Vec<crate::core::ClientPublicationDraft> {
+        self.model_labels = Default::default();
         self.policies.clear();
         self.runtimes.clear();
         self.catalogs.clear();
@@ -611,6 +630,7 @@ impl ComposerStore {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.model_labels = Default::default();
         self.drafts.clear();
         self.last_opened_threads.clear();
         self.runtimes.clear();
@@ -837,6 +857,11 @@ impl ClientCore {
         // Publish the validated selection and its label together, before the
         // picker is retired. Policy reconciliation may have removed the choice.
         self.apply_picker_model_display(&mut next, picker, workspace);
+        if next.model_display_is_optional()
+            && let Some(display) = next.model_display()
+        {
+            store.model_labels.remember(display);
+        }
         if next.draft.domain != current.draft.domain {
             cancel_operation(&mut next);
         } else if next.model_display == current.model_display {
@@ -1522,6 +1547,12 @@ impl ClientCore {
         if matches!(intent, ComposerIntent::ClearAll) {
             return self.clear_composer_drafts();
         }
+        let model_scope = if let ComposerIntent::BeginOperation { thread_id, .. } = &intent {
+            self.thread_coordinator_snapshot(composer_target_thread(thread_id))
+                .map(|thread| (self.current_auth_ticket(), thread.workspace_id.clone()))
+        } else {
+            None
+        };
         let voice_start = if let ComposerIntent::BeginOperation {
             thread_id,
             operation: ComposerOperationKind::Voice,
@@ -1951,6 +1982,7 @@ impl ClientCore {
                             }
                         }
                         let plan = ComposerOperationPlan {
+                            model_scope,
                             captured_skills,
                             installations,
                             destination,

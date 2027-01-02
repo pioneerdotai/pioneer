@@ -1,5 +1,11 @@
 use super::*;
-use pioneer_client::composer::{state_machine::ComposerDomainState, store::ComposerOperationKind};
+use pioneer_client::composer::{
+    model_display::ComposerModelDisplayRequestState,
+    state_machine::ComposerDomainState,
+    store::{ComposerOperationKind, ComposerPublication},
+};
+use pioneer_client::providers::presentation::ProviderModelDisplayState;
+
 impl ComposerView {
     pub(super) fn desktop_voice_context_locked(&self) -> bool {
         self.composer_input
@@ -231,26 +237,33 @@ impl ComposerView {
     }
 }
 
-use pioneer_client::providers::presentation::ProviderModelDisplayState;
+pub(super) fn selected_model_display(
+    input: &ComposerPublication,
+) -> Option<ProviderModelDisplayState> {
+    let domain = input.domain();
+    domain.selected_provider.as_ref()?;
+    let model = domain.selected_model.as_deref()?;
+    // The client matches the request to this draft, model and reasoning effort.
+    let label = match input.selected_model_request() {
+        Some(ComposerModelDisplayRequestState::Loading) if input.model_display_is_optional() => {
+            return Some(ProviderModelDisplayState::Loading);
+        }
+        Some(ComposerModelDisplayRequestState::Ready) => input
+            .model_display()
+            .and_then(|display| display.label.as_deref())
+            .unwrap_or(model),
+        _ => model,
+    };
+    Some(ProviderModelDisplayState::Label(label.to_owned()))
+}
+
 impl ComposerView {
     pub(super) fn composer_model_display_state(&self) -> ProviderModelDisplayState {
         let Some(input) = self.composer_input.as_ref() else {
             return ProviderModelDisplayState::Missing;
         };
-        let domain = input.domain();
-        let selected = domain
-            .selected_provider
-            .as_deref()
-            .zip(domain.selected_model.as_deref());
-        let display = input.model_display().filter(|display| {
-            selected == Some((display.key.provider.as_str(), display.key.model.as_str()))
-        });
-        if let Some(label) = display.and_then(|display| display.label.as_ref()) {
-            return ProviderModelDisplayState::Label(label.clone());
-        }
-        // Optional metadata can be missing on restore or during a refresh.
-        if let Some((_, model)) = selected {
-            return ProviderModelDisplayState::Label(model.to_owned());
+        if let Some(display) = selected_model_display(input) {
+            return display;
         }
         if self.composer_model_selection_pending() {
             ProviderModelDisplayState::Loading

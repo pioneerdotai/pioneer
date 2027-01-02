@@ -19,7 +19,7 @@ pub enum ComposerModelDisplayRequestState {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ComposerModelDisplayPublication {
-    // A completed lookup is reusable only under the same identity and connection.
+    // Fence in-flight results and execution metadata, never authorize from a label.
     #[serde(skip)]
     pub(super) auth_ticket: (u64, Option<u64>),
     pub identity: ComposerOperationIdentity,
@@ -35,8 +35,49 @@ pub struct ComposerModelDisplayPublication {
     pub reasoning_effort_label: Option<String>,
 }
 
+// Kept in the composer store so session/authorization fences clear names too.
+// Never cache eligibility, capability data, transport failures or draft effort.
+#[derive(Default)]
+pub(super) struct ModelLabels(std::collections::VecDeque<(ProviderModelDisplayKey, String)>);
+
+impl ModelLabels {
+    pub(super) fn remember(&mut self, display: &ComposerModelDisplayPublication) {
+        let Some(name) = display
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&display.key.model))
+        else {
+            return;
+        };
+        self.0.retain(|(key, _)| key != &display.key);
+        self.0.push_front((display.key.clone(), name.to_owned()));
+        self.0.truncate(128);
+    }
+
+    fn get(&self, key: &ProviderModelDisplayKey) -> Option<String> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, name)| name.clone())
+    }
+}
+
+impl ComposerModelDisplayPublication {
+    fn finish_label(&mut self, name: Option<String>) {
+        self.label = name.filter(|name| !name.trim().is_empty());
+        self.reasoning_effort_label = self
+            .reasoning_effort
+            .as_deref()
+            .map(presentation::reasoning_effort_display_label)
+            .filter(|label| !label.is_empty());
+        self.request = ComposerModelDisplayRequestState::Ready;
+    }
+}
+
 #[derive(Clone)]
 struct ModelRequest {
+    label_only: bool,
     purpose: pioneer_protocol::ModelPurpose,
     selected_acp_model: Option<String>,
     retry: bool,
@@ -49,19 +90,25 @@ enum ModelWork {
 
 #[derive(Default)]
 pub(crate) struct ComposerModelDisplayController {
+    labels: Option<mpsc::SyncSender<ModelWork>>,
+    label_task: Option<std::thread::JoinHandle<()>>,
     sender: Option<mpsc::SyncSender<ModelWork>>,
     selection_pending: bool,
     task: Option<std::thread::JoinHandle<()>>,
 }
 impl ComposerModelDisplayController {
     pub(crate) fn stop(&mut self) {
+        self.labels.take();
         self.sender.take();
     }
 }
 impl Drop for ComposerModelDisplayController {
     fn drop(&mut self) {
         self.stop();
-        if let Some(task) = self.task.take() {
+        for task in [self.task.take(), self.label_task.take()]
+            .into_iter()
+            .flatten()
+        {
             if task.thread().id() != std::thread::current().id() {
                 let _ = task.join();
             }
@@ -209,7 +256,7 @@ impl ClientCore {
             .next_operation
             .checked_add(1)
             .expect("composer model generation exhausted");
-        let publication = ComposerModelDisplayPublication {
+        let mut publication = ComposerModelDisplayPublication {
             auth_ticket: ticket,
             identity: ComposerOperationIdentity {
                 thread_id: thread_id.into(),
@@ -224,6 +271,19 @@ impl ClientCore {
             image_inputs: None,
             reasoning_effort_label: None,
         };
+        let label_only = current.model_display_is_optional();
+        if label_only
+            && let Some(name) = store
+                .model_labels
+                .get(&publication.key)
+                .or_else(|| self.published_picker_label(&publication.key))
+        {
+            publication.finish_label(Some(name));
+            store.model_labels.remember(&publication);
+            let mut next = (*current).clone();
+            next.model_display = Some(publication);
+            return Some(self.publish_composer_model_display(&mut store, next));
+        }
         let selected_acp_model = crate::providers::list::runtime_id_from_cli_runtime_provider_key(
             &publication.key.provider,
         )
@@ -242,6 +302,7 @@ impl ClientCore {
                 .map(|_| publication.key.model.clone()),
         );
         let request = ModelRequest {
+            label_only,
             purpose: current.domain().selected_mode.model_purpose(),
             selected_acp_model,
             retry: retry.is_some(),
@@ -251,18 +312,29 @@ impl ClientCore {
         next.model_display = Some(publication);
         let transition = self.publish_composer_model_display(&mut store, next);
         drop(store);
-        let queued = self
-            .composer_models
-            .lock()
-            .expect("composer models poisoned")
-            .sender
-            .as_ref()
-            .is_some_and(|sender| sender.try_send(ModelWork::Resolve(request.clone())).is_ok());
+        let queued = {
+            let owner = self
+                .composer_models
+                .lock()
+                .expect("composer models poisoned");
+            let sender = if label_only {
+                &owner.labels
+            } else {
+                &owner.sender
+            };
+            sender
+                .as_ref()
+                .is_some_and(|sender| sender.try_send(ModelWork::Resolve(request.clone())).is_ok())
+        };
         if !queued {
-            self.complete_composer_model_display(
-                request,
-                Err("Model request queue unavailable".into()),
-            );
+            if label_only {
+                self.complete_model_label(request, None);
+            } else {
+                self.complete_composer_model_display(
+                    request,
+                    Err("Model request queue unavailable".into()),
+                );
+            }
         }
         Some(transition)
     }
@@ -357,6 +429,7 @@ impl ClientCore {
                     && p.targets.saved.is_none()
                     && p.domain().workflow_answer().is_none()
                     && p.domain().mode_policy().uses_model
+                    && p.model_display_is_optional() == request.label_only
                     && p.domain().selected_mode.model_purpose() == request.purpose
                     && p.domain().selected_provider.as_deref()
                         == Some(request.publication.key.provider.as_str())
@@ -370,6 +443,46 @@ impl ClientCore {
                     })
             })
             .cloned()
+    }
+
+    // Read only an already-published picker snapshot. Do not acquire a
+    // collection lease: that would start provider discovery on a cache miss.
+    fn published_picker_label(&self, key: &ProviderModelDisplayKey) -> Option<String> {
+        use crate::providers::store::{ProviderCollectionKey, ProviderLoadState};
+        let models = self.provider_collection_snapshot(&ProviderCollectionKey::models(
+            key.workspace_id.clone(),
+            key.provider.clone(),
+            pioneer_protocol::ModelPurpose::Chat,
+        ))?;
+        if models.request() != ProviderLoadState::Ready {
+            return None;
+        }
+        models
+            .models()
+            .iter()
+            .map(|row| row.model())
+            .find(|row| row.provider == key.provider && row.id == key.model)?
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&key.model))
+            .map(str::to_owned)
+    }
+
+    fn complete_model_label(&self, request: ModelRequest, name: Option<String>) {
+        if self.is_stopped() || self.current_auth_ticket() != request.publication.auth_ticket {
+            return;
+        }
+        let mut store = self.composer_store.lock().expect("composer store poisoned");
+        let Some(current) = self.current_model_draft(&store, &request) else {
+            return;
+        };
+        let mut display = request.publication;
+        display.finish_label(name);
+        store.model_labels.remember(&display);
+        let mut next = (*current).clone();
+        next.model_display = Some(display);
+        self.publish_composer_model_display(&mut store, next);
     }
 
     fn complete_composer_model_display(
@@ -520,6 +633,45 @@ impl ClientCore {
     }
 
     pub(crate) fn start_composer_model_display_controller(self: &Arc<Self>) {
+        // A slow display RPC must not hold up selection reconciliation or
+        // execution-critical runtime/media requests on the model worker.
+        let (labels, label_rx) = mpsc::sync_channel::<ModelWork>(64);
+        let weak = Arc::downgrade(self);
+        let label_task = std::thread::Builder::new()
+            .name("client-model-label".into())
+            .spawn(move || {
+                while let Ok(ModelWork::Resolve(request)) = label_rx.recv() {
+                    let Some(core) = weak.upgrade() else { return };
+                    if !core.composer_model_request_is_current(&request) {
+                        continue;
+                    }
+                    let key = &request.publication.key;
+                    // Another draft may have resolved the same key while queued.
+                    let cached = core
+                        .composer_store
+                        .lock()
+                        .expect("composer store poisoned")
+                        .model_labels
+                        .get(key);
+                    let sender = core.transport_runtime().ws_command_sender();
+                    drop(core);
+                    let name = cached.or_else(|| {
+                        crate::transport::ws::command_sender::provider_model_display(
+                            &sender,
+                            pioneer_protocol::ProviderModelDisplayParams {
+                                workspace_id: key.workspace_id.clone(),
+                                provider: key.provider.clone(),
+                                model: key.model.clone(),
+                            },
+                        )
+                        .ok()?
+                        .name
+                    });
+                    let Some(core) = weak.upgrade() else { return };
+                    core.complete_model_label(request, name);
+                }
+            })
+            .expect("composer label worker");
         let (sender, receiver) = mpsc::sync_channel::<ModelWork>(64);
         let weak = Arc::downgrade(self);
         let task = std::thread::Builder::new()
@@ -574,6 +726,8 @@ impl ClientCore {
             .composer_models
             .lock()
             .expect("composer models poisoned");
+        owner.labels = Some(labels);
+        owner.label_task = Some(label_task);
         owner.sender = Some(sender);
         owner.task = Some(task);
     }
@@ -589,6 +743,7 @@ pub(super) mod test_support {
     impl FakeModelDisplay {
         pub(in crate::composer) fn install(core: &ClientCore) -> Self {
             let (sender, receiver) = mpsc::sync_channel(64);
+            core.composer_models.lock().unwrap().labels = Some(sender.clone());
             core.composer_models.lock().unwrap().sender = Some(sender);
             Self(receiver)
         }
@@ -640,14 +795,23 @@ mod tests {
     };
 
     fn fixture() -> (Arc<ClientCore>, mpsc::Receiver<ModelWork>) {
+        fixture_for(pioneer_protocol::ThreadMode::Agent)
+    }
+    fn fixture_for(
+        mode: pioneer_protocol::ThreadMode,
+    ) -> (Arc<ClientCore>, mpsc::Receiver<ModelWork>) {
         let core = Arc::new(ClientCore::new());
         let (sender, receiver) = mpsc::sync_channel(64);
-        core.composer_models.lock().unwrap().sender = Some(sender);
+        if mode == pioneer_protocol::ThreadMode::Agent {
+            core.composer_models.lock().unwrap().labels = Some(sender);
+        } else {
+            core.composer_models.lock().unwrap().sender = Some(sender);
+        }
         for thread_id in ["a", "b"] {
             core.composer_intent(ComposerIntent::Open {
                 thread_id: thread_id.into(),
                 defaults: ComposerDomainState {
-                    selected_mode: pioneer_protocol::ThreadMode::Agent,
+                    selected_mode: mode,
                     mode_manually_selected: true,
                     selected_provider: Some("provider".into()),
                     selected_model: Some("model".into()),
@@ -795,9 +959,9 @@ mod tests {
         let current = receive(&receiver);
         assert_ne!(current.publication.identity, stale.publication.identity);
         let before = core.composer_snapshot("a").unwrap();
-        core.complete_composer_model_display(stale, Ok(response()));
+        core.complete_model_label(stale, Some("stale".into()));
         assert!(Arc::ptr_eq(&before, &core.composer_snapshot("a").unwrap()));
-        core.complete_composer_model_display(current, Ok(response()));
+        core.complete_model_label(current, Some("current".into()));
         assert_eq!(
             core.composer_snapshot("a")
                 .unwrap()
@@ -810,29 +974,25 @@ mod tests {
     }
 
     #[test]
-    fn a_new_connection_rechecks_a_previously_confirmed_model() {
+    fn reuse_agent_label_across_reconnect_and_drafts_but_not_workspaces() {
         let (core, receiver) = fixture();
         observe(&core, false);
-        core.complete_composer_model_display(receive(&receiver), Ok(response()));
-        assert!(
-            core.composer_snapshot("a")
-                .unwrap()
-                .model_ready_for_submission()
-        );
+        core.complete_model_label(receive(&receiver), Some("Model name".into()));
         let ticket = (core.current_auth_ticket().0, Some(42));
-        core.enqueue_composer_model_display("a", Some("workspace"), ticket, None)
+        for thread in ["a", "b"] {
+            core.enqueue_composer_model_display(thread, Some("workspace"), ticket, None)
+                .unwrap();
+            let draft = core.composer_snapshot(thread).unwrap();
+            assert!(draft.model_ready_for_submission());
+            assert_eq!(
+                draft.model_display().unwrap().label.as_deref(),
+                Some("Model name")
+            );
+            assert!(receiver.try_recv().is_err());
+        }
+        core.enqueue_composer_model_display("b", Some("other"), ticket, None)
             .unwrap();
-        assert_eq!(receive(&receiver).publication.auth_ticket, ticket);
-        assert!(
-            !core
-                .composer_snapshot("a")
-                .unwrap()
-                .model_ready_for_submission()
-        );
-        assert!(
-            core.enqueue_composer_model_display("a", Some("workspace"), ticket, None)
-                .is_none()
-        );
+        assert_eq!(receive(&receiver).publication.key.workspace_id, "other");
     }
 
     #[test]
@@ -845,7 +1005,7 @@ mod tests {
         assert_eq!(observe(&core, true), ClientTransitionOutcome::Noop);
         assert!(receiver.try_recv().is_err());
         let b = core.composer_snapshot("b").unwrap();
-        core.complete_composer_model_display(request.clone(), Ok(response()));
+        core.complete_model_label(request.clone(), Some("Model display name".into()));
         let current = core.composer_snapshot("a").unwrap();
         let display = current.model_display().unwrap();
         assert_eq!(display.request, ComposerModelDisplayRequestState::Ready);
@@ -853,7 +1013,7 @@ mod tests {
         assert_eq!(display.reasoning_effort_label.as_deref(), Some("High"));
         assert!(Arc::ptr_eq(&b, &core.composer_snapshot("b").unwrap()));
         assert_eq!(observe(&core, false), ClientTransitionOutcome::Noop);
-        core.complete_composer_model_display(request, Err("duplicate".into()));
+        core.complete_model_label(request, None);
         assert!(Arc::ptr_eq(&current, &core.composer_snapshot("a").unwrap()));
         assert_eq!(
             core.composer_intent(ComposerIntent::EditText {
@@ -878,8 +1038,37 @@ mod tests {
     }
 
     #[test]
-    fn selected_model_must_exist_but_editing_survives_failure_and_retry() {
+    fn agent_submission_does_not_wait_for_display_or_require_retry() {
         let (core, receiver) = fixture();
+        let initial = core.composer_snapshot("a").unwrap();
+        assert!(initial.model_ready_for_submission());
+        observe(&core, false);
+        let loading = core.composer_snapshot("a").unwrap();
+        assert!(loading.model_ready_for_submission());
+        assert!(loading.has_same_submission_prerequisites(&initial));
+        core.complete_model_label(receive(&receiver), None);
+        let fallback = core.composer_snapshot("a").unwrap();
+        assert!(fallback.model_ready_for_submission());
+        assert!(loading.has_same_submission_prerequisites(&fallback));
+        assert_eq!(
+            fallback.selected_model_request(),
+            Some(&ComposerModelDisplayRequestState::Ready)
+        );
+        assert_eq!(fallback.model_display().unwrap().label, None);
+        assert_eq!(
+            fallback
+                .model_display()
+                .unwrap()
+                .reasoning_effort_label
+                .as_deref(),
+            Some("High")
+        );
+        assert_eq!(observe(&core, false), ClientTransitionOutcome::Noop);
+    }
+
+    #[test]
+    fn chat_model_must_exist_but_editing_survives_failure_and_retry() {
+        let (core, receiver) = fixture_for(pioneer_protocol::ThreadMode::Chat);
         observe(&core, false);
         let draft = core.composer_snapshot("a").unwrap();
         assert!(!draft.model_ready_for_submission());
@@ -906,7 +1095,7 @@ mod tests {
 
     #[test]
     fn persistent_failure_waits_for_retry_and_rejects_old_generation() {
-        let (core, receiver) = fixture();
+        let (core, receiver) = fixture_for(pioneer_protocol::ThreadMode::Chat);
         observe(&core, false);
         let first = receive(&receiver);
         core.complete_composer_model_display(first.clone(), Err("persistent failure".into()));
@@ -965,7 +1154,7 @@ mod tests {
             }
             let current = core.composer_snapshot("a").unwrap();
             assert!(!core.composer_model_request_is_current(&request));
-            core.complete_composer_model_display(request, Ok(response()));
+            core.complete_model_label(request, Some("stale".into()));
             assert!(Arc::ptr_eq(&current, &core.composer_snapshot("a").unwrap()));
         }
     }
@@ -994,14 +1183,14 @@ mod tests {
             }
             assert!(!core.composer_model_request_is_current(&request));
             let current = core.composer_snapshot("a");
-            core.complete_composer_model_display(request, Ok(response()));
+            core.complete_model_label(request, Some("stale".into()));
             assert_eq!(current, core.composer_snapshot("a"));
         }
     }
 
     #[test]
     fn mismatched_provider_and_full_queue_finish_with_bounded_failure() {
-        let (core, receiver) = fixture();
+        let (core, receiver) = fixture_for(pioneer_protocol::ThreadMode::Chat);
         observe(&core, false);
         let request = receive(&receiver);
         let mut wrong = response();

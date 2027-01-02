@@ -1628,6 +1628,63 @@ mod tests {
     }
 
     #[test]
+    fn agent_send_checks_session_and_policy_without_waiting_for_a_label() {
+        use crate::composer::store::ComposerOperationKind;
+
+        let (core, picker, display) = selection_fixture(Some("openai"));
+        let draft = core.composer_snapshot("a").unwrap();
+        let mut capability = core
+            .thread_capability_snapshot("a")
+            .unwrap()
+            .snapshot
+            .clone()
+            .unwrap();
+        let workspace = capability.workspace.as_mut().unwrap();
+        let options = vec![AuthorizationAgentPermissionOption {
+            id: "synthetic".into(),
+            effective_policy: default_turn_permission_profile_snapshot().effective_policy,
+            locked: vec![],
+            mode: draft.domain().selected_permission_mode,
+            label: "Test".into(),
+            description: String::new(),
+        }];
+        workspace.capabilities.agent_permission_options = options.clone();
+        workspace.execution_draft_policy.permission_options = options;
+        ClientMutationAuthority { _private: () }
+            .accept_thread_capabilities_for_test(&core, capability);
+        core.reconcile_composer_authorization("a", draft.draft_id());
+        core.observe_composer_model_display("a", None);
+        let _pending = display.take();
+        core.composer_intent(ComposerIntent::EditText {
+            thread_id: "a".into(),
+            draft_id: draft.draft_id(),
+            text: "Hello".into(),
+        });
+        core.composer_intent(ComposerIntent::BeginOperation {
+            thread_id: "a".into(),
+            draft_id: draft.draft_id(),
+            operation: ComposerOperationKind::Send,
+        });
+        let current = core.composer_snapshot("a").unwrap();
+        assert_eq!(
+            current.selected_model_request(),
+            Some(&ComposerModelDisplayRequestState::Loading)
+        );
+        let mut plan = core
+            .composer_operation_plan(&current.operation().unwrap().identity)
+            .unwrap();
+        core.require_composer_model(&plan).unwrap();
+        assert!(picker.try_recv().is_err());
+        let policy = plan.authorization_fingerprint.take();
+        assert!(core.require_composer_model(&plan).is_err());
+        plan.authorization_fingerprint = policy;
+        core.transport_runtime()
+            .ws_command_sender()
+            .set_http_session_access_for_test(None);
+        assert!(core.require_composer_model(&plan).is_err());
+    }
+
+    #[test]
     fn api_selection_publishes_name_with_draft_without_a_second_catalog_read() {
         for mode in [ThreadMode::Agent, ThreadMode::Chat] {
             for deferred in [true, false] {
