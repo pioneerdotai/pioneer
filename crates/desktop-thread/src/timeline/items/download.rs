@@ -176,7 +176,6 @@ impl RowPresentation {
                                         .gap_2()
                                         .text_sm()
                                         .font_semibold()
-                                        .child(t!("timeline.download.running").to_string())
                                         .when_some(running_elapsed_label, |this, elapsed| {
                                             this.child(elapsed)
                                         })

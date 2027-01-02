@@ -9,7 +9,6 @@ use gpui_kit::*;
 use pioneer_client::conversation::reducer::ItemView;
 use pioneer_client::conversation::reducer::TimelineEntry;
 use pioneer_client::conversation::reducer::TimelineEntryStatus;
-use pioneer_client::timeline::labels::TimelineFinalStatusKind;
 use pioneer_client::timeline::labels::file_change_display_text;
 use pioneer_client::timeline::types::TurnItem;
 use std::hash::Hash;
@@ -93,7 +92,6 @@ impl RowPresentation {
         let status = content
             .final_status
             .expect("captured published file change status");
-        let final_status = file_change_status_label(status.kind);
         let is_successful = status.successful;
         let details = self.body_element().unwrap_or_else(|| {
             let output = match item {
@@ -134,7 +132,6 @@ impl RowPresentation {
                                         .gap_2()
                                         .text_sm()
                                         .font_semibold()
-                                        .child(t!("timeline.file_change.running").to_string())
                                         .when_some(running_elapsed_label, |this, elapsed| {
                                             this.child(elapsed)
                                         })
@@ -172,7 +169,6 @@ impl RowPresentation {
                                 .child(
                                     h_flex()
                                         .flex_none()
-                                        .max_w(px(300.0))
                                         .items_center()
                                         .gap_2()
                                         .text_sm()
@@ -183,13 +179,6 @@ impl RowPresentation {
                                                 IconName::TriangleAlert
                                             })
                                             .size_3p5(),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .child(final_status),
                                         )
                                         .child(self.work_disclosure(open)),
                                 ),
@@ -329,16 +318,6 @@ impl RowPresentation {
                     ),
             )
             .into_any_element()
-    }
-}
-
-fn file_change_status_label(kind: TimelineFinalStatusKind) -> String {
-    match kind {
-        TimelineFinalStatusKind::Cancelled => t!("timeline.file_change.cancelled").to_string(),
-        TimelineFinalStatusKind::Blocked => t!("timeline.file_change.blocked").to_string(),
-        TimelineFinalStatusKind::Failed => t!("timeline.file_change.failed").to_string(),
-        TimelineFinalStatusKind::Running => t!("timeline.file_change.running").to_string(),
-        TimelineFinalStatusKind::Completed => t!("timeline.file_change.completed").to_string(),
     }
 }
 

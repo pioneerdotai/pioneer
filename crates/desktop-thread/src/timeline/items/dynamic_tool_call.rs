@@ -20,7 +20,6 @@ use pioneer_client::timeline::labels::McpTimelineMetadataDetailValue;
 use pioneer_client::timeline::labels::TaskWaitReviewDetailKind;
 use pioneer_client::timeline::labels::TaskWaitReviewDetailRow;
 use pioneer_client::timeline::labels::TaskWaitReviewDisplay;
-use pioneer_client::timeline::labels::TimelineFinalStatusKind;
 use pioneer_client::timeline::labels::final_dynamic_tool_status;
 use pioneer_client::timeline::labels::pretty_json;
 use pioneer_client::timeline::labels::task_wait_review_display;
@@ -48,8 +47,11 @@ impl RowPresentation {
         };
         let mcp_metadata = self.tool_content().and_then(|tool| tool.mcp.as_ref());
         let mcp_tool_label = mcp_metadata.map(McpTimelineMetadata::label);
-        let tool_label_source = mcp_tool_label.as_deref().unwrap_or(tool_name);
-        let tool_label = Self::truncate_for_card(tool_label_source, 180);
+        let (icon, title) = match mcp_tool_label {
+            Some(label) => (PioneerIconName::Terminal, label.to_string()),
+            None => tool_header(tool_name, item),
+        };
+        let tool_label = Self::truncate_for_card(&title, 180);
         let is_running = item_view.status == TimelineEntryStatus::Running;
         let tool_row = || {
             h_flex()
@@ -63,7 +65,7 @@ impl RowPresentation {
                     ))
                 })
                 .when(!is_running, |this| {
-                    this.child(Icon::new(PioneerIconName::Terminal).size_4().opacity(0.8))
+                    this.child(Icon::new(icon.clone()).size_4().opacity(0.8))
                 })
                 .child(
                     div()
@@ -88,7 +90,6 @@ impl RowPresentation {
         let toggle_id = toggle_id_hasher.finish();
 
         let status = final_dynamic_tool_status(item_view.status, success);
-        let final_status = dynamic_tool_status_label(status.kind);
         let is_successful = status.successful;
         let details = self.body_element().unwrap_or_else(|| {
             let (arguments, display_text, task_wait_review) = match item {
@@ -144,7 +145,6 @@ impl RowPresentation {
                                         .gap_2()
                                         .text_sm()
                                         .font_semibold()
-                                        .child(t!("timeline.tool.running").to_string())
                                         .when_some(running_elapsed_label, |this, elapsed| {
                                             this.child(elapsed)
                                         })
@@ -182,7 +182,6 @@ impl RowPresentation {
                                 .child(
                                     h_flex()
                                         .flex_none()
-                                        .max_w(px(280.0))
                                         .items_center()
                                         .gap_2()
                                         .text_sm()
@@ -193,13 +192,6 @@ impl RowPresentation {
                                                 IconName::TriangleAlert
                                             })
                                             .size_3p5(),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .child(final_status),
                                         )
                                         .child(self.work_disclosure(open)),
                                 ),
@@ -391,13 +383,42 @@ impl RowPresentation {
     }
 }
 
-fn dynamic_tool_status_label(kind: TimelineFinalStatusKind) -> String {
-    match kind {
-        TimelineFinalStatusKind::Cancelled => t!("timeline.tool.cancelled").to_string(),
-        TimelineFinalStatusKind::Blocked => t!("timeline.tool.blocked").to_string(),
-        TimelineFinalStatusKind::Failed => t!("timeline.tool.failed").to_string(),
-        TimelineFinalStatusKind::Running => t!("timeline.tool.running").to_string(),
-        TimelineFinalStatusKind::Completed => t!("timeline.tool.completed").to_string(),
+fn tool_header(name: &str, item: &TurnItem) -> (PioneerIconName, String) {
+    let preview = item.file_tool_preview();
+    match name {
+        "read_file" => {
+            let title = match preview {
+                Some(p) => {
+                    let mut title = t!("timeline.tool.read", file = p.path).to_string();
+                    if let (Some(start), Some(end)) = (p.start_line, p.end_line) {
+                        title.push_str(&format!(" · {start}–{end}"));
+                    }
+                    title
+                }
+                None => t!("timeline.tool.read_file").to_string(),
+            };
+            (PioneerIconName::Eye, title)
+        }
+        "grep_files" => {
+            let title = match preview {
+                Some(p) => t!(
+                    "timeline.tool.search",
+                    pattern = p.pattern.unwrap_or_default(),
+                    path = p.path
+                )
+                .to_string(),
+                None => t!("timeline.tool.search_files").to_string(),
+            };
+            (PioneerIconName::SearchCode, title)
+        }
+        "list_dir" => {
+            let path = preview.map(|p| p.path).unwrap_or_else(|| ".".into());
+            (
+                PioneerIconName::TextAlignStart,
+                t!("timeline.tool.list", path = path).to_string(),
+            )
+        }
+        _ => (PioneerIconName::Terminal, name.to_owned()),
     }
 }
 

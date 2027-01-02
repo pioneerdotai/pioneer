@@ -416,6 +416,92 @@ impl TurnItemType {
     }
 }
 
+/// Only the fields needed to label a file operation. Never carry file contents,
+/// continuation tokens or arbitrary arguments into a collapsed item.
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FileToolPreview {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u64>,
+}
+
+impl FileToolPreview {
+    fn from_fields<'a>(
+        name: &str,
+        arguments: &'a JsonValue,
+        metadata: impl Fn(&str) -> Option<&'a str>,
+    ) -> Option<Self> {
+        if !matches!(name, "read_file" | "grep_files" | "list_dir") {
+            return None;
+        }
+        let text = |key: &str| {
+            arguments[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| metadata(key))
+        };
+        let short = |s: &str| {
+            s.chars()
+                .take(160)
+                .collect::<String>()
+                .replace(['\r', '\n', '\t'], " ")
+        };
+        let path = text("path");
+        let mut preview = Self::default();
+        match name {
+            "read_file" => {
+                let file = path?.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())?;
+                preview.path = short(file);
+                // The requested limit may exceed EOF or the byte budget.
+                if let (Some(start), Some(end)) = (
+                    metadata("startLine").and_then(|s| s.parse::<u64>().ok()),
+                    metadata("endLine").and_then(|s| s.parse::<u64>().ok()),
+                ) && start > 0
+                    && end >= start
+                {
+                    preview.start_line = Some(start);
+                    preview.end_line = Some(end);
+                }
+            }
+            "grep_files" => {
+                preview.path = short(path.unwrap_or("."));
+                preview.pattern = Some(short(text("pattern")?));
+            }
+            _ => preview.path = short(path.or_else(|| metadata("root")).unwrap_or(".")),
+        }
+        Some(preview)
+    }
+}
+
+impl TurnItem {
+    pub fn file_tool_preview(&self) -> Option<FileToolPreview> {
+        let Self::DynamicToolCall {
+            tool_name,
+            arguments,
+            storage,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        FileToolPreview::from_fields(tool_name, arguments, |key| {
+            let crate::ToolStoragePayload::Metadata { metadata } = storage else {
+                return None;
+            };
+            match metadata.get(key)? {
+                crate::ToolMetadataValue::String { value }
+                | crate::ToolMetadataValue::Number { value } => Some(value),
+                _ => None,
+            }
+        })
+    }
+}
+
 impl TurnItem {
     fn work_command<'a>(parts: impl Iterator<Item = &'a str>, arguments: &JsonValue) -> JsonValue {
         // Some providers supply the command only as a tool argument.
@@ -463,6 +549,15 @@ impl TurnItem {
             if let Some(value) = payload.get(key).filter(|v| v.is_number() || v.is_boolean()) {
                 header[key] = value.clone();
             }
+        }
+        if payload["type"] == "dynamicToolCall"
+            && let Some(preview) = FileToolPreview::from_fields(
+                payload["toolName"].as_str().unwrap_or_default(),
+                &payload["arguments"],
+                |key| payload["storage"]["metadata"][key]["value"].as_str(),
+            )
+        {
+            header["filePreview"] = json!(preview);
         }
         if payload["type"] == "commandExecution" {
             header["command"] = Self::work_command(
@@ -533,6 +628,15 @@ impl TurnItem {
         value["toolName"] = json!(name);
         value["arguments"] = json!({});
         value["storage"] = json!({"kind":"none"});
+        if kind == TurnItemType::DynamicToolCall
+            && matches!(name.as_str(), "read_file" | "grep_files" | "list_dir")
+            && let Ok(preview) =
+                serde_json::from_value::<FileToolPreview>(value["filePreview"].take())
+        {
+            value["storage"] = json!(crate::ToolStoragePayload::Metadata {
+                metadata: crate::ToolMetadata::from_json(json!(preview)),
+            });
+        }
         value["display"] = json!({"kind":"hidden"});
         if value["status"].is_null() {
             value["status"] = json!(match status {
@@ -609,7 +713,12 @@ impl TurnItem {
                 v["url"] = json!(url.as_deref().map(short));
                 v["path"] = json!(path.as_deref().map(short));
             }
-            Self::DynamicToolCall { .. } | Self::Reasoning { .. } => {}
+            Self::DynamicToolCall { .. } => {
+                if let Some(preview) = self.file_tool_preview() {
+                    v["filePreview"] = json!(preview);
+                }
+            }
+            Self::Reasoning { .. } => {}
             _ => return Ok(self.clone()),
         }
         match self {
@@ -677,5 +786,61 @@ impl TurnWorkItem {
     pub fn set_detail_state(&mut self, state: &str) {
         self.metadata.get_or_insert_with(|| serde_json::json!({}))["workDetail"] =
             serde_json::json!(state);
+    }
+}
+
+#[cfg(test)]
+mod file_preview_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn file_headers_survive_replay_and_collapse_without_arguments_or_output() {
+        let status = TurnWorkItemStatus::Completed;
+        for (tool, args, expected) in [
+            (
+                "read_file",
+                json!({"path": "src/main.rs", "max_lines": 200, "cursor": "private"}),
+                json!({"path": "main.rs", "startLine": 120, "endLine": 132}),
+            ),
+            (
+                "grep_files",
+                json!({"path": "src", "pattern": "one\ntwo", "glob": "private"}),
+                json!({"path": "src", "pattern": "one two"}),
+            ),
+            (
+                "list_dir",
+                json!({"path": "crates"}),
+                json!({"path": "crates"}),
+            ),
+        ] {
+            let mut item = TurnItem::work_header(
+                TurnItemType::DynamicToolCall,
+                "call",
+                status,
+                &json!({"toolName": tool}),
+            )
+            .unwrap();
+            let TurnItem::DynamicToolCall {
+                arguments, storage, ..
+            } = &mut item
+            else {
+                unreachable!()
+            };
+            *arguments = args;
+            *storage = crate::ToolStoragePayload::Metadata {
+                metadata: crate::ToolMetadata::from_json(json!({
+                    "startLine": 120, "endLine": 132, "continuation": "private"
+                })),
+            };
+            let fields = TurnItem::work_header_fields(&json!(item));
+            assert_eq!(fields["filePreview"], expected);
+            let header = TurnItem::work_header(item.item_type(), "call", status, &fields).unwrap();
+            assert_eq!(header, item.collapsed_work_item(status).unwrap());
+            assert_eq!(header, header.collapsed_work_item(status).unwrap());
+            assert_eq!(json!(header)["arguments"], json!({}));
+            assert_eq!(json!(header)["display"]["kind"], "hidden");
+            assert!(!json!(header).to_string().contains("private"));
+        }
     }
 }
