@@ -1,6 +1,7 @@
 //! Fixed loopback services are provisioned by Pioneer OS. No ambient URLs,
 //! provider environment, per-user settings or writable workspace files select them.
 mod doctor;
+pub(crate) mod storage;
 use anyhow::{Context, Result, ensure};
 pub(crate) use doctor::Startup;
 use std::{fs, path::Path};
@@ -119,9 +120,9 @@ fn check_native_sandbox(home: &Path, checks: &mut Startup) -> Result<()> {
             probe.as_file().sync_data()
         };
         // An exhausted shared quota must not prevent Gateway from restarting
-        // to free space. Only EDQUOT permits a retry on the private tmpfs.
+        // to free space. XFS can report either EDQUOT or ENOSPC.
         if let Err(error) = write_probe(allowed) {
-            if error.kind() != ErrorKind::QuotaExceeded {
+            if !storage::quota_failure(error.kind(), storage::workspace_stats) {
                 return Err(error.into());
             }
             write_probe(Path::new("/tmp"))?;

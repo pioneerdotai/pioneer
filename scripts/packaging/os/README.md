@@ -144,7 +144,10 @@ directories are shared by agents. Nono does not separate one
 agent from another. Turn restrictions still apply. Gateway uses the Nono Rust
 library directly. At startup it verifies that sandboxed code can write to
 the working directory and cannot read or write private Gateway state.
-If XFS returns EDQUOT, the positive write probe retries on the private tmpfs.
+The write probe retries on the private tmpfs for EDQUOT. For ENOSPC it
+retries only when live XFS counters show zero free project blocks while
+the same filesystem still has available blocks and inodes. If the counters
+cannot confirm quota exhaustion, startup returns the original error.
 The private-state denial checks still run. Agents may read aggregate usage
 under /run/pioneer-storage. Only the host service can update it.
 The image does not need the Nono CLI. PioneerOS supplies the kernel,

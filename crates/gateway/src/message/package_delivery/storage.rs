@@ -3,7 +3,6 @@
 use pioneer_tools::storage::StorageIssue;
 use serde::Deserialize;
 use std::{
-    ffi::CStr,
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -62,15 +61,6 @@ fn sample() -> io::Result<Sample> {
         return Err(unavailable());
     }
     serde_json::from_reader(file.take(MAX_BYTES)).map_err(|_| unavailable())
-}
-
-fn stat(path: &CStr) -> io::Result<libc::statvfs> {
-    let mut data = std::mem::MaybeUninit::uninit();
-    // SAFETY: path is NUL-terminated and statvfs initializes data on success.
-    if unsafe { libc::statvfs(path.as_ptr(), data.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { data.assume_init() })
 }
 
 fn uptime() -> io::Result<u64> {
@@ -149,8 +139,8 @@ pub(in crate::message) fn shared_space(destination: &Path) -> io::Result<Option<
     if !sample.covers(destination)? {
         return Ok(None);
     }
-    let disk = stat(c"/var").map_err(|_| unavailable())?;
-    let project = stat(c"/var/lib/pioneer-workdir").map_err(|_| unavailable())?;
+    let (disk, project) =
+        crate::system_services::storage::workspace_stats().map_err(|_| unavailable())?;
     if disk.f_frsize != project.f_frsize {
         return Err(unavailable());
     }
