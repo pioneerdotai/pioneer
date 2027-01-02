@@ -1,5 +1,111 @@
 use serde::{Deserialize, Serialize};
 
+pub const APPS_DOMAIN_TOOL_NAMES: &[&str] = &[
+    "apps_capabilities",
+    "apps_list",
+    "apps_get",
+    "apps_runtime_info",
+    "apps_projects_list",
+    "apps_project_get",
+    "apps_project_create",
+    "apps_project_open",
+    "apps_project_history",
+    "apps_project_read",
+    "apps_project_edit",
+    "apps_project_save",
+    "apps_project_close",
+    "apps_project_detach",
+    "apps_package_prepare",
+    "apps_package_upload_start",
+    "apps_package_upload_finish",
+    "apps_package_get",
+    "apps_package_discard",
+    "apps_preview",
+    "apps_install",
+    "apps_start",
+    "apps_open",
+    "apps_update",
+    "apps_updates_list",
+    "apps_update_get",
+    "apps_update_cancel",
+    "apps_update_resume",
+    "apps_releases_list",
+    "apps_release_get",
+    "apps_dev_add",
+    "apps_dev_list",
+    "apps_dev_status",
+    "apps_dev_start",
+    "apps_dev_stop",
+    "apps_dev_restart",
+    "apps_dev_logs",
+    "apps_dev_open",
+    "apps_dev_remove",
+    "apps_env_create",
+    "apps_env_list",
+    "apps_env_get",
+    "apps_env_start",
+    "apps_env_stop",
+    "apps_env_restart",
+    "apps_env_remove",
+    "apps_env_exec",
+    "apps_env_processes",
+    "apps_env_process_get",
+    "apps_env_process_output",
+    "apps_env_process_input",
+    "apps_env_process_stop",
+    "apps_test_create",
+    "apps_test_list",
+    "apps_test_get",
+    "apps_test_update",
+    "apps_test_reset",
+    "apps_test_remove",
+    "apps_test_restart",
+    "apps_test_open",
+    "apps_test_component",
+    "apps_test_request",
+];
+pub fn apps_mutation(name: &str) -> bool {
+    matches!(
+        name,
+        "apps_project_create"
+            | "apps_project_open"
+            | "apps_project_edit"
+            | "apps_project_save"
+            | "apps_project_close"
+            | "apps_project_detach"
+            | "apps_package_prepare"
+            | "apps_package_upload_start"
+            | "apps_package_upload_finish"
+            | "apps_package_discard"
+            | "apps_install"
+            | "apps_update"
+            | "apps_update_cancel"
+            | "apps_update_resume"
+            | "apps_dev_add"
+            | "apps_dev_start"
+            | "apps_dev_stop"
+            | "apps_dev_restart"
+            | "apps_dev_open"
+            | "apps_dev_remove"
+            | "apps_env_create"
+            | "apps_env_start"
+            | "apps_env_stop"
+            | "apps_env_restart"
+            | "apps_env_remove"
+            | "apps_env_exec"
+            | "apps_env_process_input"
+            | "apps_env_process_stop"
+            | "apps_test_create"
+            | "apps_test_update"
+            | "apps_test_reset"
+            | "apps_test_remove"
+            | "apps_test_restart"
+            | "apps_test_component"
+            | "apps_test_request"
+            | "apps_test_open"
+            | "apps_start"
+    )
+}
 pub const MEMORY_DOMAIN_TOOL_NAMES: &[&str] = &[
     "memory_search",
     "memory_list",
@@ -120,10 +226,11 @@ pub const REQUEST_TOOLS_DOMAIN_VALUES: &[&str] = &[
     BuiltinToolDomain::Workflow.as_str(),
     BuiltinToolDomain::Artifact.as_str(),
     BuiltinToolDomain::ComputerUse.as_str(),
+    BuiltinToolDomain::Apps.as_str(),
 ];
 
 // Domain membership can overlap; tool registration still uses each name once.
-pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str]); 6] = [
+pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str]); 7] = [
     (BuiltinToolDomain::Threads, THREADS_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Memory, MEMORY_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Task, TASK_DOMAIN_TOOL_NAMES),
@@ -133,6 +240,7 @@ pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str])
         BuiltinToolDomain::ComputerUse,
         COMPUTER_USE_DOMAIN_TOOL_NAMES,
     ),
+    (BuiltinToolDomain::Apps, APPS_DOMAIN_TOOL_NAMES),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -144,16 +252,18 @@ pub enum BuiltinToolDomain {
     Workflow,
     Artifact,
     ComputerUse,
+    Apps,
 }
 
 impl BuiltinToolDomain {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Threads,
         Self::Memory,
         Self::Task,
         Self::Workflow,
         Self::Artifact,
         Self::ComputerUse,
+        Self::Apps,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -164,6 +274,7 @@ impl BuiltinToolDomain {
             Self::Workflow => "workflow",
             Self::Artifact => "artifact",
             Self::ComputerUse => "computer_use",
+            Self::Apps => "apps",
         }
     }
 
@@ -175,6 +286,7 @@ impl BuiltinToolDomain {
             Self::Workflow => WORKFLOW_DISCOVERY,
             Self::Artifact => ARTIFACT_DOMAIN_TOOL_NAMES,
             Self::ComputerUse => COMPUTER_USE_DOMAIN_TOOL_NAMES,
+            Self::Apps => APPS_DOMAIN_TOOL_NAMES,
         }
     }
 
@@ -186,6 +298,7 @@ impl BuiltinToolDomain {
             "workflow" => Some(Self::Workflow),
             "artifact" => Some(Self::Artifact),
             "computer_use" => Some(Self::ComputerUse),
+            "apps" => Some(Self::Apps),
             _ => None,
         }
     }

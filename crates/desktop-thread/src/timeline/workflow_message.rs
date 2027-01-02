@@ -4,13 +4,12 @@ use super::{
 use crate::{
     approvals::PendingRequestView,
     assets::PioneerIconName,
-    buttons::{default_outline_button, workflow_reply_button},
+    buttons::{default_outline_button, message_action_button},
     screen::TimelineView,
 };
 use gpui_kit::component::{
     h_flex,
     menu::{ContextMenuExt, PopupMenuItem},
-    separator::Separator,
     theme::ActiveTheme,
     v_flex,
 };
@@ -228,28 +227,18 @@ impl RowPresentation {
             .gap_4()
             .child(message)
             .when(quick_replies.is_some() || reply.is_some(), |v| {
-                let buttons = h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .gap_2()
+                let buttons = super::message_actions::row()
                     .when_some(quick_replies, |row, view| row.child(view.clone()))
                     .when_some(reply, |row, target| {
                         row.child(
-                            workflow_reply_button("workflow-message-answer")
+                            message_action_button("workflow-message-answer")
                                 .label(format!("{}…", t!("approval.answer")))
                                 .on_click(self.actions.listener(move |view, _, window, cx| {
                                     compose(view, target.clone(), window, cx)
                                 })),
                         )
                     });
-                v.child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(Separator::horizontal().h_px())
-                        .child(buttons),
-                )
+                v.child(super::message_actions::footer(buttons))
             })
             .into_any_element()
     }

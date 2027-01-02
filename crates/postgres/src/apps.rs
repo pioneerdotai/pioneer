@@ -133,6 +133,12 @@ mod bundled_tests {
         let result = async {
             server.prepare().await?;
             let apps = server.app_databases(4, true);
+            let extensions = apps.available_extensions().await?;
+            assert!(extensions.iter().all(|name| {
+                pioneer_app_contract::resources::supported_postgres_extension(name)
+            }));
+            assert!(extensions.iter().any(|name| name == "unaccent"));
+            assert!(extensions.iter().any(|name| name == "vector"));
             assert_eq!(apps.reserve, 15);
             assert_eq!(server.app_databases(4, false).reserve, 14);
             apps.recover().await?;
@@ -172,6 +178,30 @@ mod bundled_tests {
             execute(&mut first, "INSERT INTO records.data VALUES (1)").await?;
             apps.revoke(&a).await?;
             assert!(first.ping().await.is_err());
+            assert!(apps.clone_for_test(&a, &a).await.is_err());
+            apps.clone_for_test(&a, &b).await?;
+            let copy_pass = "3".repeat(64);
+            apps.login(&b, &copy_pass).await?;
+            let mut copy =
+                PgConnection::connect_with(&options(&b).username(&b).password(&copy_pass)).await?;
+            assert_eq!(
+                sqlx::query_scalar::<_, i32>("SELECT id FROM records.data")
+                    .fetch_one(&mut copy)
+                    .await?,
+                1
+            );
+            execute(
+                &mut copy,
+                "ALTER TABLE records.data ADD COLUMN copied boolean",
+            )
+            .await?;
+            execute(&mut copy, "DELETE FROM records.data").await?;
+            assert!(
+                PgConnection::connect_with(&options(&a).username(&b).password(&copy_pass))
+                    .await
+                    .is_err()
+            );
+            apps.revoke(&b).await?;
             apps.checkpoint(&a).await?;
             apps.upgrade(&a, &["pg_trgm".into()]).await?;
             let rotated = "2".repeat(64);

@@ -1,0 +1,23 @@
+{
+  "gateway": "1.16.0",
+  "skill": "1.8.0",
+  "guides": {
+    "develop-apps/agent-development.mdx": "a1a392481c8daeb30e59dcc2e849cd487475c292b24617037666096bf8f61783",
+    "develop-apps/manifest.mdx": "2fd358b1512926c115277d75989f3fc2e1cff8cbfbf46bd9d1cc7924a3a81376",
+    "develop-apps/other-runtimes.mdx": "770418e03fe58d17ba4cfb6d042861b43ecff099afb34427e84ca2042f42755d",
+    "develop-apps/sdk.mdx": "7a2d0e7393f431a589af64a28acd0a3dc4e945582226ca5ed50d475def9c0962",
+    "develop-apps/client-sdk.mdx": "e1529ad11121f5cee625d3aec424bbb1d4f55024fc0817274e4455580d94cc51",
+    "develop-apps/server-sdk.mdx": "c682e57b539ca62e4ae5f84c544ef33239b19a08ab4d89f512308bc737c1282a",
+    "develop-apps/http-and-websocket.mdx": "67e2349b0fe881457d3fecf692ec256a79986087f9401ae3f37464af9780ab69",
+    "develop-apps/storage.mdx": "43b6c88030ab311fe6e99f8ddca23d204d8600904a9cb14af92ceb48ad5a939e",
+    "develop-apps/host-api.mdx": "3c16cbc89f8f83354f0fc2fc01360de440c80983f8015ece69712d9849020253",
+    "develop-apps/host-pty.mdx": "ab603ba763f9bc97926c8b8719e9d2df7867f0f0600cf1219a4f351bc1ce9f20",
+    "develop-apps/rendering.mdx": "b4091e093605060efb2a1c4170559af14467034d946e16537097aaf2f8883484",
+    "develop-apps/agent-tools.mdx": "88a4f49378a357822ce00ae56202ab8da8f00b4360be5462b959c4fe71beb8c8",
+    "develop-apps/local-development.mdx": "03d998ea1e46d0d728fab36e97726fbbab7d6a6e90eac2752ce90b1a62f164e3",
+    "develop-apps/packaging.mdx": "434113425ed94f5c5305be15845dfa4d1f4432282d268758756ab6e60e0322a1",
+    "develop-apps/testing.mdx": "f989a2fef98ad79023c76787bb776da082974a12428eb27cc98d8d4d73990b32",
+    "develop-apps/troubleshooting.mdx": "0f8b4753e732d2af1b0c523e0b10f719a0a113b7c7f30b13917eb3b9c060bfb3",
+    "protocol/apps/host.mdx": "56517ca355c81a709ec635952a677850336f24e64f4222c25a85715302ab08ed"
+  }
+}

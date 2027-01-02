@@ -142,6 +142,35 @@ pub(crate) fn project_item(item: &ItemView) -> TimelineItemPresentation {
         },
         capability_rejections: Vec::new(),
     };
+    // Preserve the Markdown presentation for the message above a native
+    // action. The plain source retains its stable reference for both shells.
+    if matches!(result.kind, K::AgentMessage)
+        && !result.task_timeline
+        && item.status == TimelineEntryStatus::Completed
+        && let (_, Some(_)) = crate::apps::split_message_action(&result.text)
+        && let Some(document) = &mut result.markdown
+    {
+        let marker = result
+            .text
+            .trim_end()
+            .lines()
+            .next_back()
+            .unwrap_or_default();
+        if let Some(pioneer_protocol::MarkdownBlock::Paragraph(line)) = document.blocks.last_mut()
+            && let Some(prefix) = line.text.trim_end().strip_suffix(marker)
+        {
+            let end = prefix.trim_end().len();
+            if end == 0 {
+                document.blocks.pop();
+            } else {
+                line.text.truncate(end);
+                line.marks.retain(|mark| mark.end <= end);
+            }
+        } else {
+            // A list, table or unfinished fence can absorb the final line.
+            result.markdown = None;
+        }
+    }
     if let TurnItem::AgentMessage { phase, .. } = &item.item
         && phase.is_final_answer()
     {

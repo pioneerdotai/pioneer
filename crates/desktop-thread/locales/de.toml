@@ -327,6 +327,7 @@
 "timeline.system.turn_cancelled" = "Ausführung abgebrochen"
 "timeline.system.turn_failed" = "Ausführung fehlgeschlagen"
 "timeline.system.warning" = "Warnung"
+"apps.open_view" = "App öffnen"
 "timeline.workflow.answer_to" = "Antwort an %{title} · Nur im Workflow"
 "timeline.workflow.quote_from" = "Zitat aus %{title} für den Agenten"
 "timeline.workflow.quote" = "Für Agenten zitieren"

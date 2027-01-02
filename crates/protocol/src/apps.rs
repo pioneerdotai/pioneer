@@ -11,6 +11,121 @@ use crate::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Workspace-scoped discovery contract. The caller supplies no host or identity.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsCapabilities {
+    #[serde(default)]
+    pub updates: bool,
+    #[serde(default)]
+    pub deferred_updates: bool,
+    #[serde(default)]
+    pub selected_apps: Vec<SelectedApp>,
+    #[serde(default)]
+    pub activation_recovery: bool,
+    #[serde(default)]
+    pub release_history: bool,
+    pub gateway_version: String,
+    pub skill_version: String,
+    pub reference: String,
+    pub topics: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide: Option<AppsReferencePage>,
+    pub operations: Vec<String>,
+    pub managed_runtime: AppsManagedRuntime,
+    /// Gateway Linux development resources, scoped to the authorized operation set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environments: Option<serde_json::Value>,
+    pub resources: AppsManagedResources,
+    pub host_api: AppsHostApi,
+    #[serde(default)]
+    pub test_installations: bool,
+    pub development: AppsDevelopment,
+    pub projects: AppProjectCapabilities,
+    #[serde(default)]
+    pub local_package_prepare: bool,
+    #[serde(default)]
+    pub package_ttl_seconds: u64,
+    pub package_limits: AppsPackageLimits,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsReferencePage {
+    pub topic: String,
+    pub markdown: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsManagedRuntime {
+    pub supported: bool,
+    pub installed: Option<bool>,
+    pub target: Option<String>,
+    pub recovery: String,
+    pub environments: Vec<String>,
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsHostApi {
+    pub endpoint_configured: bool,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsDevelopment {
+    pub local_dev_app: bool,
+    pub requires_gateway_loopback: bool,
+    #[serde(default)]
+    pub managed_dev_server: bool,
+    #[serde(default)]
+    pub desktop_open_request: bool,
+    #[serde(default)]
+    pub local_project_copy: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsPackageLimits {
+    pub archive_bytes: usize,
+    pub expanded_bytes: usize,
+    pub entry_bytes: usize,
+    pub entries: usize,
+    pub depth: usize,
+    pub components: usize,
+    pub upload_chunk_bytes: usize,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsManagedResources {
+    pub postgres: AppsPostgres,
+    pub kividb: AppsKiviDb,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsPostgres {
+    pub configured: bool,
+    pub state: AppServiceState,
+    pub extensions: Vec<String>,
+    pub supported_extensions: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsKiviDb {
+    pub configured: bool,
+    pub state: AppServiceState,
+    pub lua_opt_in: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppServiceState {
+    #[default]
+    NotConfigured,
+    Ready,
+    OnDemand,
+    Unavailable,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AppsSourceParams {
@@ -426,6 +541,8 @@ pub struct AppViewParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AppViewBootstrap {
     #[serde(default)]
+    pub testing: bool,
+    #[serde(default)]
     pub development: bool,
     /// Verified local authoring URL. The relative URL remains a native-only
     /// lease handle for dev views and must never be loaded into their browser.
@@ -618,4 +735,22 @@ pub struct AppResourceUsage {
     pub postgres_bytes: Option<i64>,
     pub postgres_connections: Option<i64>,
     pub kividb_bytes: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppProjectCapabilities {
+    pub operations: Vec<String>,
+    pub access_modes: Vec<String>,
+    pub sources: Vec<String>,
+    pub max_files: usize,
+    pub max_file_bytes: usize,
+    pub storage: String,
+    pub max_open_copies: u64,
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SelectedApp {
+    pub app_id: String,
+    pub revision: i64,
 }

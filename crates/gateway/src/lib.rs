@@ -29,6 +29,7 @@ pub(crate) mod compaction;
 #[cfg(feature = "computer-use")]
 mod computer_use;
 mod database;
+mod owned_process;
 #[cfg(feature = "os")]
 mod system_services;
 #[cfg(windows)]

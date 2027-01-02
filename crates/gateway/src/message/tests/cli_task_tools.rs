@@ -553,7 +553,7 @@ fn cli_explicit_model_and_reasoning_reach_native_launch_and_survive_mcp_replay()
     });
 }
 
-async fn wait_for_task_cli_activation(processor: &MessageProcessor, turn_id: &str) {
+pub(super) async fn wait_for_task_cli_activation(processor: &MessageProcessor, turn_id: &str) {
     timeout(Duration::from_secs(10), async {
         loop {
             if processor
@@ -900,7 +900,7 @@ pub(super) async fn wait_for_task_cli_child(
     .expect("Task run must activate its exact CLI child")
 }
 
-fn invoke_task<'a>(
+pub(super) fn invoke_task<'a>(
     processor: &'a MessageProcessor,
     turn_id: &'a str,
     call_id: &'a str,
@@ -916,7 +916,22 @@ fn invoke_task<'a>(
             .await
             .unwrap()
             .unwrap();
-        let generation = binding.mcp.as_ref().unwrap().session_generation as u64;
+        let metadata = binding.mcp.as_ref().unwrap();
+        let generation = metadata.session_generation as u64;
+        // ACP binds the request to the active prompt. Its string JSON-RPC ID
+        // identifies both the provider call and the item recorded by the bridge.
+        let acp = metadata.adapter_kind == crate::cli_runtime::acp_mcp::ADAPTER_KIND;
+        let (provider_call_id, native_call) = if acp {
+            let id = format!("string:{call_id}");
+            let native = crate::turn_mcp::invoker::NativeMcpCallIdentity {
+                native_thread_id: binding.native_thread_id,
+                native_turn_id: binding.native_turn_id.expect("active ACP prompt"),
+                native_item_id: id.clone(),
+            };
+            (id, Some(native))
+        } else {
+            (call_id.to_owned(), None)
+        };
         processor
             .mcp_service
             .turn_mcp_invoker()
@@ -927,8 +942,8 @@ fn invoke_task<'a>(
                     turn_id: turn_id.to_owned(),
                     runtime_id: Some(binding.runtime_id),
                     session_generation: Some(generation),
-                    provider_call_id: call_id.to_owned(),
-                    native_call: None,
+                    provider_call_id,
+                    native_call,
                     admission_deadline: None,
                     canonical_callable_name: name.to_owned(),
                     arguments,
@@ -2897,6 +2912,9 @@ fn cli_tasks_share_authorization_schemas_skills_and_durable_replay_for_all_provi
                 .list_turn_mcp_bindings(&turn_id)
                 .await
                 .unwrap();
+            assert!(!bindings.iter().any(|binding| {
+                pioneer_tools::APPS_DOMAIN_TOOL_NAMES.contains(&binding.raw_tool_name.as_str())
+            }));
             for definition in crate::turn_mcp::native_tools::NativeToolFamily::Tasks
                 .definitions()
                 .into_iter()

@@ -1,6 +1,12 @@
 version = 1
 
 [[skills]]
+skill_id = "ApPs4mQ8xN3bV7kL9sT2w"
+owner = "pioneer"
+slug = "apps"
+resource_path = "pioneer/apps"
+
+[[skills]]
 skill_id = "24ZiAJnkBQ3WtGYx7XGeh"
 owner = "pioneer"
 slug = "browser"

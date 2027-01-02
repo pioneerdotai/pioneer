@@ -81,7 +81,7 @@ impl MessageProcessor {
 
         match self
             .install_mcp_plan_deferred(
-                request_context,
+                Some(request_context),
                 request_id.clone(),
                 &workspace_id,
                 plan,
@@ -124,7 +124,7 @@ impl MessageProcessor {
     /// workspace after all members have been applied.
     pub(in crate::message) async fn install_package_mcp_plan(
         &self,
-        request_context: &RequestContext,
+        request_context: Option<&RequestContext>,
         request_id: RequestId,
         workspace_id: &str,
         plan: pioneer_mcp::McpInstallPlan,
@@ -156,7 +156,7 @@ impl MessageProcessor {
     /// Ownership is committed with the native row and audit.
     async fn install_mcp_plan_deferred(
         &self,
-        request_context: &RequestContext,
+        request_context: Option<&RequestContext>,
         request_id: RequestId,
         workspace_id: &str,
         plan: pioneer_mcp::McpInstallPlan,
@@ -224,7 +224,12 @@ impl MessageProcessor {
         let mut native = match owned_id {
             Some(id) => self
                 .begin_native_plugin_change(
-                    request_context,
+                    request_context.ok_or_else(|| {
+                        crate::message::packages::plugin_error(
+                            &request_id,
+                            "apps.invalid_component",
+                        )
+                    })?,
                     &request_id,
                     workspace_id,
                     "mcp",
@@ -306,7 +311,7 @@ impl MessageProcessor {
 
     async fn install_mcp_plan_with_native_change(
         &self,
-        request_context: &RequestContext,
+        request_context: Option<&RequestContext>,
         request_id: RequestId,
         workspace_id: &str,
         plan: pioneer_mcp::McpInstallPlan,
@@ -317,15 +322,23 @@ impl MessageProcessor {
         oauth_mode: PackageMcpOAuth,
         app_secret_snapshot: Option<&str>,
     ) -> std::result::Result<(McpInstallResponse, Vec<McpChangedItem>), JsonRpcErrorResponse> {
-        let connection_id = request_context.connection_id();
-        let workspace_id = self
-            .validate_mcp_workspace(
-                connection_id,
+        let connection_id = request_context.map(|ctx| ctx.connection_id());
+        let workspace_id = if let Some(id) = connection_id {
+            self.validate_mcp_workspace(
+                id,
                 request_id.clone(),
                 workspace_id.to_owned(),
                 methods::MCP_INSTALL,
             )
-            .await?;
+            .await?
+        } else if ownership.is_some_and(|owner| owner.kind == pioneer_protocol::PackageKind::App) {
+            workspace_id.to_owned()
+        } else {
+            return Err(crate::message::packages::plugin_error(
+                &request_id,
+                "apps.invalid_component",
+            ));
+        };
         let now = now_timestamp_secs();
         let mut response_items = Vec::new();
         let mut changed = Vec::new();
@@ -902,7 +915,7 @@ impl MessageProcessor {
                         json!({}),
                     ));
                 }
-                if synchronized {
+                if synchronized && let Some(connection_id) = connection_id {
                     if oauth_callback_unavailable {
                         let _ = oauth
                             .begin_install_without_callback(

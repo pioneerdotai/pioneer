@@ -13,7 +13,7 @@ async fn gateway_control_heads_park_empty_and_terminal_upload_history() {
             purpose: "skill".into(),
             upload_id: "UUUUUUUUUUUUUUUUUUUUU".into(),
             workspace_id: "ws_control_heads".into(),
-            connection_id: 7,
+            owner: crate::PackageUploadOwner::Connection(7),
             status: "receiving".into(),
             file_name: "skills.tar.gz".into(),
             archive_format: "tar_gz".into(),

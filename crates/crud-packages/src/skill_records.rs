@@ -42,11 +42,22 @@ pub struct SkillInstallationPatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageUploadOwner {
+    Connection(u64),
+    Agent {
+        principal_id: String,
+        request_hash: String,
+        project_id: Option<String>,
+        revision_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillUploadSessionRecord {
     pub purpose: String,
     pub upload_id: String,
     pub workspace_id: String,
-    pub connection_id: u64,
+    pub owner: PackageUploadOwner,
     pub status: String,
     pub file_name: String,
     pub archive_format: String,

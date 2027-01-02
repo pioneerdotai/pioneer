@@ -63,6 +63,11 @@ pub use recovery_diagnostic::{
     ProviderErrorReason, ProviderErrorResponse, ProviderRequestId, RecoveryDiagnostic,
     RecoveryProviderFailure, RecoveryStopReason,
 };
+pub mod app_development;
+pub mod app_environment;
+pub mod app_packages;
+pub mod app_projects;
+pub mod app_testing;
 mod apps;
 mod plugins;
 pub use apps::*;

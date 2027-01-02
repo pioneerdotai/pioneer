@@ -598,6 +598,47 @@ fn internal_tool_records() -> impl Iterator<Item = AuthorizationCatalogRecord> {
     INTERNAL_TOOL_RECORDS
         .iter()
         .copied()
+        .chain(pioneer_tools::APPS_DOMAIN_TOOL_NAMES.iter().map(|&name| {
+            record(
+                AuthorizationCatalogSurface::InternalTool,
+                name,
+                "skill_use",
+                if name.starts_with("apps_dev_")
+                    || name.starts_with("apps_env_")
+                    || name.starts_with("apps_test_")
+                {
+                    "workspace_app_development"
+                } else if name.starts_with("apps_package_")
+                    || matches!(
+                        name,
+                        "apps_preview"
+                            | "apps_install"
+                            | "apps_start"
+                            | "apps_open"
+                            | "apps_update"
+                            | "apps_updates_list"
+                            | "apps_update_get"
+                            | "apps_update_resume"
+                            | "apps_update_cancel"
+                            | "apps_releases_list"
+                            | "apps_release_get"
+                    )
+                {
+                    "workspace_app_packages"
+                } else if name.starts_with("apps_project") {
+                    "workspace_app_projects"
+                } else {
+                    "workspace_apps"
+                },
+                "not_found",
+                if pioneer_tools::apps_mutation(name) {
+                    "mutation"
+                } else {
+                    "read"
+                },
+                true,
+            )
+        }))
         .chain(
             pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES
                 .iter()

@@ -299,6 +299,7 @@ mod late_gate_tests {
         async fn materialize_turn_tools(
             &self,
             _: crate::TurnToolContext,
+            _: &[pioneer_protocol::TurnSkillBinding],
         ) -> Result<crate::TurnToolMaterialization, String> {
             Ok(Default::default())
         }

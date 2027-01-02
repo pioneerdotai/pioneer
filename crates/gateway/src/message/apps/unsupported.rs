@@ -14,6 +14,14 @@ pub(crate) struct RuntimeStatus {
 pub(crate) struct AppRuntime;
 
 impl AppRuntime {
+    pub(super) async fn runtime_installed(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    pub(super) async fn recovery_state(&self) -> &'static str {
+        "unsupported"
+    }
+
     pub(super) async fn startup_correlation(
         &self,
         _: &str,

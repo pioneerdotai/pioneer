@@ -146,6 +146,7 @@ pub mod methods {
     pub const APPS_LIST: &str = "apps/list";
     pub const APPS_DETAILS: &str = "apps/details";
     pub const APPS_CHANGED: &str = "apps/changed";
+    pub const APPS_DEV_OPEN_REQUESTED: &str = "apps/dev/open_requested";
     pub const SKILLS_LIST: &str = "skills/list";
     pub const SKILLS_INSTALL: &str = "skills/install";
     pub const SKILLS_UPDATE: &str = "skills/update";

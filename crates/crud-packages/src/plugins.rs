@@ -10,14 +10,40 @@ use sea_orm::{
 
 pub const REGISTRY_RETIRED_COMPONENT: &str = "component_retired_from_registry_release";
 
+fn workspace_packages(
+    workspace: &str,
+    kind: crate::PackageKind,
+) -> sea_orm::Select<package_installation::Entity> {
+    package_installation::Entity::find()
+        .filter(package_installation::Column::WorkspaceId.eq(workspace))
+        .filter(package_installation::Column::Kind.eq(kind.as_str()))
+}
+
+pub(super) async fn list_page<C: ConnectionTrait>(
+    db: &C,
+    workspace: &str,
+    kind: crate::PackageKind,
+    after: Option<&str>,
+    limit: u64,
+) -> Result<Vec<PackageRecord>> {
+    let mut query = workspace_packages(workspace, kind);
+    if let Some(after) = after {
+        query = query.filter(package_installation::Column::Id.gt(after));
+    }
+    let rows = query
+        .order_by_asc(package_installation::Column::Id)
+        .limit(limit)
+        .all(db)
+        .await?;
+    project_rows(db, rows).await
+}
+
 pub async fn list<C: ConnectionTrait>(
     db: &C,
     workspace: &str,
     kind: crate::PackageKind,
 ) -> Result<Vec<PackageRecord>> {
-    let rows = package_installation::Entity::find()
-        .filter(package_installation::Column::WorkspaceId.eq(workspace))
-        .filter(package_installation::Column::Kind.eq(kind.as_str()))
+    let rows = workspace_packages(workspace, kind)
         .order_by_asc(package_installation::Column::CreatedAt)
         .order_by_asc(package_installation::Column::Id)
         .all(db)
@@ -172,7 +198,10 @@ pub struct PackageOwnershipWrite {
     pub child_id: String,
 }
 
-async fn lock_parent(db: &sea_orm::DatabaseTransaction, id: &str) -> Result<Option<PackageRecord>> {
+pub(crate) async fn lock_parent(
+    db: &sea_orm::DatabaseTransaction,
+    id: &str,
+) -> Result<Option<PackageRecord>> {
     let row = package_installation::Entity::find_by_id(id)
         .lock_exclusive()
         .one(db)
@@ -484,6 +513,13 @@ pub async fn begin_mutation(
     if parent.state != "installed" || parent.pending_json.is_some() {
         bail!("plugins.interrupted");
     }
+    // Serialize the final idle check with publishing a ready selection.
+    if parent.kind == crate::PackageKind::App
+        && state == "updating"
+        && app_has_active_agents(db, workspace, id).await?
+    {
+        bail!("apps.in_use");
+    }
     let next = revision
         .checked_add(1)
         .context("plugin revision exhausted")?;
@@ -543,6 +579,63 @@ pub async fn finish_mutation(
         .map(crate::package_record::encode_operation_error));
     row.updated_at = Set(chrono::Utc::now().fixed_offset());
     row.update(db).await?;
+    // The same revision lock commits activation (including pending cleanup),
+    // restoration, or a recoverable interruption and its history entry.
+    // Rollback and Continue advance the technical revision. The journal keeps
+    // the attempted upload id even after the old package is republished.
+    if parent.kind == crate::PackageKind::App && parent.revision > 1 {
+        use pioneer_entity::app_release::{Column, Entity};
+        use sea_orm::sea_query::Expr;
+        let plan: serde_json::Value =
+            serde_json::from_str(parent.pending_json.as_deref().unwrap())?;
+        if matches!(plan["kind"].as_str(), Some("update" | "rollback_registry"))
+            && let Some(key) = plan["source_upload_id"].as_str()
+        {
+            let rollback = plan["kind"] == "rollback_registry";
+            let outcome = match (state, rollback) {
+                ("installed", false) if parent.source_upload_id == key => "installed",
+                ("installed", _) => "rolled_back",
+                (_, true) => "recovery_failed",
+                _ => "interrupted",
+            };
+            let diagnostic = match outcome {
+                "installed" => None,
+                "rolled_back" => Some(
+                    plan["update_failure"]
+                        .as_str()
+                        .unwrap_or("apps.activation_failed"),
+                ),
+                _ => error.as_deref(),
+            }
+            .filter(|s| {
+                s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+            });
+            Entity::update_many()
+                .filter(Column::Id.eq(key))
+                .filter(Column::AppId.eq(id))
+                .filter(Column::State.is_in(["updating", "interrupted", "recovery_failed"]))
+                .col_expr(Column::State, Expr::value(outcome))
+                .col_expr(
+                    Column::Diagnostic,
+                    Expr::value(diagnostic.map(str::to_owned)),
+                )
+                .exec(db)
+                .await?;
+        }
+    }
+    if parent.kind == crate::PackageKind::App && parent.revision == 1 {
+        use pioneer_entity::app_release;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
+        app_release::Entity::update_many()
+            .filter(app_release::Column::Id.eq(&parent.source_upload_id))
+            .filter(app_release::Column::AppId.eq(id))
+            .filter(app_release::Column::State.ne("installed"))
+            .col_expr(app_release::Column::State, Expr::value(state.to_owned()))
+            .exec(db)
+            .await?;
+    }
     Ok(parent)
 }
 
@@ -616,6 +709,15 @@ pub async fn interrupt_unfinished(db: &sea_orm::DatabaseTransaction) -> Result<u
         .await?;
     let count = parents.len();
     for parent in parents {
+        if parent.kind == "app" {
+            use pioneer_entity::app_release;
+            app_release::Entity::update_many()
+                .filter(app_release::Column::AppId.eq(&parent.id))
+                .filter(app_release::Column::State.is_in(["installing", "updating"]))
+                .col_expr(app_release::Column::State, Expr::value("interrupted"))
+                .exec(db)
+                .await?;
+        }
         let mut row: package_installation::ActiveModel = parent.into();
         row.state = Set("interrupted".into());
         row.last_error_json = Set(Some(crate::package_record::encode_operation_error(
@@ -1189,8 +1291,22 @@ pub async fn app_runtime_page<C: ConnectionTrait>(
     through: &str,
     limit: u64,
 ) -> Result<Vec<(package_installation::Model, Option<app_installation::Model>)>> {
-    let rows = package_installation::Entity::find()
-        .filter(package_installation::Column::Kind.eq("app"))
+    runtime_page(db, after, through, limit, false).await
+}
+
+pub(crate) async fn runtime_page<C: ConnectionTrait>(
+    db: &C,
+    after: &str,
+    through: &str,
+    limit: u64,
+    dev_only: bool,
+) -> Result<Vec<(package_installation::Model, Option<app_installation::Model>)>> {
+    let mut query =
+        package_installation::Entity::find().filter(package_installation::Column::Kind.eq("app"));
+    if dev_only {
+        query = query.filter(package_installation::Column::SourceUploadId.like("dev:%"));
+    }
+    let rows = query
         .filter(package_installation::Column::Id.gt(after))
         .filter(package_installation::Column::Id.lte(through))
         .order_by_asc(package_installation::Column::Id)

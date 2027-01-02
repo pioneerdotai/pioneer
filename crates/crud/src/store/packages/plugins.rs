@@ -6,6 +6,76 @@ pub use pioneer_crud_packages::package_store::{
 };
 use pioneer_entity::package_component;
 impl CrudStore {
+    pub async fn app_release_page(
+        &self,
+        workspace: &str,
+        app: &str,
+        before: Option<i64>,
+        limit: u64,
+    ) -> Result<Vec<pioneer_entity::app_release::Model>> {
+        self.package_store()
+            .app_release_page(workspace, app, before, limit)
+            .await
+    }
+
+    pub async fn begin_agent_app_update(
+        &self,
+        workspace: &str,
+        id: &str,
+        revision: i64,
+        pending: &str,
+        upload_id: &str,
+        owner: &crate::PackageUploadOwner,
+        now: i64,
+        deferred_grant: Option<(&str, bool)>,
+    ) -> Result<PackageRecord> {
+        anyhow::ensure!(matches!(owner, crate::PackageUploadOwner::Agent { .. }));
+        self.package_store()
+            .begin_owned_package_update(
+                workspace,
+                id,
+                revision,
+                pending,
+                upload_id,
+                owner,
+                now,
+                None,
+                deferred_grant,
+            )
+            .await
+    }
+
+    pub async fn app_release(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<Option<pioneer_entity::app_release::Model>> {
+        self.package_store().app_release(workspace, id).await
+    }
+    pub async fn project_releases(
+        &self,
+        workspace: &str,
+        principal: &str,
+        project: &str,
+        after: Option<&str>,
+    ) -> Result<Vec<(pioneer_entity::app_release::Model, PackageRecord)>> {
+        self.package_store()
+            .project_releases(workspace, principal, project, after)
+            .await
+    }
+    pub async fn reserve_agent_app(
+        &self,
+        parent: &PackageRecord,
+        owner: &crate::PackageUploadOwner,
+        now: i64,
+        metadata: Option<&pioneer_protocol::PluginMetadata>,
+    ) -> Result<()> {
+        anyhow::ensure!(matches!(owner, crate::PackageUploadOwner::Agent { .. }));
+        self.package_store()
+            .reserve_owned_package(parent, owner, now, metadata)
+            .await
+    }
+
     pub(crate) fn package_store(&self) -> PackageStore {
         PackageStore::new(self.connection.clone())
     }
@@ -105,6 +175,18 @@ impl CrudStore {
     ) -> Result<Vec<PackageRecord>> {
         self.package_store()
             .list_package_installations(workspace, kind)
+            .await
+    }
+
+    pub async fn list_package_installations_page(
+        &self,
+        workspace: &str,
+        kind: crate::PackageKind,
+        after: Option<&str>,
+        limit: u64,
+    ) -> Result<Vec<PackageRecord>> {
+        self.package_store()
+            .list_package_installations_page(workspace, kind, after, limit)
             .await
     }
 
@@ -516,6 +598,14 @@ impl CrudStore {
         through: &str,
     ) -> Result<Vec<(String, Option<PackageRecord>)>> {
         self.package_store().app_runtime_page(after, through).await
+    }
+
+    pub async fn dev_app_page(
+        &self,
+        after: &str,
+        through: &str,
+    ) -> Result<Vec<(String, Option<PackageRecord>)>> {
+        self.package_store().dev_app_page(after, through).await
     }
 
     pub async fn app_runtime_frontier(&self) -> Result<Option<String>> {

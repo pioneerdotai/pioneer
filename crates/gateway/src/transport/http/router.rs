@@ -49,6 +49,7 @@ pub(crate) fn gateway_router(state: GatewayHttpState) -> Router {
         .layer(middleware::from_fn(super::header_policy::enforce))
         .merge(
             Router::new()
+                .route("/storage/app-packages/{id}",axum::routing::put(upload_app_package))
                 .route("/apps/host/render", post(crate::host_api::render::request))
                 .layer(middleware::from_fn(super::header_policy::enforce_app)),
         )
@@ -72,6 +73,37 @@ pub(crate) fn gateway_router(state: GatewayHttpState) -> Router {
             state,
             super::apps::route_origin,
         ))
+}
+
+async fn upload_app_package(
+    axum::extract::State(state): axum::extract::State<GatewayHttpState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> Result<axum::Json<serde_json::Value>, axum::http::StatusCode> {
+    use axum::http::{StatusCode, header};
+    if headers.contains_key(header::ORIGIN)
+        || headers.contains_key(header::COOKIE)
+        || headers.get_all(header::AUTHORIZATION).iter().count() != 1
+        || headers.get_all("upload-offset").iter().count() != 1
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let proof = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let offset = headers
+        .get("upload-offset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let received = state
+        .message_processor
+        .receive_app_package_chunk(&id, proof, offset, body)
+        .await?;
+    Ok(axum::Json(serde_json::json!({"received_bytes":received})))
 }
 
 fn operational_router<S>(

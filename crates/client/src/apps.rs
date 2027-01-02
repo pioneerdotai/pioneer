@@ -5,6 +5,28 @@ use pioneer_protocol::PluginsListResponse;
 pub use pioneer_protocol::{APP_VIEW_BOOTSTRAP_PATH, AppContextAttachment, AppContextData};
 
 impl crate::core::ClientCore {
+    /// A request is ephemeral. Never replay an old navigation on reconnect.
+    pub fn dev_open_requests(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(u64, pioneer_protocol::app_development::OpenRequested)>
+    {
+        self.dev_open_requests.subscribe()
+    }
+    pub fn accept_dev_open(
+        &self,
+        generation: u64,
+        target: &pioneer_protocol::app_development::OpenRequested,
+    ) -> bool {
+        let route = self.navigation_snapshot();
+        self.authorization_connection_generation() == generation
+            && self
+                .active_gateway_endpoint()
+                .is_some_and(|ep| ep.kind == crate::gateway::types::GatewayEndpointKind::Local)
+            && route.workspace_id() == Some(target.workspace_id.as_str())
+            && route.active_thread_id() == Some(target.thread_id.as_str())
+            && !target.app_id.is_empty()
+    }
+
     pub fn read_apps(&self, workspace: &str) -> anyhow::Result<PluginsListResponse> {
         let epoch = self.provider_runtime_epoch();
         let bound = self
@@ -60,6 +82,7 @@ use std::{collections::BTreeMap, sync::Arc};
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, serde::Serialize)]
 pub struct AppViewPublication {
+    pub testing: bool,
     pub development: bool,
     pub state: String,
     pub url: Option<pioneer_protocol::AuthSecretString>,
@@ -193,6 +216,7 @@ impl crate::core::ClientCore {
                 app: app.clone(),
                 epoch,
                 publication: AppViewPublication {
+                    testing: false,
                     development: false,
                     state: "loading".into(),
                     url: None,
@@ -813,8 +837,7 @@ fn view_publication(
                 }))
         };
         anyhow::ensure!(
-            !bootstrap.development
-                && bootstrap.dev_url.is_none()
+            bootstrap.dev_url.is_none()
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
@@ -828,7 +851,8 @@ fn view_publication(
         );
         let root = format!("{}/", url.origin().ascii_serialization());
         return Ok(AppViewPublication {
-            development: false,
+            testing: bootstrap.testing,
+            development: bootstrap.development,
             state: "ready".into(),
             url: Some(origin_url.clone()),
             base_url: Some(pioneer_protocol::AuthSecretString::new(root)),
@@ -862,6 +886,7 @@ fn view_publication(
         proxied.expose_url().to_owned()
     };
     Ok(AppViewPublication {
+        testing: bootstrap.testing,
         development: bootstrap.development,
         state: "ready".into(),
         url: Some(pioneer_protocol::AuthSecretString::new(url)),
@@ -923,6 +948,7 @@ mod view_tests {
 
     fn bootstrap() -> pioneer_protocol::AppViewBootstrap {
         pioneer_protocol::AppViewBootstrap {
+            testing: false,
             development: true,
             dev_url: Some("http://localhost:3000".into()),
             origin_url: None,
@@ -935,6 +961,26 @@ mod view_tests {
             execution_id: "dev-execution".into(),
             title: "Example (dev)".into(),
         }
+    }
+
+    #[test]
+    fn guest_dev_uses_the_bound_origin_and_never_an_ambiguous_local_url() {
+        let gateway =
+            crate::gateway::endpoint::GatewayBaseUrl::parse_presentation("https://gateway.example")
+                .unwrap();
+        let mut response = bootstrap();
+        response.origin_url = Some(pioneer_protocol::AuthSecretString::new(format!(
+            "https://app.apps.example{}{}",
+            pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH,
+            "A".repeat(43)
+        )));
+        assert!(view_publication(&gateway, false, Some(false), false, "app", &response).is_err());
+        response.dev_url = None;
+        let p = view_publication(&gateway, false, Some(false), false, "app", &response).unwrap();
+        assert!(p.direct() && p.development);
+        assert!(view_publication(&gateway, false, Some(false), false, "other", &response).is_err());
+        response.origin_url = None;
+        assert!(view_publication(&gateway, false, Some(false), false, "app", &response).is_err());
     }
 
     #[test]
@@ -981,12 +1027,18 @@ mod view_tests {
         let mut response = bootstrap();
         response.development = false;
         response.dev_url = None;
+        response.testing = true;
         for host in ["app.apps.getpioneer.dev", "app.legacy.apps.getpioneer.dev"] {
             response.origin_url = Some(pioneer_protocol::AuthSecretString::new(format!(
                 "https://{host}{}{}",
                 pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH,
                 "A".repeat(43),
             )));
+            assert!(
+                view_publication(&gateway, false, None, true, "app", &response)
+                    .unwrap()
+                    .testing
+            );
             assert!(
                 view_publication(&gateway, false, None, true, "app", &response)
                     .unwrap()
@@ -1326,5 +1378,47 @@ impl crate::core::ClientCore {
         let result = crate::rpc::send_json_rpc_request_typed(&bound, method, params, timeout)?;
         anyhow::ensure!(&self.plugin_command_origin() == origin, "app_catalog_stale");
         Ok(result)
+    }
+}
+
+/// A message carries only a navigation hint. Never accept a bootstrap URL
+/// or an access token from Markdown. The shell obtains a fresh view on click.
+pub fn split_message_action(text: &str) -> (&str, Option<(&str, &str)>) {
+    let trimmed = text.trim_end();
+    let (body, line) = trimmed.rsplit_once('\n').unwrap_or(("", trimmed));
+    let Some((workspace, app)) = line
+        .strip_prefix("[[pioneer-app:")
+        .and_then(|s| s.strip_suffix("]]"))
+        .and_then(|s| s.split_once(':'))
+    else {
+        return (text, None);
+    };
+    let valid = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    if !valid(workspace) || !valid(app) {
+        return (text, None);
+    }
+    (body.trim_end(), Some((workspace, app)))
+}
+
+#[test]
+fn only_standalone_final_app_references_are_actions() {
+    assert_eq!(
+        split_message_action("Ready\n\n[[pioneer-app:w_1:x-y]]\n"),
+        ("Ready", Some(("w_1", "x-y")))
+    );
+    for text in [
+        "[[pioneer-app:w:../x]]",
+        "[[pioneer-app:w:app?token=q]]",
+        "Example [[pioneer-app:w:a]]",
+        "[[pioneer-app:w:a]]\nmore",
+        "[[pioneer-app:w:]]",
+    ] {
+        assert_eq!(split_message_action(text), (text, None));
     }
 }

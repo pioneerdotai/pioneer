@@ -2389,6 +2389,7 @@ impl TurnToolProvider for StaticTurnToolProvider {
     async fn materialize_turn_tools(
         &self,
         _context: TurnToolContext,
+        _: &[pioneer_protocol::TurnSkillBinding],
     ) -> Result<TurnToolMaterialization, String> {
         Ok(TurnToolMaterialization {
             bundles: vec![self.bundle.clone()],

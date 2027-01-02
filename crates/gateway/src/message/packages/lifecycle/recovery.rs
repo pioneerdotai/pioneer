@@ -349,7 +349,7 @@ impl MessageProcessor {
 
 // No guest is running while this snapshot is made. Never follow guest links,
 // hard-link mutable files, or publish a partial copy as a rollback source.
-fn copy_tree(
+pub(in crate::message) fn copy_tree(
     from: &Path,
     to: &Path,
     depth: usize,

@@ -31,11 +31,11 @@ pub struct Kivi {
 }
 
 /// Shared by the manifest parser and the privileged extension installer.
+pub const SUPPORTED_POSTGRES_EXTENSIONS: &[&str] =
+    &["pg_trgm", "vector", "unaccent", "citext", "ltree", "hstore"];
+
 pub fn supported_postgres_extension(name: &str) -> bool {
-    matches!(
-        name,
-        "pg_trgm" | "vector" | "unaccent" | "citext" | "ltree" | "hstore"
-    )
+    SUPPORTED_POSTGRES_EXTENSIONS.contains(&name)
 }
 
 impl Resources {

@@ -5417,6 +5417,53 @@ impl MessageProcessor {
         {
             return Ok(definitions);
         }
+        let apps_selected = params.capabilities.iter().any(|cap| {
+            matches!(&cap.kind, pioneer_protocol::TurnCapabilityKind::Skill { skill_id, pack_id: None }
+                if skill_id.as_str() == super::apps::tools::SKILL_ID)
+        }) && match binding.as_ref() {
+            Some(binding) => super::apps::tools::agent_allowed(binding).await,
+            None => true,
+        };
+        // Apply the same workspace disclosure gate before advertising reads
+        // and when executing them, including resumed collaborative turns.
+        let mut apps_manage = false;
+        let mut dev_local = false;
+        let apps_selected = if apps_selected {
+            let (workspace, principal) = match authority {
+                TurnExecutionAuthority::Fresh(admission) => (
+                    admission.workspace_id(),
+                    admission.initiating_principal(&self.crud_store).await?,
+                ),
+                TurnExecutionAuthority::Durable {
+                    context,
+                    revalidation,
+                } => (
+                    context.workspace_id(),
+                    revalidation.initiating_principal(&self.crud_store).await?,
+                ),
+            };
+            dev_local = principal.kind == pioneer_protocol::PrincipalKind::Superuser
+                && permission.mode == pioneer_protocol::TurnPermissionMode::FullAccess
+                && ["read_file", "apply_patch", "exec_command"]
+                    .iter()
+                    .all(|op| {
+                        pioneer_tools::policy_denies_tool_name(&permission.effective_policy, op)
+                            .is_none()
+                    });
+            apps_manage = self
+                .admit_app_management(&principal, workspace)
+                .await
+                .is_ok()
+                && match binding.as_ref() {
+                    Some(binding) => super::apps::tools::agent_can_install(binding).await,
+                    None => true,
+                };
+            self.admit_package_discovery(&principal, workspace)
+                .await
+                .is_ok()
+        } else {
+            false
+        };
         let mut actions = std::collections::HashMap::new();
         for (family, spec) in [
             NativeToolFamily::Tasks,
@@ -5424,16 +5471,32 @@ impl MessageProcessor {
             NativeToolFamily::Workflows,
         ]
         .into_iter()
+        .chain(apps_selected.then_some(NativeToolFamily::Apps))
         .flat_map(|family| {
             family
                 .definitions()
                 .into_iter()
                 .map(move |spec| (family, spec))
         }) {
+            if (spec.spec.name.starts_with("apps_dev_")
+                || spec.spec.name.starts_with("apps_env_")
+                || spec.spec.name.starts_with("apps_test_"))
+                && !(dev_local && apps_manage)
+            {
+                continue;
+            }
+            if !apps_manage
+                && matches!(
+                    spec.spec.name.as_str(),
+                    "apps_install" | "apps_update" | "apps_update_resume" | "apps_start"
+                )
+            {
+                continue;
+            }
             let thread_reader = family.is_thread_reader(&spec.spec.name);
             if (matches!(
                 family,
-                NativeToolFamily::Threads | NativeToolFamily::Workflows
+                NativeToolFamily::Threads | NativeToolFamily::Workflows | NativeToolFamily::Apps
             ) || family.is_launch_catalog(&spec.spec.name))
                 && pioneer_tools::policy_denies_tool_name(
                     &permission.effective_policy,
@@ -5465,7 +5528,7 @@ impl MessageProcessor {
                 continue;
             }
             if let Some(binding) = binding.as_ref() {
-                let visible = if thread_reader {
+                let visible = if thread_reader || family == NativeToolFamily::Apps {
                     true
                 } else if family.is_launch_catalog(&spec.spec.name)
                     || spec.spec.name == "threads_turn_start"
@@ -5510,6 +5573,17 @@ impl MessageProcessor {
         committed_agent: bool,
     ) -> anyhow::Result<()> {
         use crate::turn_mcp::native_tools::NativeToolFamily;
+        if plan.mcp_projection.as_ref().is_some_and(|projection| {
+            projection
+                .tools
+                .iter()
+                .any(|tool| tool.server_installation_id == NativeToolFamily::Apps.server_id())
+        }) {
+            anyhow::ensure!(
+                super::apps::tools::selected(&plan.skill_bindings),
+                "Apps requires the explicitly selected system skill"
+            );
+        }
         // Reconcile the preliminary catalog against the exact admitted identity
         // before freezing it. Registration does not widen Agent capabilities.
         if let Some(projection) = plan.mcp_projection.as_mut()

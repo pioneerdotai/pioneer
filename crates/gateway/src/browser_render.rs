@@ -1,7 +1,7 @@
 //! Shared browser process and CDP session ownership.
+use crate::owned_process::owned_process;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
-use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -18,18 +18,6 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use tokio_util::sync::CancellationToken;
-
-fn owned_process(command: Command) -> CommandWrap {
-    // The same process ownership primitives as Pioneer CLI runtimes: a new
-    // Unix group or Windows Job Object, never an existing skill browser/process.
-    let mut wrapped = CommandWrap::from(command);
-    wrapped.wrap(KillOnDrop);
-    #[cfg(unix)]
-    wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
-    #[cfg(windows)]
-    wrapped.wrap(process_wrap::tokio::JobObject);
-    wrapped
-}
 
 static INSTALL: Mutex<()> = Mutex::const_new(());
 const MAX_DIAGNOSTICS: usize = 16_384;

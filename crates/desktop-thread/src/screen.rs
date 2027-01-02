@@ -41,6 +41,10 @@ pub(crate) enum ThreadScreenEvent {
         child_thread_id: String,
         title: String,
     },
+    OpenApp {
+        workspace_id: String,
+        app_id: String,
+    },
     OpenMcpServer(String),
 }
 

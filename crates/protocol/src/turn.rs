@@ -4696,6 +4696,28 @@ pub const CUA_TOOL_NAMES: &[&str] = &[
 impl ToolOutputPolicySnapshot {
     pub fn for_tool_name(tool_name: &str) -> Self {
         match tool_name {
+            name if name.starts_with("apps_project")
+                || name.starts_with("apps_dev_")
+                || name.starts_with("apps_env_")
+                || name.starts_with("apps_test_")
+                || name.starts_with("apps_package_")
+                || matches!(
+                    name,
+                    "apps_preview"
+                        | "apps_install"
+                        | "apps_start"
+                        | "apps_open"
+                        | "apps_update"
+                        | "apps_updates_list"
+                        | "apps_update_get"
+                        | "apps_update_resume"
+                        | "apps_update_cancel"
+                        | "apps_releases_list"
+                        | "apps_release_get"
+                ) =>
+            {
+                model_only_metadata_policy_snapshot()
+            }
             "exec_command" | "write_stdin" => shell_output_policy_snapshot(),
             "web_fetch" => web_fetch_output_policy_snapshot(),
             "web_search" => web_search_output_policy_snapshot(),
@@ -4712,6 +4734,28 @@ impl ToolOutputPolicySnapshot {
 
     pub fn for_external_runtime_tool_name(tool_name: &str) -> Self {
         match tool_name {
+            name if name.starts_with("apps_project")
+                || name.starts_with("apps_dev_")
+                || name.starts_with("apps_env_")
+                || name.starts_with("apps_test_")
+                || name.starts_with("apps_package_")
+                || matches!(
+                    name,
+                    "apps_preview"
+                        | "apps_install"
+                        | "apps_start"
+                        | "apps_open"
+                        | "apps_update"
+                        | "apps_updates_list"
+                        | "apps_update_get"
+                        | "apps_update_resume"
+                        | "apps_update_cancel"
+                        | "apps_releases_list"
+                        | "apps_release_get"
+                ) =>
+            {
+                model_only_metadata_policy_snapshot()
+            }
             "exec_command" | "write_stdin" => shell_output_policy_snapshot(),
             "web_fetch" => web_fetch_output_policy_snapshot(),
             "web_search" => web_search_output_policy_snapshot(),

@@ -474,6 +474,11 @@ impl MemberService {
                     now,
                 )
                 .await?;
+            pioneer_crud::app_projects::detach_removed_owner(
+                &transaction,
+                params.principal_id.as_str(),
+            )
+            .await?;
             target.status = PrincipalStatus::Removed;
             target.removed_at = Some(now);
             Ok::<_, MemberServiceError>(MemberRemovalCommitted {
@@ -496,6 +501,7 @@ impl MemberService {
                     .await
                     .context("failed to commit Member removal transaction")
                     .map_err(MemberServiceError::Unavailable)?;
+                database.work_signal("apps.lifecycle").notify();
                 database.work_signal("tasks.push").notify();
                 Ok(committed)
             }

@@ -25,6 +25,44 @@ struct VerifiedCheckpoint {
 }
 
 impl Manager {
+    /// Copy a stopped installation into an unleased, independent tenant.
+    /// Never overwrite the source's existing recovery checkpoint.
+    pub async fn clone_for_test(
+        &self,
+        source: &Installation,
+        target: &Installation,
+        request: &Resources,
+    ) -> Result<()> {
+        self.ensure_open()?;
+        ensure!(
+            source.key() != target.key() && self.inventory(target).await?.is_none(),
+            "invalid clone target"
+        );
+        let before = self.inventory(source).await?.unwrap_or_default();
+        before.require(request)?;
+        if !before.postgres && !before.kividb {
+            return Ok(());
+        }
+        let dir = self.dir(target);
+        before.save(&dir).await?;
+        if before.postgres {
+            let pg = self.pg()?;
+            pg.provision(target.key(), &[]).await?;
+            pg.clone_for_test(source.key(), target.key()).await?;
+        }
+        if before.kividb {
+            ensure!(
+                self.kivi.has_storage().await?,
+                "apps.kividb_storage_missing"
+            );
+            let tmp = tempfile::NamedTempFile::new_in(&dir)?.into_temp_path();
+            let digest = self.kivi.checkpoint(source.key(), &tmp).await?;
+            let queue = VerifiedSnapshot::open(source.key(), &tmp, &digest).await?;
+            self.kivi.restore(queue.for_test(target.key())?).await?;
+        }
+        Ok(())
+    }
+
     pub async fn checkpoint(
         &self,
         app: &Installation,

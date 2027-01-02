@@ -84,7 +84,37 @@ impl RowPresentation {
             );
         }
         let text = Self::timeline_entry_text(item_view);
+        let (text, action) = if !content.task_timeline
+            && item_view.status
+                == pioneer_client::conversation::reducer::TimelineEntryStatus::Completed
+        {
+            pioneer_client::apps::split_message_action(text)
+        } else {
+            (text, None)
+        };
         let markdown = content.markdown_presentation.as_ref();
+        let open = action
+            .filter(|(workspace, _)| self.workspace_id.as_deref() == Some(*workspace))
+            .map(|(workspace, app)| {
+                let workspace = workspace.to_owned();
+                let app = app.to_owned();
+                let button = crate::buttons::message_action_button(SharedString::from(format!(
+                    "open-app-{}",
+                    item_view.id
+                )))
+                .label(t!("apps.open_view").to_string())
+                .on_click(self.actions.listener(move |view, _, _, cx| {
+                    if view.thread_workspace_id(&view.thread_id).as_ref() == Some(&workspace) {
+                        cx.emit(crate::screen::ThreadScreenEvent::OpenApp {
+                            workspace_id: workspace.clone(),
+                            app_id: app.clone(),
+                        });
+                    }
+                }));
+                super::super::message_actions::footer(
+                    super::super::message_actions::row().child(button),
+                )
+            });
 
         let timestamp_text = item_view
             .started_at_unix_ms
@@ -238,7 +268,9 @@ impl RowPresentation {
                     body.overflow_hidden()
                         .when(media_count > 0, |this| this.child(media))
                         .children(text_body),
-                ),
+                )
+                .gap_4()
+                .children(open),
         )
         .into_any_element()
     }

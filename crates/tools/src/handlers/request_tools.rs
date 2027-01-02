@@ -303,6 +303,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apps_only_exposes_registered_and_permitted_operations() {
+        let request = serde_json::json!({"domains":["apps"], "reason":"Inspect installed Apps"});
+        let visible = visibility(&["request_tools"]);
+        let ordinary = RequestToolsHandler::new(visible.clone(), Vec::<String>::new());
+        let missing = ordinary.resolve(&request).await.unwrap();
+        assert!(missing.added.is_empty());
+        assert_eq!(missing.unknown_or_unavailable[0].domain, "apps");
+        let selected = RequestToolsHandler::new(
+            visible,
+            crate::APPS_DOMAIN_TOOL_NAMES.iter().map(|n| n.to_string()),
+        )
+        .with_blocked_tool_names([("apps_get".into(), "blocked_by_host_policy".into())]);
+        let result = selected.resolve(&request).await.unwrap();
+        assert_eq!(
+            result.added["apps"],
+            crate::APPS_DOMAIN_TOOL_NAMES
+                .iter()
+                .copied()
+                .filter(|n| *n != "apps_get")
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(result.blocked[0].tools, ["apps_get"]);
+    }
+
+    #[tokio::test]
     async fn request_tools_result_reports_computer_use_only_when_registered() {
         let visibility = visibility(&["request_tools"]);
         let available_handler = RequestToolsHandler::new(

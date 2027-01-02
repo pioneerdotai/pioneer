@@ -15,8 +15,7 @@ impl MessageProcessor {
     ) -> Result<pioneer_crud::PackageRecord> {
         anyhow::ensure!(!scope.cancel.is_cancelled(), "host.revoked");
         let parent = self
-            .crud_store
-            .find_package_installation(&scope.app_id)
+            .app_execution_parent(&scope.app_id, None)
             .await?
             .context("host.revoked")?;
         anyhow::ensure!(
@@ -38,8 +37,14 @@ impl MessageProcessor {
         );
         if super::dev::is_dev(&parent) {
             anyhow::ensure!(
-                scope.execution_id == parent.id
-                    && parent.pending_json.is_none()
+                (if super::dev::read_source(&parent)?.managed() {
+                    scope.execution_id != parent.id
+                        && scope
+                            .test_installation
+                            .load(std::sync::atomic::Ordering::Acquire)
+                } else {
+                    scope.execution_id == parent.id
+                }) && parent.pending_json.is_none()
                     && !scope.cancel.is_cancelled(),
                 "host.revoked"
             );

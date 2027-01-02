@@ -768,3 +768,86 @@ async fn pioneer_root_checks_upgrade_and_rollback_preserve_input_priority() -> R
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn app_project_schema_upgrades_and_rolls_back_without_rewriting_workspaces() -> Result<()> {
+    with_empty_database(async |fixture|{
+        let db=fixture.connection();
+        let before=Migrator::migrations().iter().position(|m|m.name()=="m20261231_000033_app_projects").context("app project migration")?;
+        Migrator::up(db,Some(u32::try_from(before)?)).await?;
+        db.execute_unprepared("INSERT INTO workspace(id,name,is_active,is_current) VALUES ('app-project-fixture','Before',TRUE,FALSE)").await?;
+        let tables="SELECT count(*) AS value FROM information_schema.tables WHERE table_schema='public' AND (table_name='app_project' OR table_name LIKE 'app_project_%')";
+        for _ in 0..2 {
+            assert_eq!(scalar::<i64>(db,tables,[]).await?,0);
+            Migrator::up(db,Some(1)).await?;
+            assert_eq!(scalar::<i64>(db,tables,[]).await?,3);
+            let binary="SELECT count(*) AS value FROM information_schema.columns WHERE table_schema='public' AND table_name LIKE 'app_project%' AND data_type='bytea'";
+            assert_eq!(scalar::<i64>(db,binary,[]).await?,0);
+            Migrator::down(db,Some(1)).await?;
+            assert_eq!(scalar::<String>(db,"SELECT name AS value FROM workspace WHERE id='app-project-fixture'",[]).await?,"Before");
+        }
+        Migrator::up(db,None).await?;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn app_delivery_preserves_client_ownership_across_schema_changes() -> Result<()> {
+    with_empty_database(async |fixture|{
+        let db=fixture.connection();
+        let before=Migrator::migrations().iter().position(|m|m.name()=="m20261231_000034_app_package_delivery").context("app package delivery migration")?;
+        Migrator::up(db,Some(u32::try_from(before)?)).await?;
+        db.execute_unprepared("INSERT INTO skill_upload_session(upload_id,workspace_id,connection_id,status,file_name,archive_format,compressed_size_bytes,sha256,payload_path,created_at_unix,expires_at_unix,purpose) VALUES ('client','w',7,'receiving','a','tar_gz',1,'sha','path',1,2,'app')").await?;
+        for _ in 0..2 {
+            Migrator::up(db,Some(1)).await?;
+            assert!(db.execute_unprepared("UPDATE skill_upload_session SET agent_principal_id='actor' WHERE upload_id='client'").await.is_err());
+            db.execute_unprepared("INSERT INTO skill_upload_session(upload_id,workspace_id,agent_principal_id,agent_request_hash,status,file_name,archive_format,compressed_size_bytes,sha256,payload_path,created_at_unix,expires_at_unix,purpose) VALUES ('agent','w','actor','request','receiving','a','tar_gz',1,'sha','path',1,2,'app')").await?;
+            assert!(db.execute_unprepared("UPDATE skill_upload_session SET purpose='skill' WHERE upload_id='agent'").await.is_err());
+            assert!(db.execute_unprepared("UPDATE skill_upload_session SET source_project_id='project' WHERE upload_id='agent'").await.is_err());
+            Migrator::down(db,Some(1)).await?;
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM skill_upload_session",[]).await?,1);
+            assert_eq!(scalar::<i64>(db,"SELECT connection_id AS value FROM skill_upload_session WHERE upload_id='client'",[]).await?,7);
+        }
+        Migrator::up(db,None).await?;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn app_release_receipts_do_not_depend_on_temporary_uploads() -> Result<()> {
+    with_empty_database(async |fixture|{
+        let db=fixture.connection();
+        let before=Migrator::migrations().iter().position(|m|m.name()=="m20261231_000035_app_release").context("app release migration")?;
+        Migrator::up(db,Some(u32::try_from(before)?)).await?;
+        for _ in 0..2 {
+            Migrator::up(db,Some(1)).await?;
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM app_release",[]).await?,0);
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_constraint WHERE conrelid='app_release'::regclass AND contype='f' AND confrelid='package_installation'::regclass AND confdeltype='c'",[]).await?,1);
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_constraint WHERE conrelid='app_release'::regclass AND confrelid='skill_upload_session'::regclass",[]).await?,0);
+            Migrator::up(db,Some(1)).await?;
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_indexes WHERE tablename='app_release' AND indexname='app_release_revision'",[]).await?,1);
+            Migrator::down(db,Some(2)).await?;
+        }
+        Migrator::up(db,None).await?;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn app_update_queue_keeps_only_metadata_and_survives_app_removal() -> Result<()> {
+    with_empty_database(async |fixture|{
+        let db=fixture.connection();
+        let before=Migrator::migrations().iter().position(|m|m.name()=="m20261231_000037_app_update").context("app update migration")?;
+        Migrator::up(db,Some(u32::try_from(before)?)).await?;
+        for _ in 0..2 {
+            Migrator::up(db,Some(1)).await?;
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM information_schema.columns WHERE table_name='app_update' AND data_type='bytea'",[]).await?,0);
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_constraint WHERE conrelid='app_update'::regclass AND contype='f'",[]).await?,1);
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_constraint WHERE conrelid='app_update'::regclass AND confrelid='workspace'::regclass AND confdeltype='c'",[]).await?,1);
+            assert_eq!(scalar::<i64>(db,"SELECT count(*) AS value FROM pg_indexes WHERE tablename='app_update' AND indexname IN ('app_update_fifo','app_update_due','app_update_owner','app_update_app_owner')",[]).await?,4);
+            Migrator::down(db,Some(1)).await?;
+        }
+        Migrator::up(db,None).await?;
+        Ok(())
+    }).await
+}

@@ -62,3 +62,19 @@ async fn unrelated_purge_and_usage_leave_idle_services_alone() -> Result<()> {
     assert!(!manager.dir(&app).try_exists()?);
     Ok(())
 }
+
+#[tokio::test]
+async fn discovery_never_provisions_an_idle_or_stopped_manager() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let manager = manager(dir.path());
+    assert!(!manager.postgres_configured());
+    assert!(manager.postgres_extensions().await.is_err());
+    // Test binaries can have a packaged companion or no companion at all.
+    assert!(!matches!(manager.kividb_running().await, Ok(true)));
+    assert!(std::fs::read_dir(dir.path())?.next().is_none());
+    manager.stop().await;
+    assert!(manager.kividb_running().await.is_err());
+    assert!(manager.postgres_extensions().await.is_err());
+    assert!(std::fs::read_dir(dir.path())?.next().is_none());
+    Ok(())
+}

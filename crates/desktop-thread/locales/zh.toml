@@ -327,6 +327,7 @@
 "timeline.system.turn_cancelled" = "轮次已取消"
 "timeline.system.turn_failed" = "轮次失败"
 "timeline.system.warning" = "警告"
+"apps.open_view" = "打开应用"
 "timeline.workflow.answer_to" = "回复 %{title} · 仅发送到工作流"
 "timeline.workflow.quote_from" = "向智能体引用 %{title}"
 "timeline.workflow.quote" = "引用给智能体"

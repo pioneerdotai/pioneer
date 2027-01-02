@@ -2,7 +2,7 @@ mod access_invalidation;
 pub(crate) mod agent_action_tools;
 mod agent_route_handlers;
 mod agent_runtime;
-mod apps;
+pub(crate) mod apps;
 mod ask;
 pub(crate) mod linked_catalog;
 mod linked_composer;
@@ -836,6 +836,7 @@ pub struct MessageProcessor {
     #[cfg(test)]
     cli_mcp_readiness_overrides: [Option<pioneer_protocol::CliMcpAdapterReadiness>; 4],
     skill_upload_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    app_upload_grants: Arc<Mutex<HashMap<String, apps::tools::UploadGrant>>>,
     skill_upload_owners: Arc<Mutex<HashMap<String, package_delivery::upload::SkillUploadOwner>>>,
     app_upload_preview_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) task_agent_executor: Arc<task_agent_executor::TaskAgentExecutor>,
@@ -1549,6 +1550,7 @@ impl MessageProcessor {
             #[cfg(test)]
             cli_mcp_readiness_overrides: [None, None, None, None],
             skill_upload_locks: Arc::new(Mutex::new(HashMap::new())),
+            app_upload_grants: Default::default(),
             skill_upload_owners: Arc::new(Mutex::new(HashMap::new())),
             app_upload_preview_slots: Arc::new(tokio::sync::Semaphore::new(
                 APP_UPLOAD_PREVIEW_SLOTS,
@@ -3356,6 +3358,7 @@ impl MessageProcessor {
             drop(owner);
             let _isolated_workers = IsolatedWorkerGuard(vec![
                 tokio::spawn(workflows.run()),
+                tokio::spawn(Self::run_app_updates(processor.clone())),
                 tokio::spawn(Self::run_turn_execution_owner_heartbeat_worker(
                     processor.clone(),
                 )),
@@ -5191,6 +5194,11 @@ impl MessageProcessor {
     pub(crate) async fn acquire_skill_upload_lock(&self, upload_id: &str) -> OwnedMutexGuard<()> {
         let lock = {
             let mut guard = self.skill_upload_locks.lock().await;
+            // Waiters and owned guards hold their own strong references.
+            // A lookup for an unknown package must not grow this map forever.
+            if guard.len() >= 1024 {
+                guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
             guard
                 .entry(upload_id.to_owned())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -6198,6 +6206,7 @@ impl MessageProcessor {
             #[cfg(test)]
             cli_mcp_readiness_overrides: [None, None, None, None],
             skill_upload_locks: Arc::new(Mutex::new(HashMap::new())),
+            app_upload_grants: Default::default(),
             skill_upload_owners: Arc::new(Mutex::new(HashMap::new())),
             app_upload_preview_slots: Arc::new(tokio::sync::Semaphore::new(
                 APP_UPLOAD_PREVIEW_SLOTS,

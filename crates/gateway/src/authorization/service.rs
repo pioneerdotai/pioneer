@@ -1231,7 +1231,7 @@ mod tests {
         );
     }
 
-    const MEMBER_DENIED_ACTIONS: [ResourceAction; 22] = [
+    const MEMBER_DENIED_ACTIONS: [ResourceAction; 23] = [
         ResourceAction::GatewayManage,
         ResourceAction::WorkspaceCreate,
         ResourceAction::WorkspaceManage,
@@ -1247,6 +1247,7 @@ mod tests {
         ResourceAction::McpReadOperator,
         ResourceAction::McpManage,
         ResourceAction::SkillManage,
+        ResourceAction::AppInstall,
         ResourceAction::CliRuntimeReadOperator,
         ResourceAction::CliRuntimeManage,
         ResourceAction::WorkspaceMemberRemove,

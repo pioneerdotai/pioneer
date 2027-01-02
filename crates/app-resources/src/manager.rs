@@ -14,6 +14,21 @@ pub struct Manager {
 }
 
 impl Manager {
+    /// Configuration only. Discovering Apps must not provision a tenant.
+    pub fn postgres_configured(&self) -> bool {
+        self.postgres.is_some()
+    }
+
+    pub async fn postgres_extensions(&self) -> Result<Vec<String>> {
+        self.ensure_open()?;
+        self.pg()?.available_extensions().await
+    }
+
+    pub async fn kividb_running(&self) -> Result<bool> {
+        self.ensure_open()?;
+        self.kivi.probe().await
+    }
+
     pub fn new(
         home: PathBuf,
         postgres: Option<AppDatabases>,

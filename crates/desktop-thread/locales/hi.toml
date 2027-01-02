@@ -327,6 +327,7 @@
 "timeline.system.turn_cancelled" = "टर्न रद्द किया गया"
 "timeline.system.turn_failed" = "टर्न विफल हुआ"
 "timeline.system.warning" = "चेतावनी"
+"apps.open_view" = "ऐप खोलें"
 "timeline.workflow.answer_to" = "%{title} का जवाब · केवल वर्कफ़्लो के लिए"
 "timeline.workflow.quote_from" = "एजेंट के लिए %{title} का उद्धरण"
 "timeline.workflow.quote" = "एजेंट के लिए उद्धृत करें"

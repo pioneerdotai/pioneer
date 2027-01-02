@@ -35,6 +35,8 @@ pub struct Model {
     #[sea_orm(has_one)]
     pub app_installation: HasOne<super::app_installation::Entity>,
     #[sea_orm(has_many)]
+    pub app_releases: HasMany<super::app_release::Entity>,
+    #[sea_orm(has_many)]
     pub package_components: HasMany<super::package_component::Entity>,
     #[sea_orm(has_many)]
     pub plugin_default_prompts: HasMany<super::plugin_default_prompt::Entity>,

@@ -36,8 +36,7 @@ impl MessageProcessor {
         self.admit_plugin_image(context, &scope.workspace_id)
             .await?;
         let parent = self
-            .crud_store
-            .find_package_installation(&scope.app_id)
+            .app_execution_parent(&scope.app_id, Some(context.principal()))
             .await?
             .context("apps.unavailable")?;
         anyhow::ensure!(
@@ -58,7 +57,7 @@ impl MessageProcessor {
                 upstream.address,
                 upstream.credential,
                 upstream.cancellation,
-                Some(upstream.origin),
+                (!super::dev::read_source(&parent)?.managed()).then_some(upstream.origin),
             ));
         }
         let status = self.app_runtime.status(&scope.app_id).await;
@@ -92,8 +91,7 @@ impl MessageProcessor {
                 "apps.invalid_request"
             );
             let find_parent = || async {
-                self.crud_store
-                    .find_package_installation(&params.app_id)
+                self.app_execution_parent(&params.app_id, Some(context.principal()))
                     .await?
                     .filter(|parent| {
                         parent.kind == pioneer_protocol::PackageKind::App
@@ -104,7 +102,9 @@ impl MessageProcessor {
                     .context("apps.unavailable")
             };
             let parent = find_parent().await?;
+            let testing = super::testing::is_test(&parent);
             let development = super::dev::is_dev(&parent);
+            let managed = development && super::dev::read_source(&parent)?.managed();
             let lock = if development {
                 self.app_install_lock(
                     &parent.workspace_id,
@@ -145,7 +145,9 @@ impl MessageProcessor {
             let service = self.view_grant_service().context("apps.view_unavailable")?;
             let principal = context.principal();
             let connection = context.connection_id();
-            let hold = if development {
+            let hold = if managed {
+                Some(std::sync::Arc::new(super::idle::AppActivity::default()).hold())
+            } else if development {
                 None
             } else {
                 // A stopped execution still owns the barrier until the lifecycle
@@ -179,6 +181,7 @@ impl MessageProcessor {
             };
             let execution_id = status.execution_id.filter(|_| status.state == "ready");
             let attempt = match (development, execution_id.as_deref()) {
+                (true, Some(_)) if managed => Some(self.dev_upstream(&parent).await?.cancellation),
                 (false, Some(id)) => self
                     .app_runtime
                     .upstream(&params.app_id, Some(id))
@@ -217,12 +220,12 @@ impl MessageProcessor {
                 .collect();
             let mut grant =
                 AppTrace::linked("gateway.open_view_grant", &trace.correlation(), &links);
-            let dev_url = if development {
+            let dev_url = if development && !managed {
                 Some(super::dev::view_url(&parent)?)
             } else {
                 None
             };
-            let origin = if development {
+            let origin = if development && !managed {
                 None
             } else if params.relay_origin == Some(true) {
                 self.relay_app_view_base_url()
@@ -233,6 +236,7 @@ impl MessageProcessor {
                     .local_origin
                     .and_then(|local| service.app_origins.origin(&parent.id, local))
             };
+            anyhow::ensure!(!managed || origin.is_some(), "apps.view_unavailable");
             let browser = origin.as_ref().map(|origin| AppBrowserView {
                 origin: origin.clone(),
                 entry_path: ui.path.clone(),
@@ -248,7 +252,7 @@ impl MessageProcessor {
                     execution_id: execution_id.clone(),
                 }),
             };
-            let issued = if development {
+            let issued = if development && !managed {
                 service.mint(scope)
             } else {
                 let issued = service.mint_app(
@@ -279,6 +283,7 @@ impl MessageProcessor {
             };
             grant.finish(Outcome::Confirmed);
             Ok(pioneer_protocol::AppViewBootstrap {
+                testing,
                 development,
                 dev_url,
                 origin_url,
@@ -288,7 +293,14 @@ impl MessageProcessor {
                 )),
                 expires_at: issued.expires_at_unix,
                 execution_id,
-                title: manifest.presentation("", &Default::default()).name,
+                title: {
+                    let title = manifest.presentation("", &Default::default()).name;
+                    if testing {
+                        format!("[Test] {title}")
+                    } else {
+                        title
+                    }
+                },
             })
         }
         .await;
@@ -355,32 +367,45 @@ impl MessageProcessor {
 }
 
 impl MessageProcessor {
+    pub(super) async fn app_runtime_info_for(
+        &self,
+        workspace_id: &str,
+        app_id: &str,
+        include_logs: bool,
+    ) -> Result<pioneer_protocol::AppRuntimeInfo> {
+        let parent = self
+            .crud_store
+            .find_package_installation(app_id)
+            .await?
+            .filter(|p| {
+                p.workspace_id == workspace_id && p.kind == pioneer_protocol::PackageKind::App
+            })
+            .context("apps.not_found")?;
+        let status = self.app_view_status(&parent.id).await;
+        let logs = if include_logs {
+            self.app_runtime.logs(&parent.id).await
+        } else {
+            Vec::new()
+        };
+        Ok(pioneer_protocol::AppRuntimeInfo {
+            state: status.state,
+            execution_id: status.execution_id,
+            diagnostic: status.failure,
+            logs,
+        })
+    }
+
     pub(super) async fn app_runtime_info(&self, context: &RequestContext, request: JsonRpcRequest) {
         let id = request.id;
         let result: Result<pioneer_protocol::AppRuntimeInfo> = async {
             let params: pioneer_protocol::AppViewParams =
                 serde_json::from_value(request.params.context("apps.invalid_request")?)?;
-            let parent = self
-                .crud_store
-                .find_package_installation(&params.app_id)
-                .await?
-                .filter(|p| {
-                    p.workspace_id == params.workspace_id
-                        && p.kind == pioneer_protocol::PackageKind::App
-                })
-                .context("apps.not_found")?;
-            let status = self.app_view_status(&parent.id).await;
-            let logs = if context.principal().kind == pioneer_protocol::PrincipalKind::Superuser {
-                self.app_runtime.logs(&parent.id).await
-            } else {
-                Vec::new()
-            };
-            Ok(pioneer_protocol::AppRuntimeInfo {
-                state: status.state,
-                execution_id: status.execution_id,
-                diagnostic: status.failure,
-                logs,
-            })
+            self.app_runtime_info_for(
+                &params.workspace_id,
+                &params.app_id,
+                context.principal().kind == pioneer_protocol::PrincipalKind::Superuser,
+            )
+            .await
         }
         .await;
         match result {
@@ -449,8 +474,7 @@ impl MessageProcessor {
                 .await
                 .map_err(|_| anyhow::anyhow!("apps.invalid_view"))?;
             let parent = self
-                .crud_store
-                .find_package_installation(&app.app_id)
+                .app_execution_parent(&app.app_id, Some(context.principal()))
                 .await?
                 .context("apps.unavailable")?;
             anyhow::ensure!(

@@ -1,6 +1,7 @@
 pub use crate::store::packages::plugins::{
     PackageNativeWrite, PackageOwnershipWrite, PluginNativeWrite, PluginOwnershipWrite,
 };
+pub use pioneer_crud_packages::app_projects;
 pub use pioneer_crud_packages::plugins::REGISTRY_RETIRED_COMPONENT;
 
 pub use pioneer_crud_packages::agent_skill::{
@@ -14,7 +15,7 @@ pub use pioneer_crud_packages::skill_reconciliation::{
     SkillReconciliationError, SkillReconciliationFailure, SkillReconciliationSnapshot,
 };
 pub use pioneer_crud_packages::skill_records::{
-    SkillInstallationPatch, SkillInstallationRecord, SkillUploadSessionRecord,
+    PackageUploadOwner, SkillInstallationPatch, SkillInstallationRecord, SkillUploadSessionRecord,
     WorkspaceSkillPolicyRecord,
 };
 pub use pioneer_crud_packages::turn_mcp_binding::TurnMcpBindingRecord;

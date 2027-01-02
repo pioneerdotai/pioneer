@@ -552,6 +552,7 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
     let operation = match invocation.tool_name.as_str() {
         "request_tools" => Some("request tools"),
         "read_skill" => Some("read skill"),
+        tool_name if crate::APPS_DOMAIN_TOOL_NAMES.contains(&tool_name) => Some(tool_name),
         tool_name if MEMORY_DOMAIN_TOOL_NAMES.contains(&tool_name) => Some("memory bookkeeping"),
         "secrets_list" | "secrets_request" => Some("manage saved secret names"),
         tool_name if ARTIFACT_DOMAIN_TOOL_NAMES.contains(&tool_name) => {
@@ -585,7 +586,14 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
                 .insert("include_hidden".to_owned(), include_hidden.to_string());
         }
     }
-    if MEMORY_DOMAIN_TOOL_NAMES.contains(&tool_name) {
+    if crate::APPS_DOMAIN_TOOL_NAMES.contains(&tool_name) {
+        scope.entries.insert("domain".into(), "apps".into());
+        if crate::apps_mutation(tool_name)
+            && let ToolPayload::Function { arguments } = &invocation.payload
+        {
+            bind_json_payload(&mut scope, arguments);
+        }
+    } else if MEMORY_DOMAIN_TOOL_NAMES.contains(&tool_name) {
         scope
             .entries
             .insert("domain".to_owned(), "memory".to_owned());
@@ -600,7 +608,33 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
     }
 
     Some(PermissionIntent {
-        action: PermissionActionKind::Internal,
+        action: match tool_name {
+            "apps_install"
+            | "apps_update"
+            | "apps_update_resume"
+            | "apps_dev_add"
+            | "apps_dev_start"
+            | "apps_dev_restart"
+            | "apps_dev_stop"
+            | "apps_dev_remove"
+            | "apps_env_create"
+            | "apps_env_start"
+            | "apps_env_stop"
+            | "apps_env_restart"
+            | "apps_env_remove"
+            | "apps_env_exec"
+            | "apps_env_process_input"
+            | "apps_env_process_stop"
+            | "apps_test_create"
+            | "apps_test_update"
+            | "apps_test_reset"
+            | "apps_test_remove"
+            | "apps_test_restart"
+            | "apps_test_component"
+            | "apps_test_request" => PermissionActionKind::FileWrite,
+            "apps_start" | "apps_dev_open" | "apps_test_open" => PermissionActionKind::ShellCommand,
+            _ => PermissionActionKind::Internal,
+        },
         scope,
         summary: Some(operation.to_owned()),
     })
@@ -1848,6 +1882,37 @@ impl ToolPermissionEvaluator for ProfileToolPermissionEvaluator {
         }
         let policy = &context.permission_profile.effective_policy;
         let mut behavior = behavior_for_action(policy, intent.action);
+        if matches!(
+            invocation.tool_name.as_str(),
+            "apps_install"
+                | "apps_update"
+                | "apps_update_resume"
+                | "apps_dev_add"
+                | "apps_dev_start"
+                | "apps_dev_restart"
+                | "apps_dev_stop"
+                | "apps_dev_remove"
+                | "apps_env_create"
+                | "apps_env_start"
+                | "apps_env_stop"
+                | "apps_env_restart"
+                | "apps_env_remove"
+                | "apps_env_exec"
+                | "apps_env_process_input"
+                | "apps_env_process_stop"
+                | "apps_test_create"
+                | "apps_test_update"
+                | "apps_test_reset"
+                | "apps_test_remove"
+                | "apps_test_restart"
+                | "apps_test_component"
+                | "apps_test_request"
+        ) {
+            behavior = most_restrictive_behavior(
+                behavior,
+                most_restrictive_behavior(policy.shell_command, policy.mcp_write_or_unknown),
+            );
+        }
         let defers_to_nested_target = intent.action == PermissionActionKind::Internal
             && invocation
                 .permission_metadata
@@ -2036,6 +2101,94 @@ pub fn policy_denies_tool_name(
 ) -> Option<String> {
     let name = tool_name.trim();
     let normalized = name.to_ascii_lowercase();
+    if (matches!(
+        normalized.as_str(),
+        "apps_install"
+            | "apps_update"
+            | "apps_update_resume"
+            | "apps_dev_add"
+            | "apps_dev_start"
+            | "apps_dev_restart"
+            | "apps_dev_stop"
+            | "apps_dev_remove"
+            | "apps_env_create"
+            | "apps_env_start"
+            | "apps_env_stop"
+            | "apps_env_restart"
+            | "apps_env_remove"
+            | "apps_env_exec"
+            | "apps_env_process_input"
+            | "apps_env_process_stop"
+            | "apps_test_create"
+            | "apps_test_update"
+            | "apps_test_reset"
+            | "apps_test_remove"
+            | "apps_test_restart"
+            | "apps_test_component"
+            | "apps_test_request"
+            | "apps_start"
+            | "apps_dev_open"
+            | "apps_test_open"
+    ) && policy.shell_command == pioneer_protocol::PermissionBehavior::Deny)
+        || (matches!(
+            normalized.as_str(),
+            "apps_install"
+                | "apps_update"
+                | "apps_update_resume"
+                | "apps_dev_add"
+                | "apps_dev_start"
+                | "apps_dev_restart"
+                | "apps_dev_stop"
+                | "apps_dev_remove"
+                | "apps_env_create"
+                | "apps_env_start"
+                | "apps_env_stop"
+                | "apps_env_restart"
+                | "apps_env_remove"
+                | "apps_env_exec"
+                | "apps_env_process_input"
+                | "apps_env_process_stop"
+                | "apps_test_create"
+                | "apps_test_update"
+                | "apps_test_reset"
+                | "apps_test_remove"
+                | "apps_test_restart"
+                | "apps_test_component"
+                | "apps_test_request"
+        ) && [policy.file_write, policy.mcp_write_or_unknown]
+            .contains(&pioneer_protocol::PermissionBehavior::Deny))
+    {
+        return Some(format!(
+            "tool `{tool_name}` requires App execution permissions"
+        ));
+    }
+    if (normalized.starts_with("apps_dev_")
+        || normalized.starts_with("apps_env_")
+        || normalized.starts_with("apps_test_"))
+        && (policy.file_read != pioneer_protocol::PermissionBehavior::Allow
+            || policy.allowed_paths_restricted
+            || !policy.allowed_paths.is_empty())
+    {
+        return Some(format!("tool `{tool_name}` requires local Dev App access"));
+    }
+    // Cancellation mutates the queue without authorizing a new execution.
+    if normalized == "apps_update_cancel"
+        && policy.file_write != pioneer_protocol::PermissionBehavior::Allow
+    {
+        return Some(format!(
+            "tool `{tool_name}` requires permission to change queued updates"
+        ));
+    }
+    if (normalized.starts_with("apps_project")
+        || normalized.starts_with("apps_package_")
+        || normalized == "apps_preview")
+        && crate::APPS_DOMAIN_TOOL_NAMES.contains(&normalized.as_str())
+        && (policy.file_read != pioneer_protocol::PermissionBehavior::Allow
+            || (crate::apps_mutation(&normalized)
+                && policy.file_write != pioneer_protocol::PermissionBehavior::Allow))
+    {
+        return Some(format!("tool `{tool_name}` requires project source access"));
+    }
     // Existing policies on each original catalog apply to both aliases.
     let original = crate::domain::launch_catalog_original(&normalized);
     let matches = |value: &String| {
@@ -2292,6 +2445,68 @@ mod tests {
             ("cua_get_browser_state", PermissionActionKind::ComputerUse),
             ("cua_browser_prepare", PermissionActionKind::ComputerUse),
             ("cua_browser_cdp", PermissionActionKind::ComputerUse),
+            ("apps_capabilities", PermissionActionKind::Internal),
+            ("apps_list", PermissionActionKind::Internal),
+            ("apps_get", PermissionActionKind::Internal),
+            ("apps_runtime_info", PermissionActionKind::Internal),
+            ("apps_projects_list", PermissionActionKind::Internal),
+            ("apps_project_get", PermissionActionKind::Internal),
+            ("apps_project_create", PermissionActionKind::Internal),
+            ("apps_project_open", PermissionActionKind::Internal),
+            ("apps_project_history", PermissionActionKind::Internal),
+            ("apps_project_read", PermissionActionKind::Internal),
+            ("apps_project_edit", PermissionActionKind::Internal),
+            ("apps_project_save", PermissionActionKind::Internal),
+            ("apps_project_close", PermissionActionKind::Internal),
+            ("apps_project_detach", PermissionActionKind::Internal),
+            ("apps_package_prepare", PermissionActionKind::Internal),
+            ("apps_package_upload_start", PermissionActionKind::Internal),
+            ("apps_package_upload_finish", PermissionActionKind::Internal),
+            ("apps_package_get", PermissionActionKind::Internal),
+            ("apps_package_discard", PermissionActionKind::Internal),
+            ("apps_preview", PermissionActionKind::Internal),
+            ("apps_install", PermissionActionKind::FileWrite),
+            ("apps_start", PermissionActionKind::ShellCommand),
+            ("apps_open", PermissionActionKind::Internal),
+            ("apps_update", PermissionActionKind::FileWrite),
+            ("apps_update_resume", PermissionActionKind::FileWrite),
+            ("apps_update_cancel", PermissionActionKind::Internal),
+            ("apps_update_get", PermissionActionKind::Internal),
+            ("apps_updates_list", PermissionActionKind::Internal),
+            ("apps_dev_add", PermissionActionKind::FileWrite),
+            ("apps_dev_list", PermissionActionKind::Internal),
+            ("apps_dev_status", PermissionActionKind::Internal),
+            ("apps_dev_start", PermissionActionKind::FileWrite),
+            ("apps_dev_stop", PermissionActionKind::FileWrite),
+            ("apps_dev_restart", PermissionActionKind::FileWrite),
+            ("apps_dev_logs", PermissionActionKind::Internal),
+            ("apps_dev_open", PermissionActionKind::ShellCommand),
+            ("apps_dev_remove", PermissionActionKind::FileWrite),
+            ("apps_env_create", PermissionActionKind::FileWrite),
+            ("apps_env_list", PermissionActionKind::Internal),
+            ("apps_env_get", PermissionActionKind::Internal),
+            ("apps_env_start", PermissionActionKind::FileWrite),
+            ("apps_env_stop", PermissionActionKind::FileWrite),
+            ("apps_env_restart", PermissionActionKind::FileWrite),
+            ("apps_env_remove", PermissionActionKind::FileWrite),
+            ("apps_env_exec", PermissionActionKind::FileWrite),
+            ("apps_env_processes", PermissionActionKind::Internal),
+            ("apps_env_process_get", PermissionActionKind::Internal),
+            ("apps_env_process_output", PermissionActionKind::Internal),
+            ("apps_env_process_input", PermissionActionKind::FileWrite),
+            ("apps_env_process_stop", PermissionActionKind::FileWrite),
+            ("apps_test_create", PermissionActionKind::FileWrite),
+            ("apps_test_list", PermissionActionKind::Internal),
+            ("apps_test_get", PermissionActionKind::Internal),
+            ("apps_test_update", PermissionActionKind::FileWrite),
+            ("apps_test_reset", PermissionActionKind::FileWrite),
+            ("apps_test_remove", PermissionActionKind::FileWrite),
+            ("apps_test_restart", PermissionActionKind::FileWrite),
+            ("apps_test_open", PermissionActionKind::ShellCommand),
+            ("apps_test_component", PermissionActionKind::FileWrite),
+            ("apps_test_request", PermissionActionKind::FileWrite),
+            ("apps_release_get", PermissionActionKind::Internal),
+            ("apps_releases_list", PermissionActionKind::Internal),
             ("read_skill", PermissionActionKind::Internal),
             ("threads_start_options", PermissionActionKind::Internal),
             ("task_start_options", PermissionActionKind::Internal),
@@ -2361,6 +2576,35 @@ mod tests {
                 (
                     pioneer_protocol::TurnPermissionMode::AutoAcceptEdits,
                     match expected_action {
+                        _ if matches!(
+                            tool_name,
+                            "apps_install"
+                                | "apps_update"
+                                | "apps_update_resume"
+                                | "apps_dev_add"
+                                | "apps_dev_start"
+                                | "apps_dev_restart"
+                                | "apps_dev_stop"
+                                | "apps_dev_remove"
+                                | "apps_env_create"
+                                | "apps_env_start"
+                                | "apps_env_stop"
+                                | "apps_env_restart"
+                                | "apps_env_remove"
+                                | "apps_env_exec"
+                                | "apps_env_process_input"
+                                | "apps_env_process_stop"
+                                | "apps_test_create"
+                                | "apps_test_update"
+                                | "apps_test_reset"
+                                | "apps_test_remove"
+                                | "apps_test_restart"
+                                | "apps_test_component"
+                                | "apps_test_request"
+                        ) =>
+                        {
+                            PermissionBehavior::Ask
+                        }
                         PermissionActionKind::FileRead
                         | PermissionActionKind::FileWrite
                         | PermissionActionKind::McpRead
@@ -2371,6 +2615,39 @@ mod tests {
                 (
                     pioneer_protocol::TurnPermissionMode::Supervised,
                     match expected_action {
+                        _ if matches!(
+                            tool_name,
+                            "apps_install"
+                                | "apps_update"
+                                | "apps_update_resume"
+                                | "apps_dev_add"
+                                | "apps_dev_start"
+                                | "apps_dev_restart"
+                                | "apps_dev_stop"
+                                | "apps_dev_remove"
+                                | "apps_env_create"
+                                | "apps_env_start"
+                                | "apps_env_stop"
+                                | "apps_env_restart"
+                                | "apps_env_remove"
+                                | "apps_env_exec"
+                                | "apps_env_process_input"
+                                | "apps_env_process_stop"
+                                | "apps_test_create"
+                                | "apps_test_update"
+                                | "apps_test_reset"
+                                | "apps_test_remove"
+                                | "apps_test_restart"
+                                | "apps_test_component"
+                                | "apps_test_request"
+                                | "apps_start"
+                                | "apps_dev_open"
+                                | "apps_test_open"
+                        ) =>
+                        {
+                            PermissionBehavior::Ask
+                        }
+                        _ if crate::apps_mutation(tool_name) => PermissionBehavior::Deny,
                         PermissionActionKind::FileRead
                         | PermissionActionKind::McpRead
                         | PermissionActionKind::Internal => PermissionBehavior::Allow,

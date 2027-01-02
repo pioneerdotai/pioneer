@@ -7,6 +7,10 @@ pub fn render_request_tools_hidden_domain_catalog_prompt(computer_use_available:
     let mut lines = vec!["Use request_tools.".to_owned()];
 
     for (domain, tool_names) in pioneer_tools::builtin_tool_domain_map() {
+        // The explicitly selected Apps skill carries its own discovery instructions.
+        if *domain == pioneer_tools::BuiltinToolDomain::Apps {
+            continue;
+        }
         if *domain == pioneer_tools::BuiltinToolDomain::ComputerUse
             && (!computer_use_available || pioneer_tools::computer_use_tool_specs().is_empty())
         {
@@ -80,7 +84,9 @@ mod tests {
             let expected = pioneer_tools::builtin_tool_domain_map()
                 .iter()
                 .filter(|(domain, _)| {
-                    *domain != pioneer_tools::BuiltinToolDomain::ComputerUse || cua_available
+                    *domain != pioneer_tools::BuiltinToolDomain::Apps
+                        && (*domain != pioneer_tools::BuiltinToolDomain::ComputerUse
+                            || cua_available)
                 })
                 .map(|(domain, tool_names)| {
                     format!("- {}: {}", domain.as_str(), tool_names.join(" "))

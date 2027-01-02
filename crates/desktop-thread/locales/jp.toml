@@ -327,6 +327,7 @@
 "timeline.system.turn_cancelled" = "ターンはキャンセルされました"
 "timeline.system.turn_failed" = "ターンが失敗しました"
 "timeline.system.warning" = "警告"
+"apps.open_view" = "アプリを開く"
 "timeline.workflow.answer_to" = "%{title} に返信 · ワークフローのみ"
 "timeline.workflow.quote_from" = "%{title} をエージェントに引用"
 "timeline.workflow.quote" = "エージェントに引用"

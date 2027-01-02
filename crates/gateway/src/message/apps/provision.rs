@@ -300,6 +300,7 @@ pub(in crate::message) fn image(environment: pioneer_apps::runtime::Environment)
 }
 pub(super) fn owned_name(name: &str) -> bool {
     name.strip_prefix("pioneer-app-")
+        .or_else(|| name.strip_prefix("pioneer-export-"))
         .or_else(|| name.strip_prefix("pioneer-workflow-"))
         .is_some_and(|suffix| {
             suffix.len() == 64

@@ -51,6 +51,9 @@ mod scoped_push_client;
 #[path = "tests/cli_provider_probe_isolation.rs"]
 mod cli_provider_probe_isolation;
 
+#[path = "tests/apps_tools.rs"]
+mod apps_tools;
+
 #[path = "tests/cli_task_tools.rs"]
 mod cli_task_tools;
 
@@ -864,6 +867,7 @@ pub(super) struct RecordingCliRuntimeSession {
     turn_liveness_probe: TokioMutex<Option<CLIAgentRuntimeTurnLivenessProbe>>,
     turn_liveness_probe_started: tokio::sync::Notify,
     mcp_preparations: TokioMutex<Vec<(String, String)>>,
+    mcp_activations: TokioMutex<HashMap<String, (String, String)>>,
     projected_mcp_store: TokioMutex<Option<Arc<CrudStore>>>,
     projected_mcp_metadata: TokioMutex<HashMap<String, CLIAgentRuntimeMcpTurnMetadata>>,
     mcp_retargets: TokioMutex<Vec<(String, String, String)>>,
@@ -1252,7 +1256,7 @@ impl CLIAgentRuntimeSession for RecordingCliRuntimeSession {
 
     async fn activate_mcp_turn(
         &self,
-        _pioneer_turn_id: &str,
+        pioneer_turn_id: &str,
         native_thread_id: &str,
         native_turn_id: &str,
     ) -> anyhow::Result<()> {
@@ -1266,6 +1270,10 @@ impl CLIAgentRuntimeSession for RecordingCliRuntimeSession {
             assert!(inbox.queued_ids.iter().any(|id| id == native_turn_id));
             anyhow::bail!("injected one-time deferred MCP reattach failure");
         }
+        self.mcp_activations.lock().await.insert(
+            pioneer_turn_id.to_owned(),
+            (native_thread_id.to_owned(), native_turn_id.to_owned()),
+        );
         Ok(())
     }
 
@@ -1582,6 +1590,14 @@ impl CLIAgentRuntimeSessionFactory for StaticCliRuntimeSessionFactory {
                         .fingerprint()
                         .as_str()
                         .to_owned(),
+                )),
+                CliMcpSessionLaunch::Acp(launch) => Some((
+                    launch.canonical.turn_id.clone(),
+                    crate::cli_runtime::acp_mcp::ADAPTER_KIND,
+                    launch.canonical.manifest_hash.clone(),
+                    launch.contract.clone(),
+                    launch.isolation.clone(),
+                    launch.facade(limits)?.fingerprint().as_str().to_owned(),
                 )),
                 _ => None,
             };
@@ -2911,7 +2927,7 @@ async fn setup_cli_runtime_skill_preflight_harness_with_workspace(
     {
         if matches!(
             entry.slug.as_str(),
-            "tasks" | "subagents" | "html" | "threads" | "workflows" | "secrets"
+            "tasks" | "subagents" | "html" | "threads" | "workflows" | "secrets" | "apps"
         ) {
             let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../resources/skills/pioneer")
@@ -78432,7 +78448,7 @@ async fn upload_expiry_waits_for_the_shared_lifecycle_guard() {
                 purpose: "skill".to_owned(),
                 upload_id: upload_id.to_owned(),
                 workspace_id,
-                connection_id,
+                owner: pioneer_crud::PackageUploadOwner::Connection(connection_id),
                 status: "finalized".to_owned(),
                 file_name: "expired-upload.tar.gz".to_owned(),
                 archive_format: "tar_gz".to_owned(),

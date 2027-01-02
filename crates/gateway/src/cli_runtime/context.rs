@@ -602,6 +602,12 @@ pub(crate) fn cli_runtime_mcp_capabilities_input(
             .filter(|tool| tool.server_installation_id == pioneer_tools::html::HTML_SERVER_ID)
             .map(|tool| tool.canonical_callable_name.clone())
             .collect(),
+        native_apps_tools: projection
+            .tools
+            .iter()
+            .filter(|tool| exact_definition(tool) == Some(NativeToolFamily::Apps))
+            .map(|tool| tool.canonical_callable_name.clone())
+            .collect(),
         native_workflow_tools: projection
             .tools
             .iter()

@@ -1,6 +1,19 @@
 use super::*;
 
 impl AppDatabases {
+    /// The bundled postmaster's extension catalog has no Gateway Entity.
+    /// Use the existing private cluster administrator, never a tenant database.
+    pub async fn available_extensions(&self) -> Result<Vec<String>> {
+        let mut admin = self.connect("postgres").await?;
+        let mut names: Vec<String> = sqlx::query_scalar(
+            "SELECT name::text FROM pg_catalog.pg_available_extensions WHERE default_version IS NOT NULL ORDER BY name",
+        )
+        .fetch_all(&mut admin)
+        .await?;
+        names.retain(|name| pioneer_app_contract::resources::supported_postgres_extension(name));
+        Ok(names)
+    }
+
     pub(super) async fn install_extensions(&self, id: &str, extensions: &[String]) -> Result<()> {
         let mut database = self.connect(id).await?;
         // A tenant needs CREATE for its own schemas. PostgreSQL also grants

@@ -133,6 +133,25 @@ impl Service {
         }
     }
 
+    /// True for a responding process, false for a packaged, idle service.
+    /// Never load or create an admin key, start a process or allocate storage.
+    pub async fn probe(&self) -> Result<bool> {
+        ensure!(!self.closed.is_cancelled(), "apps.kividb_unavailable");
+        let current = self.process.lock().await.clone();
+        if let Some(server) = current {
+            ensure!(!server.exited.is_cancelled(), "apps.kividb_unavailable");
+            let pong = server.admin().await?.command(&["PING"]).await?;
+            ensure!(
+                pong.as_deref() == Some(b"PONG".as_slice()),
+                "apps.kividb_unavailable"
+            );
+            Ok(true)
+        } else {
+            Server::check_companion().await?;
+            Ok(false)
+        }
+    }
+
     pub async fn ensure_running(&self) -> Result<()> {
         self.server().await?;
         Ok(())

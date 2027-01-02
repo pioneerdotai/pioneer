@@ -4468,16 +4468,20 @@ async fn materialize_turn_tooling(
     workspace_id: &str,
     thread_id: &str,
     turn_id: &str,
+    active_skills: &[pioneer_protocol::TurnSkillBinding],
 ) -> Result<TurnToolMaterialization, String> {
     let Some(provider) = provider else {
         return Ok(TurnToolMaterialization::default());
     };
     provider
-        .materialize_turn_tools(TurnToolContext {
-            workspace_id: workspace_id.to_owned(),
-            thread_id: thread_id.to_owned(),
-            turn_id: turn_id.to_owned(),
-        })
+        .materialize_turn_tools(
+            TurnToolContext {
+                workspace_id: workspace_id.to_owned(),
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+            },
+            active_skills,
+        )
         .await
 }
 
@@ -5322,11 +5326,14 @@ fn execute_agent_provider_response<'a>(
         // provider materializes the durable responding execution here even for a
         // model/backend that cannot receive tools, and any admission failure must
         // stop before the first external provider request.
+        let resolved_skill_bindings =
+            skills::to_turn_skill_bindings(&skills_resolution.result.active, &[]);
         let turn_tool_materialization = materialize_turn_tooling(
             turn_tool_provider.as_ref(),
             workspace_id,
             thread_id,
             turn_id,
+            &resolved_skill_bindings,
         )
         .await
         .map_err(|error| {
@@ -5356,7 +5363,7 @@ fn execute_agent_provider_response<'a>(
                 event_tx.as_ref(),
                 thread_id,
                 turn_id,
-                skills::to_turn_skill_bindings(skills_resolution.result.active.as_slice(), &[]),
+                resolved_skill_bindings,
                 !agent_skill_overlay.is_empty() || turn_tool_provider.is_some(),
             )
             .await?;
@@ -5883,10 +5890,14 @@ fn execute_agent_provider_response<'a>(
             event_tx.as_ref(),
             thread_id,
             turn_id,
-            skills::to_turn_skill_bindings(
-                skills_resolution.result.active.as_slice(),
-                exposed_agent_overlay,
-            ),
+            if exposed_agent_overlay.is_empty() {
+                resolved_skill_bindings
+            } else {
+                skills::to_turn_skill_bindings(
+                    &skills_resolution.result.active,
+                    exposed_agent_overlay,
+                )
+            },
             !agent_skill_overlay.is_empty() || turn_tool_provider.is_some(),
         )
         .await?;
@@ -13163,7 +13174,8 @@ mod tests {
             );
             for (domain, tool_names) in pioneer_tools::builtin_tool_domain_map() {
                 let expected = format!("- {}: {}", domain.as_str(), tool_names.join(" "));
-                let available = *domain != BuiltinToolDomain::ComputerUse || cua_available;
+                let available = *domain != BuiltinToolDomain::Apps
+                    && (*domain != BuiltinToolDomain::ComputerUse || cua_available);
                 assert_eq!(
                     plan.bundle.dynamic_system_text.contains(expected.as_str()),
                     available,

@@ -98,6 +98,7 @@ impl MessageProcessor {
         ensure!(!cancel.is_cancelled(), "cancelled");
         // Let create settle even on cancellation, so it cannot publish a new
         // catalog row after the removal fence. No user code runs during boot.
+        let _capacity = self.reserve_guest(&name, 512, 1).await?;
         let created = guest::create(&backend, &name, &image, policy).await;
         drop((pin, image_guard));
         let result = match created {
@@ -175,7 +176,7 @@ impl MessageProcessor {
     }
 }
 
-fn network(
+pub(in crate::message::apps) fn network(
     snapshot: &TurnNetworkPolicySnapshot,
     port: Option<u16>,
 ) -> Result<Option<NetworkPolicy>> {

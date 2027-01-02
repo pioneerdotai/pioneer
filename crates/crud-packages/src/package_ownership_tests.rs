@@ -295,7 +295,7 @@ async fn update_upload_consumption_and_repair_gate_share_one_authorized_write() 
             purpose: "plugin".into(),
             upload_id: "U".repeat(21),
             workspace_id: "ws-upload-update".into(),
-            connection_id: 7,
+            owner: crate::skill_records::PackageUploadOwner::Connection(7),
             status: "finalized".into(),
             file_name: "package.tar.gz".into(),
             archive_format: "tar_gz".into(),
@@ -1144,7 +1144,7 @@ async fn plugin_reservation_consumes_only_its_finalized_owned_upload_atomically(
             purpose: "plugin".into(),
             upload_id: reserved_parent.source_upload_id.clone(),
             workspace_id: "ws".into(),
-            connection_id: 7,
+            owner: crate::skill_records::PackageUploadOwner::Connection(7),
             status: "finalized".into(),
             file_name: "plugin.tar.gz".into(),
             archive_format: "tar_gz".into(),
@@ -2158,6 +2158,33 @@ async fn app_slug_is_workspace_scoped_and_failed_reservation_leaves_no_orphan_pa
                 apps.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
                 expected
             );
+            let page = store
+                .list_package_installations_page(
+                    workspace,
+                    pioneer_protocol::PackageKind::App,
+                    None,
+                    1,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                page.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+            if let Some(last) = page.last() {
+                assert!(
+                    store
+                        .list_package_installations_page(
+                            workspace,
+                            pioneer_protocol::PackageKind::App,
+                            Some(&last.id),
+                            1
+                        )
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
         }
         assert!(
             store
@@ -2335,6 +2362,9 @@ async fn app_runtime_discovery_has_a_finite_frontier_and_advances_past_a_poison_
         for index in 0..66 {
             let id = format!("app-{index:03}");
             let mut row = app_parent(&id, "ws-runtime");
+            if index == 65 {
+                row.source_upload_id = format!("dev:{}", "1".repeat(64));
+            }
             row.name = id.clone();
             let mut manifest: serde_json::Value =
                 serde_json::from_str(row.app_manifest_json.as_deref().unwrap()).unwrap();
@@ -2358,6 +2388,9 @@ async fn app_runtime_discovery_has_a_finite_frontier_and_advances_past_a_poison_
         let maintenance = store.with_maintenance_access();
         let frontier = maintenance.app_runtime_frontier().await.unwrap().unwrap();
         assert_eq!(frontier, "app-065");
+        let dev = maintenance.dev_app_page("", &frontier).await.unwrap();
+        assert_eq!(dev.len(), 1);
+        assert_eq!(dev[0].0, "app-065");
         let mut later = app_parent("zzz-app", "ws-runtime");
         later.name = "later-app".into();
         let mut manifest: serde_json::Value =

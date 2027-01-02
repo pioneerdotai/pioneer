@@ -1045,10 +1045,15 @@ impl WorkflowService {
             .publish_workflow(&scope, guard, writes, &actions)
             .await?
         {
-            return self
-                .receipt(&scope, &key, &signature)
-                .await?
-                .context("revision_conflict");
+            let receipt = self.receipt(&scope, &key, &signature).await?;
+            // A competing resume can advance the run after the initial read.
+            // Report the same conflict as a stale sequence at read time.
+            let conflict = if args.get("expectedSequence").is_some() {
+                "sequence_conflict"
+            } else {
+                "revision_conflict"
+            };
+            return receipt.context(conflict);
         }
         if let Some(ids) = result["deletedRunIds"].as_array()
             && let Some(stream) = self.host.live_stream()
