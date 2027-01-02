@@ -191,7 +191,8 @@ impl Events {
                         }
                     }
                     PSI => {
-                        if event.flags.intersects(EventFlags::ERR | EventFlags::HUP) {
+                        let flags = event.flags;
+                        if flags.intersects(EventFlags::ERR | EventFlags::HUP) {
                             return Err(io::Error::other("PSI monitor disconnected"));
                         }
                         pressure = true;
