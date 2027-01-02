@@ -22,7 +22,7 @@ Paths below are relative to the Pioneer repository. The companion documentation 
 | 11 | Local and remote Gateway | Direct Gateway handler and WebSocket fixtures plus remote guide retrieval by topic. The WebSocket test uses loopback with a fixture principal. It does not exercise a deployed remote endpoint, relay or interactive authentication. | Real local and remote sessions pending |
 | 12 | Existing installed Apps | Existing Apps RPCs, package selection, MCP usage and developer workflows remain separate from discovery. `plugin_c2_tests.rs` covers package selection, dev refresh, registry changes, secret overrides and damaged installations. | Regression execution pending |
 | 13 | Automated tests added | Unit tests in the tool, authorization, skill, resource and package paths. Gateway matrix in `crates/gateway/src/message/tests/apps_tools.rs`. | Test sources added. Compilation and execution pending |
-| 14 | Ordinary user thread end to end | `selected_apps_in_a_user_thread_over_websocket` sends workspace/select, thread/start and turn/start. The scripted provider reads the skill, requests hidden tools, uses all four operations and returns a final response. The fixture checks the installation revision and enabled state. | Scripted test and real user-thread acceptance pending |
+| 14 | Ordinary user thread end to end | `selected_apps_in_a_user_thread_over_websocket` checks the foreground answer. `selected_apps_in_a_collaborative_thread_over_websocket` follows the detached Task delivery back to the original request. Both require the live answer, the same answer on the timeline, all four discovery operations and an unchanged installation. | Scripted test and real user-thread acceptance pending |
 
 ## Developer reference maintenance
 

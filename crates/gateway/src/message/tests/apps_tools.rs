@@ -1,6 +1,6 @@
 //! Exercise the shared native handler and frozen CLI bindings against the
 //! same authorized execution. No provider process or managed App VM is needed.
-use super::cli_task_tools::{invoke_task as invoke_cli, wait_for_task_cli_activation};
+use super::cli_task_tools::invoke_task as invoke_cli;
 use super::*;
 use crate::message::apps::tools::SKILL_ID;
 use pioneer_agent::TurnToolProvider;
@@ -57,6 +57,31 @@ fn selected_apps_reads_share_inventory_scope_and_revocation_acp() {
     });
 }
 
+// The binding becomes "running" before context publication and MCP activation.
+// A real facade cannot issue a call until the runtime has received this grant.
+async fn wait_for_apps_activation(harness: &CliRuntimeSkillPreflightHarness, turn: &str) {
+    let prompt = timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(prompt) = harness.cli_session.mcp_activations.lock().await.get(turn) {
+                return prompt.clone();
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("MCP was not activated for {turn}"));
+    let binding = harness
+        .crud_store
+        .get_cli_runtime_turn_binding(turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.status, "running");
+    assert!(binding.mcp.is_some());
+    assert_eq!(prompt.0, binding.native_thread_id);
+    assert_eq!(Some(prompt.1), binding.native_turn_id);
+}
+
 async fn exercise_cli(kind: CLIAgentRuntimeKind) {
     let mut harness = setup_cli_runtime_skill_preflight_harness(kind, false).await;
     *harness.cli_session.projected_mcp_store.lock().await = Some(harness.crud_store.clone());
@@ -103,7 +128,7 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         .process_request_for_connection(harness.connection_id, &request)
         .await;
     wait_for_recorded_cli_runtime_turn_start(&harness.cli_session).await;
-    wait_for_task_cli_activation(&processor, turn).await;
+    wait_for_apps_activation(&harness, turn).await;
     let runtime_config = processor
         .load_cli_runtime_instances()
         .unwrap()
@@ -221,7 +246,12 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
         .process_request_for_connection(harness.connection_id, &next_request)
         .await;
     let _ = recv_response_by_id(&mut harness.rx, &next_id).await;
-    wait_for_task_cli_activation(&processor, next_turn).await;
+    wait_for_apps_activation(&harness, next_turn).await;
+    let next_skills = processor
+        .revalidated_turn_skill_bindings(next_thread, next_turn)
+        .await
+        .expect("the second thread must retain its own skill projection");
+    assert!(crate::message::apps::tools::selected(&next_skills));
     let list = invoke_cli(
         &processor,
         next_turn,
@@ -529,9 +559,19 @@ async fn exercise_cli(kind: CLIAgentRuntimeKind) {
 // Only the authenticated principal and the provider responses are fixtures.
 #[test]
 fn selected_apps_in_a_user_thread_over_websocket() {
-    run_standard_stack_message_test("Apps WebSocket thread", async {
+    exercise_apps_websocket(ThreadOriginKind::User);
+}
+
+#[test]
+fn selected_apps_in_a_collaborative_thread_over_websocket() {
+    exercise_apps_websocket(ThreadOriginKind::Collaborative);
+}
+
+fn exercise_apps_websocket(origin: ThreadOriginKind) {
+    run_standard_stack_message_test("Apps WebSocket thread", async move {
         use axum::{Router, extract::ws::WebSocketUpgrade, routing::get};
         use futures_util::{SinkExt, StreamExt};
+        use pioneer_protocol::TaskDeliveryStatus;
         use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
 
         let harness =
@@ -553,6 +593,7 @@ fn selected_apps_in_a_user_thread_over_websocket() {
         );
         let processor = Arc::new(harness.processor.with_auth_service(auth.clone()));
         processor.bind_agent_tool_bridges().await;
+        processor.bind_context_compaction().await;
         let (app, _, _) = plugin_c2_tests::seed_owned_c2_package(
             store,
             &harness.workspace_id,
@@ -592,6 +633,14 @@ fn selected_apps_in_a_user_thread_over_websocket() {
         let projection = tokio::spawn(MessageProcessor::run_projection_delivery_resilience_worker(
             Arc::downgrade(&processor),
         ));
+        // Collaborative messages finish at admission. The lifecycle worker
+        // delivers the detached Task's answer back to the originating thread.
+        let detached = origin == ThreadOriginKind::Collaborative;
+        let lifecycle = detached.then(|| {
+            tokio::spawn(MessageProcessor::run_task_lifecycle_resilience_worker(
+                Arc::downgrade(&processor),
+            ))
+        });
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let router = Router::new().route(
             "/ws",
@@ -633,7 +682,8 @@ fn selected_apps_in_a_user_thread_over_websocket() {
         let idle = Duration::from_secs(45);
         let limit = tokio::time::Instant::now() + Duration::from_secs(180);
         let mut completed = std::collections::HashSet::new();
-        let mut answer_id = None;
+        let mut live_answer: Option<(String, String)> = None;
+        let mut timeline = None;
         let mut terminal = false;
         let mut last_event = String::new();
         let mut phase = "connect";
@@ -643,7 +693,7 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                 ("thread/start",json!({
                     "thread_id":thread,"workspace_id":harness.workspace_id,
                     "name":"Apps discovery","model":"o4-mini","model_provider":"openai",
-                    "sandbox":SandboxMode::FullAccess,"mode":"Agent","origin_kind":ThreadOriginKind::Collaborative,
+                    "sandbox":SandboxMode::FullAccess,"mode":"Agent","origin_kind":origin,
                     "sidebar_visibility":"visible","visibility":"workspace"
                 })),
                 ("turn/start",json!({
@@ -653,6 +703,8 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                     "input":[{"type":"text","text":"Inspect the Gateway and my installed Apps."}],
                     "capabilities":[apps_selection()]
                 })),
+                // Refresh only after both the terminal event and the live answer.
+                ("thread/timeline/page", json!({"threadId":thread,"anchor":{"kind":"newest"},"limit":10})),
             ] {
                 phase = method;
                 let id = generate_test_request_id("apps",method);
@@ -660,7 +712,7 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                 client.send(Frame::Text(message.to_string().into())).await.unwrap();
                 let mut acknowledged = false;
                 let mut deadline = tokio::time::Instant::now() + idle;
-                while !acknowledged || (method == "turn/start" && (answer_id.is_none() || !terminal)) {
+                while !acknowledged || (method == "turn/start" && (!terminal || live_answer.is_none())) {
                     let frame = tokio::time::timeout_at(deadline, client.next()).await?;
                     let Frame::Text(text) = frame.unwrap().unwrap() else {
                         continue;
@@ -668,6 +720,9 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                     let value: JsonValue = serde_json::from_str(&text).unwrap();
                     if value["id"] == id && !acknowledged {
                         assert!(value.get("error").is_none(),"{method} failed: {value}");
+                        if method == "thread/timeline/page" {
+                            timeline = Some(serde_json::from_value(value["result"].clone()).unwrap());
+                        }
                         acknowledged = true;
                         deadline = tokio::time::Instant::now() + idle;
                         continue;
@@ -679,9 +734,10 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                         "item/completed" => {
                             let item: pioneer_protocol::ItemCompletedNotification =
                                 serde_json::from_value(value["params"].clone()).unwrap();
-                            if item.thread_id != thread || item.turn_id != turn {
+                            if item.thread_id != thread || (!detached && item.turn_id != turn) {
                                 continue;
                             }
+                            assert_eq!(item.workspace_id, harness.workspace_id);
                             if completed.insert(item.item.item_id().to_owned()) {
                                 deadline = tokio::time::Instant::now() + idle;
                             }
@@ -689,13 +745,14 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                                 id, text, phase: pioneer_protocol::AgentMessagePhase::FinalAnswer, ..
                             } = item.item {
                                 assert_eq!(text, "Apps discovery completed");
-                                answer_id = Some(id);
+                                live_answer = Some((item.turn_id, id));
                             }
                         }
                         "turn/completed" => {
                             let notification: pioneer_protocol::TurnCompletedNotification =
                                 serde_json::from_value(value["params"].clone()).unwrap();
                             if notification.thread_id == thread && notification.turn.id == turn {
+                                assert_eq!(notification.turn.status, pioneer_protocol::TurnStatus::Completed);
                                 terminal = true;
                             }
                         }
@@ -705,9 +762,11 @@ fn selected_apps_in_a_user_thread_over_websocket() {
             }
             Ok::<(), tokio::time::error::Elapsed>(())
         }).await;
-        projection.abort();
-        if let Err(error) = projection.await {
-            assert!(error.is_cancelled(), "{error}");
+        for worker in [Some(projection), lifecycle].into_iter().flatten() {
+            worker.abort();
+            if let Err(error) = worker.await {
+                assert!(error.is_cancelled(), "{error}");
+            }
         }
         if !matches!(result, Ok(Ok(()))) {
             use pioneer_entity::turn_event_delivery::{Column, Entity};
@@ -729,15 +788,31 @@ fn selected_apps_in_a_user_thread_over_websocket() {
                 .unwrap()
                 .map(|row| (row.sequence, row.status, row.attempt_count, row.last_error));
             panic!(
-                "Apps websocket stalled at {phase} after {} provider calls and {} completed items, last event {last_event}, answer {answer_id:?}, terminal {terminal}, turn {status:?}, first pending delivery {pending:?}",
+                "Apps websocket stalled at {phase} after {} provider calls and {} completed items, last event {last_event}, answer {live_answer:?}, terminal {terminal}, turn {status:?}, first pending delivery {pending:?}",
                 model.snapshot_requests().len(),
                 completed.len()
             );
         }
-        let stored = store
-            .get_turn_item(turn, answer_id.as_deref().unwrap())
-            .await
-            .unwrap();
+        let (answer_turn, answer_id) = live_answer.expect("missing live Apps answer");
+        if detached {
+            let delivery_id = pioneer_protocol::task_delivery_id_from_result_item_id(&answer_id)
+                .expect("expected a detached Task delivery");
+            let delivery = store.get_task_delivery(delivery_id).await.unwrap().unwrap();
+            assert_eq!(delivery.status, TaskDeliveryStatus::Delivered);
+            assert_eq!(delivery.target_thread_id.as_deref(), Some(thread));
+            assert_eq!(delivery.run_id, answer_turn);
+            assert_eq!(delivery.delivered_turn_id.as_ref(), Some(&answer_turn));
+            let state = store.get_task(&delivery.task_id).await.unwrap().unwrap();
+            let work = state.task.metadata.unwrap().composer_work.unwrap();
+            assert_eq!(work.launch.thread_id, thread);
+            assert_eq!(work.launch.turn_id, turn);
+        } else {
+            assert_eq!(answer_turn, turn);
+        }
+        let page = timeline.expect("missing timeline response");
+        let timeline_id = apps_timeline_answer(page, &harness.workspace_id, thread, &answer_turn);
+        assert_eq!(timeline_id, answer_id, "live and timeline answers disagree");
+        let stored = store.get_turn_item(&answer_turn, &answer_id).await.unwrap();
         assert!(matches!(
             stored,
             Some(pioneer_protocol::TurnItem::AgentMessage {
@@ -778,6 +853,40 @@ fn selected_apps_in_a_user_thread_over_websocket() {
         let _ = stop.send(true);
         server.abort();
     });
+}
+
+fn apps_timeline_answer(
+    page: pioneer_protocol::ThreadTimelinePageResponse,
+    workspace: &str,
+    thread: &str,
+    turn: &str,
+) -> String {
+    use pioneer_protocol::{TimelineBlockKind, TurnWorkItemStatus};
+
+    assert_eq!(page.workspace_id, workspace);
+    assert_eq!(page.thread_id, thread);
+    let mut answers = page.blocks.into_iter().filter_map(|block| {
+        if block.turn_id.as_deref() != Some(turn) {
+            return None;
+        }
+        let TimelineBlockKind::AssistantMessage {
+            item_id,
+            text,
+            status,
+            ..
+        } = block.kind
+        else {
+            return None;
+        };
+        let expected_block = pioneer_crud::assistant_block_id(turn, &item_id);
+        assert_eq!(block.block_id, expected_block);
+        assert_eq!(status, TurnWorkItemStatus::Completed);
+        assert_eq!(text, "Apps discovery completed");
+        Some(item_id)
+    });
+    let id = answers.next().expect("missing final Apps timeline answer");
+    assert!(answers.next().is_none(), "duplicate final Apps answer");
+    id
 }
 
 async fn exercise_projects(

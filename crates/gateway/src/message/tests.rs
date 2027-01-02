@@ -867,6 +867,7 @@ pub(super) struct RecordingCliRuntimeSession {
     turn_liveness_probe: TokioMutex<Option<CLIAgentRuntimeTurnLivenessProbe>>,
     turn_liveness_probe_started: tokio::sync::Notify,
     mcp_preparations: TokioMutex<Vec<(String, String)>>,
+    mcp_activations: TokioMutex<HashMap<String, (String, String)>>,
     projected_mcp_store: TokioMutex<Option<Arc<CrudStore>>>,
     projected_mcp_metadata: TokioMutex<HashMap<String, CLIAgentRuntimeMcpTurnMetadata>>,
     mcp_retargets: TokioMutex<Vec<(String, String, String)>>,
@@ -1255,7 +1256,7 @@ impl CLIAgentRuntimeSession for RecordingCliRuntimeSession {
 
     async fn activate_mcp_turn(
         &self,
-        _pioneer_turn_id: &str,
+        pioneer_turn_id: &str,
         native_thread_id: &str,
         native_turn_id: &str,
     ) -> anyhow::Result<()> {
@@ -1269,6 +1270,10 @@ impl CLIAgentRuntimeSession for RecordingCliRuntimeSession {
             assert!(inbox.queued_ids.iter().any(|id| id == native_turn_id));
             anyhow::bail!("injected one-time deferred MCP reattach failure");
         }
+        self.mcp_activations.lock().await.insert(
+            pioneer_turn_id.to_owned(),
+            (native_thread_id.to_owned(), native_turn_id.to_owned()),
+        );
         Ok(())
     }
 
