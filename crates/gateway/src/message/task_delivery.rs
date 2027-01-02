@@ -2162,18 +2162,15 @@ mod historical_grant_delivery_tests {
             };
             let due = db.push_deadline(origin).await.unwrap();
             assert!(due.is_none_or(|deadline| deadline > now_timestamp_secs()));
+            let started = now_timestamp_secs();
             let _ = processor
                 .execute_task_delivery(delivery, attempt)
                 .await
                 .unwrap();
-            let n = now_timestamp_secs() + 1;
             if mode == TaskDeliveryMode::UserNotification {
-                assert!(
-                    db.push_deadline(origin)
-                        .await
-                        .unwrap()
-                        .is_some_and(|due| due <= n)
-                );
+                let n = super::push_tests::initial_deadline(db).await;
+                let grace = if failed { 1 } else { 5 };
+                assert!((started + grace..=now_timestamp_secs() + grace + 1).contains(&n));
                 db.push_page(origin, n).await.unwrap();
                 let job = db.push_claim(n, false).await.unwrap().unwrap();
                 assert_eq!(job.subscription_id, "phone");
