@@ -2912,7 +2912,7 @@ impl TaskToolHandler {
         // Freeze after the adapter resolves and authorizes the destination.
         // A routed Task inherits that admitted parent, never the creator's
         // unrelated capsule. The service commits the seed with the TaskRun.
-        create_context.conversation_snapshot = self
+        let prepared = self
             .processor
             .task_create_context_for_destination(
                 &params,
@@ -2924,8 +2924,8 @@ impl TaskToolHandler {
                 ToolError::execution_failed(format!(
                     "failed to freeze accepted Task context: {error:#}"
                 ))
-            })?
-            .conversation_snapshot;
+            })?;
+        attach_task_conversation(&mut create_context, prepared);
         create_context.execution_admission = execution_admission;
         if let Some(seed) = create_context.execution_admission.as_ref() {
             self.processor
@@ -4773,6 +4773,15 @@ impl TaskCreateToolInput {
             && self.lifecycle_policy.is_none()
             && self.delivery_policy.is_none()
     }
+}
+
+fn attach_task_conversation(
+    context: &mut pioneer_tasks::TaskCreateContext,
+    prepared: pioneer_tasks::TaskCreateContext,
+) {
+    // Keep the snapshot protected from expiry until TaskService commits it with the task.
+    context.conversation_snapshot = prepared.conversation_snapshot;
+    context.conversation_frozen_hold = prepared.conversation_frozen_hold;
 }
 
 fn task_create_lifecycle_policy(
@@ -7764,6 +7773,34 @@ mod tests {
     use super::*;
     use sea_orm::ConnectionTrait;
     use std::path::PathBuf;
+
+    #[test]
+    fn task_create_transfers_the_frozen_hold_with_the_snapshot() {
+        let readers = Default::default();
+        let hold = pioneer_crud::FrozenReadHold::register(&readers, "manifest");
+        let snapshot = pioneer_tasks::TaskRunConversationSnapshotSeed {
+            conversation_thread_id: "parent".into(),
+            source_turn_id: None,
+            history_json: "{}".into(),
+        };
+        let prepared = pioneer_tasks::TaskCreateContext {
+            conversation_snapshot: Some(snapshot.clone()),
+            conversation_frozen_hold: Some(Arc::new(hold)),
+            ..Default::default()
+        };
+        let mut context = pioneer_tasks::TaskCreateContext {
+            actor_id: Some("creator".into()),
+            ..Default::default()
+        };
+
+        attach_task_conversation(&mut context, prepared);
+
+        assert_eq!(context.actor_id.as_deref(), Some("creator"));
+        assert_eq!(context.conversation_snapshot, Some(snapshot));
+        assert!(readers.lock().unwrap().contains_key("manifest"));
+        drop(context);
+        assert!(readers.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn attached_task_launch_keeps_exact_inherited_capabilities_across_nested_launches() {
