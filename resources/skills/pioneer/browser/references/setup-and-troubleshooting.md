@@ -5,6 +5,12 @@
 Load this after a missing command, launch failure or actual
 browser problem, not before every browser action.
 
+## PioneerOS
+
+Use `agent-browser doctor --offline --quick` for diagnosis. If the OS launcher is
+missing or fails to start, report the error and stop. The installation and
+host configuration steps below are for other environments.
+
 ## Diagnose the failure
 
 Use the task's named session for session-specific commands. Start with the
@@ -24,8 +30,7 @@ while warnings alone allow exit 0. `doctor --fix` also performs repairs such as
 reinstalling Chrome or purging old state: use it only when those repairs fit the
 authorized scope, not as the default response to an application error.
 
-For an unknown command/flag after an upgrade, consult installed help and the
-matching installed guide; see [version differences](tools-and-runtime.md#version-differences).
+For an unknown command/flag after an upgrade, consult the installed command help; see [version differences](tools-and-runtime.md#version-differences).
 A failed application wait is not evidence that Node or Chrome must be reinstalled.
 
 ## Provision only what is missing

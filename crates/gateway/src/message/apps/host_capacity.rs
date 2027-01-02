@@ -41,6 +41,10 @@ pub(super) fn admit_for_memory(
         cpus: cpu_count.clamp(1, 64) as u8,
     };
     let used = vm_memory(registry, charges);
+    #[cfg(feature = "os")]
+    let used = used.saturating_add(
+        pioneer_process::working_memory().map_err(|_| MEMORY_CAPACITY_UNAVAILABLE)?,
+    );
     if limits.memory_mib == 0 || used.saturating_add(limits.launch_memory()) > budget {
         return Err("apps.waiting_for_memory");
     }

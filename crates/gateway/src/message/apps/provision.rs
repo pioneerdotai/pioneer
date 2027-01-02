@@ -185,7 +185,20 @@ const OCI_WRITE_ERROR_PREFIXES: &[&str] = &[
     "VMDK write failed: ",
 ];
 
-fn flattened_disk_full(cause: &str) -> bool {
+fn disk_io_code(error: &std::io::Error) -> Option<&'static str> {
+    match error.kind() {
+        std::io::ErrorKind::StorageFull => Some("apps.disk_capacity"),
+        #[cfg(feature = "os")]
+        std::io::ErrorKind::QuotaExceeded => Some("apps.disk_quota"),
+        _ => None,
+    }
+}
+
+fn flattened_disk_code(cause: &str) -> Option<&'static str> {
+    #[cfg(feature = "os")]
+    if cause == std::io::Error::from_raw_os_error(libc::EDQUOT).to_string() {
+        return Some("apps.disk_quota");
+    }
     #[cfg(unix)]
     const DISK_FULL: &[i32] = &[libc::ENOSPC];
     #[cfg(windows)]
@@ -196,6 +209,7 @@ fn flattened_disk_full(cause: &str) -> bool {
     DISK_FULL
         .iter()
         .any(|&code| cause == std::io::Error::from_raw_os_error(code).to_string())
+        .then_some("apps.disk_capacity")
 }
 
 fn sdk_sqlite_full(error: &sea_orm::DbErr) -> bool {
@@ -216,36 +230,35 @@ fn sdk_sqlite_full(error: &sea_orm::DbErr) -> bool {
 }
 
 pub(super) fn disk_error(error: &anyhow::Error) -> Option<&'static str> {
-    use std::io::{Error, ErrorKind};
+    use std::io::Error;
     if let Some(code) = super::storage::AppStorage::disk_error(error) {
         return Some(code);
     }
-    let full = match error.downcast_ref::<MicrosandboxError>() {
-        Some(MicrosandboxError::Database(error)) => sdk_sqlite_full(error),
+    match error.downcast_ref::<MicrosandboxError>() {
+        Some(MicrosandboxError::Database(error)) => {
+            sdk_sqlite_full(error).then_some("apps.disk_capacity")
+        }
         Some(MicrosandboxError::BootStart { err, .. }) if err.reason.is_none() => err
             .errno
-            .is_some_and(|errno| Error::from_raw_os_error(errno).kind() == ErrorKind::StorageFull),
+            .and_then(|errno| disk_io_code(&Error::from_raw_os_error(errno))),
         // SDK 0.8.5 flattens the ext4 formatter I/O source at this boundary.
         Some(MicrosandboxError::Custom(message)) => message
             .strip_prefix("failed to create upper.ext4: ext4 I/O error: ")
-            .is_some_and(flattened_disk_full),
+            .and_then(flattened_disk_code),
         // The image I/O wrapper is transparent and can omit the io::Error
         // itself from the source chain.
         Some(MicrosandboxError::Image(microsandbox_image::ImageError::Io(error))) => {
-            error.kind() == ErrorKind::StorageFull
+            disk_io_code(error)
         }
         Some(MicrosandboxError::Image(microsandbox_image::ImageError::Materialize {
             message,
             source: None,
             ..
-        })) => OCI_WRITE_ERROR_PREFIXES.iter().any(|prefix| {
-            message
-                .strip_prefix(*prefix)
-                .is_some_and(flattened_disk_full)
-        }),
-        _ => false,
-    };
-    full.then_some("apps.disk_capacity")
+        })) => OCI_WRITE_ERROR_PREFIXES
+            .iter()
+            .find_map(|prefix| message.strip_prefix(*prefix).and_then(flattened_disk_code)),
+        _ => None,
+    }
 }
 
 pub(super) fn failure_detail(error: &anyhow::Error) -> &'static str {
@@ -414,6 +427,20 @@ pub(super) async fn recover(
 #[cfg(test)]
 mod sdk_boundary_tests {
     use super::*;
+    #[cfg(feature = "os")]
+    #[test]
+    fn os_contract_sdk_reports_quota_only_for_known_io_sources() {
+        let error = std::io::Error::from_raw_os_error(libc::EDQUOT);
+        let custom = |message| anyhow::Error::new(MicrosandboxError::Custom(message));
+        assert_eq!(disk_error(&custom(error.to_string())), None);
+        assert_eq!(
+            disk_error(&custom(format!(
+                "failed to create upper.ext4: ext4 I/O error: {error}"
+            ))),
+            Some("apps.disk_quota")
+        );
+    }
+
     #[test]
     #[cfg(any(unix, windows))]
     fn disk_error_recognizes_only_local_storage_full_at_the_oci_boundary() {

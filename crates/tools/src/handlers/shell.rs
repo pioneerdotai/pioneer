@@ -75,6 +75,7 @@ impl Default for OneShotOutputLimits {
 }
 
 pub struct UnifiedExecHandler {
+    owner: Option<pioneer_process::Owner>,
     sessions: Arc<StdMutex<HashMap<u64, Arc<Mutex<ExecSession>>>>>,
     one_shots: StdMutex<HashMap<u64, Arc<Mutex<RetainedOneShot>>>>,
     next_session_id: AtomicU64,
@@ -119,6 +120,7 @@ async fn drain_shell_readers(
 }
 
 struct ExecSession {
+    lease: pioneer_process::Lease,
     process_correlation: pioneer_observability::scenario::Correlation,
     observation: pioneer_observability::resources::ChildRegistration,
     child: Child,
@@ -142,31 +144,6 @@ struct ExecSession {
 impl ExecSession {
     async fn confirm_group(&mut self) -> Result<(), ToolError> {
         confirm_shell_group(&mut self.child, &mut self.process_id).await
-    }
-}
-
-fn spawn_shell_command(command: Command) -> std::io::Result<Child> {
-    #[cfg(windows)]
-    {
-        use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
-        let mut wrapped = CommandWrap::from(command);
-        let mut flags = CreationFlags(Default::default());
-        flags.0.0 = 0x0000_0200; // existing CREATE_NEW_PROCESS_GROUP policy
-        wrapped.wrap(KillOnDrop).wrap(flags).wrap(JobObject);
-        // JobObject spawns suspended, assigns to the captured job, then resumes.
-        wrapped.spawn()
-    }
-    #[cfg(not(windows))]
-    {
-        let mut command = command;
-        #[cfg(feature = "os")]
-        {
-            pioneer_os_policy::spawn(|| command.spawn())
-        }
-        #[cfg(not(feature = "os"))]
-        {
-            command.spawn()
-        }
     }
 }
 
@@ -211,6 +188,7 @@ impl Drop for ExecSession {
 impl Default for UnifiedExecHandler {
     fn default() -> Self {
         Self {
+            owner: None,
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             one_shots: StdMutex::new(HashMap::new()),
             next_session_id: AtomicU64::new(0),
@@ -515,6 +493,11 @@ impl ToolHandler for UnifiedExecHandler {
 }
 
 impl UnifiedExecHandler {
+    pub fn with_owner(mut self, owner: pioneer_process::Owner) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
     /// Called after native dispatch tasks have ended. No registry lock spans a
     /// process wait. A cancelled waiter leaves each Child and JoinHandle here.
     pub async fn stop_and_wait(&self) -> Result<(), ToolError> {
@@ -749,9 +732,10 @@ impl UnifiedExecHandler {
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
 
-        let mut child = spawn_shell_command(command).map_err(|error| {
-            ToolError::execution_failed(format!("failed to spawn command: {error}"))
-        })?;
+        let (mut child, lease) = pioneer_process::spawn_shell(command, self.owner.as_ref())
+            .map_err(|error| {
+                ToolError::execution_failed(format!("failed to spawn command: {error}"))
+            })?;
 
         let observation = pioneer_observability::resources::ChildRegistration::register(
             child.id(),
@@ -792,6 +776,7 @@ impl UnifiedExecHandler {
         let poll = Arc::new(Mutex::new(()));
         let _poll = poll.lock().await;
         let session = Arc::new(Mutex::new(ExecSession {
+            lease,
             process_id: child.id(),
             process_correlation: pioneer_observability::scenario::Correlation::capture(),
             observation,
@@ -883,6 +868,12 @@ impl UnifiedExecHandler {
             self.close_session_inner(session_id, false).await?;
         }
 
+        if state.finished
+            && !state.success
+            && let Some(cause) = session.lock().await.lease.limit()
+        {
+            return Err(ToolError::execution_failed(cause.message()));
+        }
         let payload = retained_exec_payload(
             ExecPayloadInput {
                 exit_code: state.exit_code,
@@ -1014,6 +1005,12 @@ impl UnifiedExecHandler {
             self.close_session_inner(args.session_id, false).await?;
         }
 
+        if state.finished
+            && !state.success
+            && let Some(cause) = session.lock().await.lease.limit()
+        {
+            return Err(ToolError::execution_failed(cause.message()));
+        }
         let payload = retained_exec_payload(
             ExecPayloadInput {
                 exit_code: state.exit_code,
@@ -1251,9 +1248,10 @@ async fn run_one_shot(
     let timeout_ms = process_plan.timeout_ms;
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    let child = spawn_shell_command(command).map_err(|error| {
-        ToolError::execution_failed(format!("failed to spawn command: {error}"))
-    })?;
+    let (child, lease) =
+        pioneer_process::spawn_shell(command, owner.owner.as_ref()).map_err(|error| {
+            ToolError::execution_failed(format!("failed to spawn command: {error}"))
+        })?;
     let observation = pioneer_observability::resources::ChildRegistration::register(
         child.id(),
         pioneer_observability::resources::ChildRole::Shell,
@@ -1575,6 +1573,12 @@ async fn run_one_shot(
     if trace.has_saved_output_log() {
         output_stats.truncation_method = "retained_output_log".into();
     }
+    if !status.success()
+        && !timed_out
+        && let Some(cause) = lease.limit()
+    {
+        return Err(ToolError::execution_failed(cause.message()));
+    }
     let payload = retained_exec_payload(
         ExecPayloadInput {
             exit_code: status.code(),
@@ -1800,11 +1804,6 @@ fn build_command(args: &ExecCommandArgs, cwd: &Path) -> Result<(Vec<String>, Com
         let mut cmd = Command::new(command[0].as_str());
         cmd.args(&command[1..]);
         cmd.current_dir(cwd);
-        configure_process_group(&mut cmd)?;
-        // The async owner is the cancellation fence for one-shot commands.
-        // If that owner is dropped while cleanup is being unwound, Tokio must
-        // still terminate the child instead of detaching it.
-        cmd.kill_on_drop(true);
         return Ok((command, cmd));
     }
 
@@ -1867,29 +1866,6 @@ fn apply_process_spawn_plan_environment(command: &mut Command, plan: &ProcessSpa
         command.env_remove(key);
     }
     command.envs(plan.environment.iter());
-}
-
-fn configure_process_group(command: &mut Command) -> Result<(), ToolError> {
-    #[cfg(unix)]
-    {
-        // Spawn each command in its own process group so we can terminate descendants safely.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(windows)]
-    {
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    }
-
-    let _ = command;
-    Ok(())
 }
 
 async fn terminate_child_process(child: &mut Child) -> Result<ExitStatus, ToolError> {

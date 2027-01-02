@@ -226,6 +226,20 @@ impl Snapshot {
     pub fn root_mode(&self) -> u32 {
         self.root_mode
     }
+    /// Bytes copied during publication. File-backed entries keep their data on disk.
+    pub fn payload_bytes(&self) -> Result<u64> {
+        self.entries.iter().try_fold(0u64, |total, (key, entry)| {
+            let Entry::File { bytes, .. } = entry else {
+                return Ok(total);
+            };
+            let len = self
+                .file_backing
+                .get(key)
+                .map_or(bytes.len() as u64, |file| file.metadata.len());
+            total.checked_add(len).context("expanded_limit")
+        })
+    }
+
     pub fn entries(&self) -> &BTreeMap<String, Entry> {
         &self.entries
     }
@@ -1122,6 +1136,11 @@ mod file_backing_tests {
         let buffered = Snapshot::capture(temp.path(), limits, || false)?;
         let streamed =
             Snapshot::capture_file_backed(temp.path(), limits, |key| key == "app.json", || false)?;
+        assert_eq!(
+            streamed.payload_bytes()?,
+            (bytes.len() + b"manifest".len()) as u64
+        );
+        assert_eq!(streamed.payload_bytes()?, buffered.payload_bytes()?);
 
         assert_eq!(streamed.checked_tree_digest()?, buffered.tree_digest());
         assert_eq!(

@@ -274,7 +274,7 @@ impl MessageProcessor {
                 )
                 .await
                 .map_err(|error| {
-                    if app {
+                    if app || cfg!(feature = "os") {
                         app_skill_capacity_error(request_id, &error).unwrap_or_else(invalid)
                     } else {
                         invalid()
@@ -290,9 +290,7 @@ pub(super) fn app_skill_capacity_error(
     error: &anyhow::Error,
 ) -> Option<JsonRpcErrorResponse> {
     let diagnostic = AppStorage::disk_error(error)?;
-    Some(JsonRpcErrorResponse::new(
-        Some(request.clone()),
-        INVALID_REQUEST_CODE,
-        diagnostic,
+    Some(super::super::super::packages::plugin_error(
+        request, diagnostic,
     ))
 }

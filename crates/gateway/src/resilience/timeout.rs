@@ -258,7 +258,23 @@ impl TimeoutPolicyRegistry {
     }
 
     pub fn policy_for_item(&self, item: &TurnItem) -> TimeoutPolicy {
-        self.policy_for_execution_class(item.execution_class(), item.item_type())
+        let mut policy = self.policy_for_execution_class(item.execution_class(), item.item_type());
+        if let TurnItem::SystemEvent {
+            code: Some(code),
+            details: Some(details),
+            ..
+        } = item
+            && code == "agent_runtime_item"
+            && details["nativeItemKind"] == "sleep"
+            && details["status"] == "started"
+            && let Some(duration_ms) = details["durationMs"].as_u64()
+        {
+            // Allow one idle interval for the runtime to report waking up.
+            policy.hard_secs = policy
+                .hard_secs
+                .max(duration_ms.div_ceil(1_000) + policy.idle_secs);
+        }
+        policy
     }
 
     pub fn policy_for_execution_class(
@@ -916,6 +932,33 @@ mod tests {
             registry.recovery_grace_secs(item.execution_class()),
             Some(600)
         );
+    }
+
+    #[test]
+    fn native_sleep_extends_only_the_hard_deadline_for_the_declared_wait() {
+        let registry = TimeoutPolicyRegistry::default();
+        let policy = |kind: &str, duration_ms: serde_json::Value| {
+            registry.policy_for_item(&TurnItem::SystemEvent {
+                id: "wait".to_owned(),
+                level: SystemEventLevel::Info,
+                message: "Agent item started".to_owned(),
+                code: Some("agent_runtime_item".to_owned()),
+                details: Some(serde_json::json!({
+                    "status": "started", "nativeItemKind": kind, "durationMs": duration_ms
+                })),
+            })
+        };
+
+        for (duration_ms, hard_at) in [(180_000, 1_210), (300_000, 1_330), (300_001, 1_331)] {
+            assert_eq!(
+                policy("sleep", duration_ms.into()).deadlines(1_000),
+                (1_030, 1_030, hard_at)
+            );
+        }
+        let default = registry.policy_for(TurnItemType::SystemEvent);
+        assert_eq!(policy("sleep", 1_000.into()), default);
+        assert_eq!(policy("sleep", serde_json::Value::Null), default);
+        assert_eq!(policy("other", 300_000.into()), default);
     }
 
     #[test]

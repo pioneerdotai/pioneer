@@ -211,7 +211,7 @@ impl MessageProcessor {
             let change = control_signal
                 .changing()
                 .with_keys(&[pioneer_crud::GatewayControlWake::Skills.key()]);
-            if deadline.is_some() {
+            if deadline.is_some() || cfg!(feature = "os") {
                 super::super::apps::storage::AppStorage::check_archive_space(
                     &workspace_upload_dir,
                     compressed_size,
@@ -243,7 +243,7 @@ impl MessageProcessor {
             Ok(cleanup) => cleanup,
             Err(error) => {
                 if let Some(code) = crate::message::apps::storage::AppStorage::disk_error(&error)
-                    .filter(|_| deadline.is_some())
+                    .filter(|_| deadline.is_some() || cfg!(feature = "os"))
                     .or_else(|| {
                         crate::message::apps::storage::AppStorage::capacity_error(
                             &error.to_string(),
@@ -799,7 +799,7 @@ impl MessageProcessor {
         .await
         .and_then(|result| result);
         if let Err(error) = written {
-            if app_upload
+            if (app_upload || cfg!(feature = "os"))
                 && let Some(code) = super::super::apps::storage::AppStorage::disk_error(&error)
             {
                 self.invalidate_upload(&upload.upload_id, now, &upload)
@@ -1066,7 +1066,7 @@ impl MessageProcessor {
         let materialized = match prepared {
             Ok(source) => source,
             Err((source, error)) => {
-                if purpose == "app" {
+                if purpose == "app" || cfg!(feature = "os") {
                     let disk = super::super::apps::storage::AppStorage::disk_error(&error);
                     let code = disk.or_else(|| {
                         (error.to_string() == "apps.package_root_too_long")
@@ -2041,6 +2041,8 @@ fn extract_archive_with_purpose_cancellable(
 ) -> Result<PathBuf> {
     let mut extract = || {
         super::check_preparation(cancellation)?;
+        #[cfg(feature = "os")]
+        let space = crate::message::package_delivery::storage::shared_space(cleanup_root)?;
         let mut directory_modes = Vec::new();
         let mut created_directories = HashSet::new();
         let file = fs::File::open(archive_path).with_context(|| {
@@ -2230,6 +2232,10 @@ fn extract_archive_with_purpose_cancellable(
             total_uncompressed = total_uncompressed.saturating_add(file_size);
             if total_uncompressed > max_uncompressed_bytes {
                 bail!("archive uncompressed size exceeds configured limit");
+            }
+            #[cfg(feature = "os")]
+            if let Some(space) = &space {
+                space.check(total_uncompressed as u64)?;
             }
 
             if let Some(parent) = target_path.parent() {

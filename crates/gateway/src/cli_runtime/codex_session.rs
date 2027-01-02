@@ -1254,7 +1254,11 @@ impl CLIAgentRuntimeSessionFactory for CodexCLIAgentRuntimeSessionFactory {
         process_config.args.extend(options.app_server_args.clone());
         process_config = process_config.with_environment(&options.env);
         startup.check_admission()?;
-        let process = spawn_cli_agent_process(&process_config).with_context(|| {
+        let process = pioneer_cli_agent_runtime::process::spawn_cli_agent_process_for(
+            &process_config,
+            &process_instance.owner(),
+        )
+        .with_context(|| {
             format!(
                 "failed to spawn Codex app-server for CLI runtime `{}`",
                 instance.id

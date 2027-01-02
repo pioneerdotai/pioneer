@@ -27,14 +27,20 @@ impl RowPresentation {
         expanded: bool,
         cx: &mut App,
     ) -> AnyElement {
-        let (tool_name, changed_files, exit_code) = match item {
+        let (tool_name, changed_files, file_count, exit_code) = match item {
             TurnItem::FileChange {
                 tool_name,
                 changed_files,
+                changed_file_count,
                 exit_code,
                 ..
-            } => (tool_name.as_str(), changed_files.as_slice(), *exit_code),
-            _ => ("apply_patch", &[][..], None),
+            } => (
+                tool_name.as_str(),
+                changed_files.as_slice(),
+                changed_file_count.unwrap_or(changed_files.len()),
+                *exit_code,
+            ),
+            _ => ("apply_patch", &[][..], 0, None),
         };
 
         let headline = match item.file_change_preview() {
@@ -45,7 +51,11 @@ impl RowPresentation {
                 count = total - 1
             )
             .to_string(),
-            None => tool_name.to_owned(),
+            None => match file_count {
+                0 => tool_name.to_owned(),
+                1 => t!("timeline.file_change.one_file").to_string(),
+                count => t!("timeline.file_change.files_count", count = count).to_string(),
+            },
         };
         let is_running = item_view.status == TimelineEntryStatus::Running;
 

@@ -53,36 +53,54 @@ impl AppStorage {
     pub(in crate::message) fn capacity_error(code: &str) -> Option<&'static str> {
         match code {
             "apps.install_busy" => Some("apps.install_busy"),
-            "apps.disk_capacity" => Some("apps.disk_capacity"),
             "apps.storage_recovering" => Some("apps.storage_recovering"),
             "apps.disk_capacity_unavailable" => Some("apps.disk_capacity_unavailable"),
+            _ => Self::disk_code(code),
+        }
+    }
+
+    pub(in crate::message) fn disk_code(code: &str) -> Option<&'static str> {
+        match code {
+            "apps.disk_capacity" => Some("apps.disk_capacity"),
+            #[cfg(feature = "os")]
+            "apps.disk_quota" => Some("apps.disk_quota"),
             _ => None,
         }
     }
 
     pub(in crate::message) fn install_should_retry(code: &str) -> bool {
-        matches!(
-            code,
-            "apps.install_busy" | "apps.storage_recovering" | "apps.disk_capacity"
-        )
+        matches!(code, "apps.install_busy" | "apps.storage_recovering")
+            || Self::disk_code(code).is_some()
     }
 
     pub(in crate::message) fn disk_error(error: &anyhow::Error) -> Option<&'static str> {
-        error
-            .chain()
-            .any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
-                    || matches!(
-                        cause.downcast_ref::<pioneer_keystore::KeystoreError>(),
-                        Some(pioneer_keystore::KeystoreError::StorageFull)
-                    )
-            })
-            .then_some("apps.disk_capacity")
+        error.chain().find_map(|cause| {
+            if matches!(
+                cause.downcast_ref::<pioneer_keystore::KeystoreError>(),
+                Some(pioneer_keystore::KeystoreError::StorageFull)
+            ) {
+                return Some("apps.disk_capacity");
+            }
+            let io = cause.downcast_ref::<std::io::Error>()?;
+            #[cfg(feature = "os")]
+            {
+                use pioneer_tools::storage::StorageIssue;
+                Some(match StorageIssue::from_io(io)? {
+                    StorageIssue::DiskFull => "apps.disk_capacity",
+                    StorageIssue::SharedQuota => "apps.disk_quota",
+                    StorageIssue::Unavailable => "apps.disk_capacity_unavailable",
+                })
+            }
+            #[cfg(not(feature = "os"))]
+            (io.kind() == std::io::ErrorKind::StorageFull).then_some("apps.disk_capacity")
+        })
     }
 
     pub(in crate::message) fn check_archive_space(directory: &Path, bytes: u64) -> Result<()> {
+        #[cfg(feature = "os")]
+        if let Some(space) = crate::message::package_delivery::storage::shared_space(directory)? {
+            space.check(bytes)?;
+        }
         let existing = directory
             .ancestors()
             .find_map(|ancestor| match ancestor.canonicalize() {
@@ -141,6 +159,36 @@ fn validate_archive_root(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_contract_quota_keeps_its_identity_across_install_errors() {
+        let err = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::QuotaExceeded))
+            .context("publishing package");
+        #[cfg(feature = "os")]
+        {
+            assert_eq!(AppStorage::disk_error(&err), Some("apps.disk_quota"));
+            assert!(AppStorage::install_should_retry("apps.disk_quota"));
+            let id = pioneer_protocol::RequestId::new(pioneer_protocol::generate_id(21)).unwrap();
+            for (code, errno) in [
+                ("apps.disk_capacity", "ENOSPC"),
+                ("apps.disk_quota", "EDQUOT"),
+            ] {
+                let response = crate::message::packages::plugin_error(&id, code);
+                assert_eq!(response.error.message, code);
+                let data = response.error.data.unwrap();
+                assert_eq!(data["code"], code);
+                assert!(data["message"].as_str().unwrap().contains(errno));
+            }
+            let missing = std::io::Error::other(pioneer_tools::storage::StorageIssue::Unavailable);
+            assert_eq!(
+                AppStorage::error_code(&missing.into()),
+                "apps.disk_capacity_unavailable"
+            );
+        }
+        #[cfg(not(feature = "os"))]
+        assert_eq!(AppStorage::disk_error(&err), None);
+        assert_eq!(AppStorage::disk_error(&anyhow::anyhow!("EDQUOT")), None);
+    }
 
     #[test]
     fn only_storage_full_errors_map_to_disk_capacity() {

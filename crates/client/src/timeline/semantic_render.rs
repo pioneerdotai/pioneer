@@ -340,6 +340,20 @@ fn push_work_item(
     author: Option<pioneer_protocol::TurnAuthorSnapshot>,
 ) {
     let (text, markdown) = turn_item_text_and_markdown(&item.item);
+    let mut metadata = item.metadata.clone();
+    // An open terminal needs the full command, but its heading must still
+    // use the same bounded argv (before shell normalization) as the list.
+    if item.detail_state() == Some("open")
+        && item.item_type == TurnItemType::CommandExecution
+        && let Some(meta) = metadata.as_mut()
+        && let Ok(TurnItem::CommandExecution {
+            command, arguments, ..
+        }) = item.item.collapsed_work_item(item.status)
+    {
+        let title =
+            crate::timeline::labels::command_execution_display_command(&command, &arguments);
+        meta["workCommandTitle"] = serde_json::json!(title.unwrap_or_default());
+    }
     push_item_row(
         projection,
         rows,
@@ -363,7 +377,7 @@ fn push_work_item(
             item: item.item.clone(),
             author,
             route: None,
-            opaque_meta: item.metadata.clone(),
+            opaque_meta: metadata,
         },
     );
 }
@@ -784,6 +798,55 @@ mod tests {
         TurnAuthorSnapshot, TurnKind, TurnMention, TurnOrigin, TurnPermissionMode,
         TurnPermissionProfileSource, TurnStatus,
     };
+
+    #[test]
+    fn open_command_keeps_bounded_heading_and_full_terminal_command() {
+        let status = TurnWorkItemStatus::Completed;
+        let item_type = TurnItemType::CommandExecution;
+        let mut item = TurnItem::work_header(
+            item_type,
+            "cmd",
+            status,
+            &serde_json::json!({"toolName":"exec_command"}),
+        )
+        .unwrap();
+        let full = format!("echo {}", "x".repeat(500));
+        let TurnItem::CommandExecution { command, .. } = &mut item else {
+            unreachable!()
+        };
+        *command = vec![full.clone()];
+        let mut work = TurnWorkItem {
+            work_item_id: "work".into(),
+            item_id: "cmd".into(),
+            turn_id: "turn".into(),
+            order_key: "1".into(),
+            source_sequence: 1,
+            source_updated_at_unix_micros: 1,
+            item_type,
+            status,
+            started_at_unix_ms: None,
+            completed_at_unix_ms: None,
+            item,
+            metadata: None,
+        };
+        work.set_detail_state("open");
+        let mut open = ConversationViewState::default();
+        push_work_item(&mut open, &mut vec![], &work, None);
+        let view = super::super::item_presentation::project_item(&open.items[0]);
+        assert_eq!(view.command.unwrap().command, full);
+        work.collapse_detail();
+        let mut collapsed = ConversationViewState::default();
+        push_work_item(&mut collapsed, &mut vec![], &work, None);
+        let preview = super::super::item_presentation::project_item(&collapsed.items[0])
+            .command
+            .unwrap()
+            .command;
+        assert_eq!(preview.len(), 240);
+        assert_eq!(
+            open.items[0].opaque_meta.as_ref().unwrap()["workCommandTitle"],
+            preview
+        );
+    }
 
     #[test]
     fn ordered_pinned_outputs_survive_the_timeline_wire_and_render_round_trip() {

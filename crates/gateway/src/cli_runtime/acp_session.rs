@@ -178,8 +178,13 @@ impl AcpSession {
             bail!("ACP requires an ACP continuation");
         };
         startup.check_admission()?;
-        let (client, incoming, pid) =
-            AcpClient::spawn(spawn, launch.native_event_budget, timeout).await?;
+        let (client, incoming, pid) = AcpClient::spawn_for(
+            spawn,
+            launch.native_event_budget,
+            timeout,
+            Some(&instance.owner()),
+        )
+        .await?;
         let client = Arc::new(client);
         let state = Arc::new(Mutex::new(TurnState::default()));
         let bridge = Arc::new(OnceLock::new());

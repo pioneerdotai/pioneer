@@ -5,7 +5,7 @@
 Use this reference for an Electron app that actually exposes a Chrome DevTools
 Protocol (CDP) endpoint. Native desktop apps do not generally expose CDP, and
 an app's Chromium ancestry alone does not prove that its current build permits
-remote debugging. Prefer an available service connector for supported tasks.
+remote debugging. Use `agent-browser` with the authorized CDP endpoint.
 
 Read the [browser entrypoint](../SKILL.md) for the core loop and
 [tools and runtime](tools-and-runtime.md) for execution and file delivery.

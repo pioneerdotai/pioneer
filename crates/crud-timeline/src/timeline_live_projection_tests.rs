@@ -43,6 +43,138 @@ async fn publish_item(
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn retry_preserves_command_header_and_maintenance_repairs_legacy_rows() {
+    use pioneer_crud_conversations::thread_timeline_projection::{
+        backfill_work_headers_page, find_turn_work_item_projection,
+    };
+    use pioneer_protocol::{
+        ItemStartedNotification, ItemToolRetryResolvedNotification, ToolRetryResolution, TurnItem,
+        TurnItemType, TurnWorkItemStatus,
+    };
+    use serde_json::json;
+
+    let fixture = pioneer_postgres_test::scoped_database().await.unwrap();
+    let db = PostgresDatabase::new(
+        fixture.connect_read_only().await.unwrap(),
+        fixture.connection().clone(),
+    );
+    for sql in [
+        "INSERT INTO workspace(id,name,is_active,is_current) VALUES ('ws','fixture',TRUE,FALSE)",
+        "INSERT INTO thread(id,workspace_id,preview,mode,model,model_provider,status,origin_kind,access_class,created_at,updated_at) VALUES ('thread','ws','','agent','m','p','active','user','workspace',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+        "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at) VALUES ('turn','thread','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+    ] {
+        db.execute_unprepared(sql).await.unwrap();
+    }
+    let command = TurnItem::work_header(
+        TurnItemType::CommandExecution,
+        "cmd",
+        TurnWorkItemStatus::Running,
+        &json!({"toolName":"exec_command"}),
+    )
+    .unwrap();
+    let mut payload = serde_json::to_value(command).unwrap();
+    payload["arguments"] = json!({"command":"git status", "other":"private"});
+    let mut files = TurnItem::work_header(
+        TurnItemType::FileChange,
+        "patch",
+        TurnWorkItemStatus::Running,
+        &json!({"toolName":"apply_patch"}),
+    )
+    .unwrap();
+    if let TurnItem::FileChange { changed_files, .. } = &mut files {
+        *changed_files = vec!["a".into(), "b".into(), "c".into()];
+    }
+    for item in [serde_json::from_value(payload).unwrap(), files] {
+        publish_item(
+            &db,
+            TurnEventPayload::ItemStarted(ItemStartedNotification {
+                workspace_id: "ws".into(),
+                thread_id: "thread".into(),
+                turn_id: "turn".into(),
+                item,
+            }),
+            1,
+        )
+        .await
+        .unwrap();
+    }
+    let cmd_id = super::work_item_projection_id("turn", "cmd");
+    let patch_id = super::work_item_projection_id("turn", "patch");
+    let before = find_turn_work_item_projection(&db, &cmd_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        before.metadata_json["workHeader"]["command"],
+        json!(["git status"])
+    );
+    assert!(!before.metadata_json.to_string().contains("private"));
+    let retry = TurnEventPayload::ItemToolRetryResolved(ItemToolRetryResolvedNotification {
+        workspace_id: "ws".into(),
+        thread_id: "thread".into(),
+        turn_id: "turn".into(),
+        item_id: "cmd".into(),
+        item_type: TurnItemType::CommandExecution,
+        tool_retry_episode_id: "episode".into(),
+        tool_name: "exec_command".into(),
+        attempt_number: 2,
+        resolution: ToolRetryResolution::Succeeded,
+        budgets: vec![],
+        reason: "ok".into(),
+    });
+    let tx = db.begin().await.unwrap();
+    let event = append_prepared_event(
+        &tx,
+        PreparedTurnEvent::prepare_for_storage(retry).unwrap(),
+        unix_to_datetime(2),
+    )
+    .await
+    .unwrap();
+    project_semantic_timeline_live_turn_event(&tx, &event, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let after = find_turn_work_item_projection(&db, &cmd_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after.source_sequence > before.source_sequence);
+    assert_eq!(
+        after.metadata_json["workHeader"],
+        before.metadata_json["workHeader"]
+    );
+
+    db.execute_unprepared("UPDATE turn_work_item_projection SET metadata_json = CASE WHEN item_id = 'cmd' THEN metadata_json::jsonb - 'workHeader' ELSE metadata_json::jsonb #- '{workHeader,changedFileCount}' END").await.unwrap();
+    assert!(
+        backfill_work_headers_page(&db, None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let repaired = find_turn_work_item_projection(&db, &cmd_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(repaired.metadata_json, after.metadata_json);
+    assert_eq!(repaired.source_sequence, after.source_sequence);
+    let patch = find_turn_work_item_projection(&db, &patch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(patch.metadata_json["workHeader"]["changedFileCount"], 3);
+    assert_eq!(
+        patch.metadata_json["workHeader"]["changedFiles"],
+        json!(["a"])
+    );
+    assert!(
+        backfill_work_headers_page(&db, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn compaction_timeline_persists_explicit_terminal_status_with_one_item() {
     let fixture = pioneer_postgres_test::scoped_database().await.unwrap();
     let db = PostgresDatabase::new(

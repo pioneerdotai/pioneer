@@ -1159,6 +1159,7 @@ pub(super) fn build_tool_turn_item(input: ProjectedToolItemInput) -> TurnItem {
                     .unwrap_or_else(|| summary_storage(summary)),
                 recovery,
                 changed_files,
+                changed_file_count: None,
                 exit_code,
                 stdout: None,
                 stderr: None,

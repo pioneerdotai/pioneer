@@ -1198,6 +1198,7 @@ fn file_change_item(
         storage,
         recovery: None,
         changed_files,
+        changed_file_count: None,
         exit_code,
         stdout: metadata_string(metadata, "stdout"),
         stderr: metadata_string(metadata, "stderr"),

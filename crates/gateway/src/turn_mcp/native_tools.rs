@@ -17,6 +17,8 @@ use pioneer_tools::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeToolFamily {
+    #[cfg(feature = "os")]
+    PioneerOs,
     Html,
     ComputerUse,
     Tasks,
@@ -40,6 +42,8 @@ fn launch_catalog_specs(options: &str, models: &str) -> [ConfiguredToolSpec; 2] 
 impl NativeToolFamily {
     pub(crate) fn from_server_id(id: &str) -> Option<Self> {
         match id {
+            #[cfg(feature = "os")]
+            "pioneer-os-tools-v1" => Some(Self::PioneerOs),
             pioneer_tools::html::HTML_SERVER_ID => Some(Self::Html),
             #[cfg(feature = "computer-use")]
             "pioneer-cua-688c5fd62a9f-v1" => Some(Self::ComputerUse),
@@ -52,6 +56,8 @@ impl NativeToolFamily {
 
     pub(crate) fn server_id(self) -> &'static str {
         match self {
+            #[cfg(feature = "os")]
+            Self::PioneerOs => "pioneer-os-tools-v1",
             Self::Html => pioneer_tools::html::HTML_SERVER_ID,
             Self::ComputerUse => "pioneer-cua-688c5fd62a9f-v1",
             Self::Tasks => "pioneer-task-tools-v1",
@@ -62,6 +68,8 @@ impl NativeToolFamily {
 
     pub(crate) fn server_name(self) -> &'static str {
         match self {
+            #[cfg(feature = "os")]
+            Self::PioneerOs => "pioneer_os",
             Self::Html => pioneer_tools::html::HTML_SERVER_NAME,
             Self::ComputerUse => "pioneer_cua",
             Self::Tasks => "pioneer_tasks",
@@ -82,6 +90,17 @@ impl NativeToolFamily {
         static WORKFLOWS: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         static TASKS: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         match self {
+            #[cfg(feature = "os")]
+            Self::PioneerOs => {
+                static OS: std::sync::OnceLock<[ConfiguredToolSpec; 2]> =
+                    std::sync::OnceLock::new();
+                OS.get_or_init(|| {
+                    [
+                        pioneer_tools::os_capabilities::spec(),
+                        pioneer_tools::os_doctor::spec(),
+                    ]
+                })
+            }
             Self::Html => HTML.get_or_init(pioneer_tools::html::html_tool_specs),
             #[cfg(feature = "computer-use")]
             Self::ComputerUse => CUA.get_or_init(pioneer_tools::computer_use_tool_specs),
@@ -153,6 +172,15 @@ impl NativeToolFamily {
 
     pub(crate) fn action(self, name: &str) -> Result<ResourceAction, pioneer_tools::ToolError> {
         match self {
+            #[cfg(feature = "os")]
+            Self::PioneerOs => match name {
+                pioneer_tools::os_capabilities::NAME | pioneer_tools::os_doctor::NAME => {
+                    Ok(ResourceAction::McpUse)
+                }
+                _ => Err(pioneer_tools::ToolError::NotFound(
+                    "unknown PioneerOS operation".into(),
+                )),
+            },
             Self::Html => Ok(ResourceAction::McpUse),
             Self::ComputerUse if pioneer_tools::is_computer_use_tool(name) => {
                 Ok(ResourceAction::McpUse)
@@ -415,8 +443,18 @@ pub(crate) fn exact_definition(tool: &ResolvedMcpTurnTool) -> Option<NativeToolF
     .then_some(family)
 }
 
-pub(crate) fn requires_extended_provider_deadline(tool: &ResolvedMcpTurnTool) -> bool {
-    exact_definition(tool).is_some() && tool.timeout_ms == 0
+pub(crate) fn provider_deadline_secs(tool: &ResolvedMcpTurnTool) -> Option<u64> {
+    exact_definition(tool)?;
+    if tool.timeout_ms == 0 {
+        return Some(crate::cli_runtime::mcp::limits::MANAGED_DURABLE_TOOL_TIMEOUT_SECS);
+    }
+    // A message turn may expose Doctor without any long-running task tools.
+    // Give the Gateway time to return its own bounded timeout and cleanup.
+    #[cfg(feature = "os")]
+    if tool.raw_tool_name == pioneer_tools::os_doctor::NAME {
+        return Some(tool.timeout_ms.div_ceil(1_000) + 10);
+    }
+    None
 }
 
 pub(crate) fn is_task_operation(tool: &ResolvedMcpTurnTool) -> bool {
@@ -618,6 +656,46 @@ mod tests {
     use super::*;
     use crate::turn_mcp::{McpSelectionReason, ResolvedMcpTurnProjection};
     use serde_json::json;
+
+    #[test]
+    fn os_contract_host_tools_require_exact_native_bindings() {
+        let family = NativeToolFamily::from_server_id("pioneer-os-tools-v1");
+        assert_eq!(family.is_some(), cfg!(feature = "os"));
+        let Some(family) = family else { return };
+
+        assert!(family.action("other").is_err());
+        let mut projection = ResolvedMcpTurnProjection::empty("workspace", "turn")
+            .with_native_tools(
+                family
+                    .definitions()
+                    .into_iter()
+                    .map(|spec| (family, spec))
+                    .collect(),
+                McpProjectionLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(projection.tools.len(), 2);
+        for name in ["pioneer_os_capabilities", "pioneer_os_doctor"] {
+            assert_eq!(family.action(name).unwrap(), ResourceAction::McpUse);
+            let tool = projection
+                .tools
+                .iter_mut()
+                .find(|tool| tool.canonical_callable_name == name)
+                .unwrap();
+            let builtin = pioneer_tools::builtin_tool_specs()
+                .into_iter()
+                .find(|configured| configured.spec.name == name)
+                .unwrap();
+            assert_eq!(tool.input_schema, builtin.spec.parameters);
+            assert_eq!(exact_definition(tool), Some(family));
+            if name == "pioneer_os_doctor" {
+                assert!(provider_deadline_secs(tool).unwrap() * 1000 > tool.timeout_ms);
+            }
+            tool.input_schema["properties"]["path"] = json!({"type": "string"});
+            assert!(exact_definition(tool).is_none());
+            assert!(provider_deadline_secs(tool).is_none());
+        }
+    }
 
     #[test]
     fn task_bindings_from_before_media_modes_keep_the_acp_runtime() {
@@ -855,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn every_provider_preserves_native_catalog_with_full_external_allowance() {
+    fn os_contract_every_provider_preserves_native_catalog_with_full_external_allowance() {
         for external in [8, 128, 512] {
             let limits = McpProjectionLimits {
                 max_tools: external,
@@ -883,6 +961,8 @@ mod tests {
             }
             let definitions = [
                 NativeToolFamily::Html,
+                #[cfg(feature = "os")]
+                NativeToolFamily::PioneerOs,
                 NativeToolFamily::ComputerUse,
                 NativeToolFamily::Tasks,
                 NativeToolFamily::Threads,
@@ -911,6 +991,15 @@ mod tests {
                     .any(|tool| tool.canonical_callable_name == "html_render")
             );
             assert_eq!(projection.native_tool_count(), native_count);
+            for name in ["pioneer_os_capabilities", "pioneer_os_doctor"] {
+                assert_eq!(
+                    projection
+                        .tools
+                        .iter()
+                        .any(|tool| tool.canonical_callable_name == name),
+                    cfg!(feature = "os")
+                );
+            }
             let budget =
                 crate::cli_runtime::mcp::limits::CliMcpFacadeProjectionLimits::transport_bounded(
                     external,
@@ -950,6 +1039,8 @@ mod tests {
             );
             for family in [
                 NativeToolFamily::Html,
+                #[cfg(feature = "os")]
+                NativeToolFamily::PioneerOs,
                 NativeToolFamily::ComputerUse,
                 NativeToolFamily::Tasks,
                 NativeToolFamily::Threads,
@@ -979,7 +1070,7 @@ mod tests {
                 .unwrap();
             wait.server_installation_id = "external-task-wait".into();
             assert!(
-                !requires_extended_provider_deadline(wait),
+                provider_deadline_secs(wait).is_none(),
                 "a matching external name cannot select native deadline policy"
             );
             assert_eq!(

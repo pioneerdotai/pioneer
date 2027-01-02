@@ -29,13 +29,20 @@ impl Drop for TemporaryBlobWrite {
 #[derive(Debug, Clone)]
 pub struct LocalArtifactBlobStore {
     runtime_home: PathBuf,
+    staging: Option<crate::ArtifactStaging>,
 }
 
 impl LocalArtifactBlobStore {
     pub fn new(runtime_home: impl Into<PathBuf>) -> Self {
         Self {
             runtime_home: runtime_home.into(),
+            staging: None,
         }
+    }
+
+    pub fn with_staging(mut self, staging: crate::ArtifactStaging) -> Self {
+        self.staging = Some(staging);
+        self
     }
 
     pub fn runtime_home(&self) -> &Path {
@@ -66,6 +73,10 @@ impl LocalArtifactBlobStore {
     }
 
     fn tmp_path(&self, workspace_id: &str) -> ArtifactResult<PathBuf> {
+        if let Some(staging) = &self.staging {
+            workspace_segment(workspace_id)?;
+            return Ok(staging.blob_path());
+        }
         Ok(self
             .workspace_root(workspace_id)?
             .join("tmp")
@@ -95,7 +106,7 @@ impl ArtifactBlobStore for LocalArtifactBlobStore {
             use std::io::{Read, Write};
             let _guard = guard;
             let tmp = store.tmp_path(&workspace)?;
-            let _temporary_write = TemporaryBlobWrite(tmp.clone());
+
             let io = |source| ArtifactError::Io {
                 message: "guarded artifact filesystem operation failed".into(),
                 source,
@@ -106,11 +117,13 @@ impl ArtifactBlobStore for LocalArtifactBlobStore {
                 }
             })?)
             .map_err(io)?;
-            let mut file =
-                std::fs::File::create(&tmp).map_err(|source| ArtifactError::TempWriteFailed {
+            let mut file = std::fs::File::create_new(&tmp).map_err(|source| {
+                ArtifactError::TempWriteFailed {
                     path: tmp.clone(),
                     source,
-                })?;
+                }
+            })?;
+            let _temporary_write = TemporaryBlobWrite(tmp.clone());
             file.write_all(&bytes)
                 .map_err(|source| ArtifactError::TempWriteFailed {
                     path: tmp.clone(),
@@ -221,7 +234,7 @@ impl ArtifactBlobStore for LocalArtifactBlobStore {
         input: ArtifactBlobInput,
     ) -> ArtifactResult<StoredArtifactBlob> {
         let tmp_path = self.tmp_path(workspace_id)?;
-        let _temporary_write = TemporaryBlobWrite(tmp_path.clone());
+
         let tmp_parent = tmp_path.parent().ok_or_else(|| ArtifactError::Io {
             message: format!("artifact temp path has no parent: {}", tmp_path.display()),
             source: ErrorKind::InvalidInput.into(),
@@ -236,13 +249,13 @@ impl ArtifactBlobStore for LocalArtifactBlobStore {
                 source,
             })?;
 
-        let mut tmp_file =
-            fs::File::create(&tmp_path)
-                .await
-                .map_err(|source| ArtifactError::TempWriteFailed {
-                    path: tmp_path.clone(),
-                    source,
-                })?;
+        let mut tmp_file = fs::File::create_new(&tmp_path).await.map_err(|source| {
+            ArtifactError::TempWriteFailed {
+                path: tmp_path.clone(),
+                source,
+            }
+        })?;
+        let _temporary_write = TemporaryBlobWrite(tmp_path.clone());
 
         let mut hasher = Sha256::new();
         let mut size_bytes = 0_u64;

@@ -1376,7 +1376,13 @@ fn mutation_diagnostic(
     let cause = error
         .source
         .as_ref()
-        .map(|source| format!(": {source} (I/O kind: {:?})", source.kind()))
+        .map(|source| {
+            format!(
+                ": {} (I/O kind: {:?})",
+                crate::storage::describe_io(source),
+                source.kind()
+            )
+        })
         .unwrap_or_else(|| format!(": filesystem condition {:?}", error.code));
     diagnostic_at(
         stage,

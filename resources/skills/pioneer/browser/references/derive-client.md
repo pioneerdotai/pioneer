@@ -3,13 +3,14 @@
 <!-- Modified for Pioneer. -->
 
 Use this workflow when the user wants a standalone client/CLI for observed site
-flows. Prefer an available service connector or supported documented API when
-it already covers the task. Recording a browser session helps discover actual
+flows. Recording an agent-browser session helps discover actual
 request shapes; it does not authorize new API effects or broader data access.
 
 All browser commands below carry the task's unique `$browser_session`. Use
 [authentication](authentication.md), [trust boundaries](trust-boundaries.md)
 and [tools and runtime](tools-and-runtime.md) for credentials and artifacts.
+
+For a task the agent itself will repeat, `agent-browser --capture flow open <url>` and `flow save` do steps 1 to 4 in the core and `flow run` replays it without a browser. Use this skill when you need a standalone client outside agent-browser.
 
 ## Record the relevant flows
 

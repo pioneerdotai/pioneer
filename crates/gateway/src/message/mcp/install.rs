@@ -279,17 +279,17 @@ impl MessageProcessor {
                     )
                 }),
             (Err(error), Some(change)) => {
-                let disk_full = change.guard.parent.kind == pioneer_protocol::PackageKind::App
-                    && error.error.message == "apps.disk_capacity";
-                let diagnostic = if disk_full {
-                    "apps.disk_capacity"
-                } else {
-                    "plugins.component_update_failed"
-                };
+                let storage =
+                    super::super::apps::storage::AppStorage::disk_code(&error.error.message)
+                        .filter(|_| {
+                            change.guard.parent.kind == pioneer_protocol::PackageKind::App
+                                || cfg!(feature = "os")
+                        });
+                let diagnostic = storage.unwrap_or("plugins.component_update_failed");
                 let _ = self
                     .interrupt_native_plugin_change(&change, diagnostic)
                     .await;
-                if disk_full {
+                if storage.is_some() {
                     return Err(error);
                 }
                 Err(mcp_error(

@@ -67,9 +67,8 @@ agent-browser snapshot -i
 agent-browser auth login work --no-navigate
 ```
 
-`--no-navigate` skips the initial navigation only. It requires an active
-top-level HTTP(S) page, validates scheme/host/effective port against the effective
-credential URL before filling, then runs the normal controls/submit flow.
+`auth login` normally navigates to the effective credential URL and checks that the loaded page origin matches it. `--no-navigate` suppresses only that initial navigation. An existing active top-level HTTP(S) page is required, and its origin must match the effective credential URL using scheme, host, and effective port. Both modes recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ. Selector waits, credential filling, submit clicking, and submit-triggered navigation remain unchanged.
+
 A command-level `--url` overrides stored/provider URL metadata; in this mode
 it is an expected-origin constraint, not a navigation destination. For an
 authorized hosted identity page:
@@ -98,7 +97,7 @@ Plugins run external executables over `agent-browser.plugin.v1`.
 `~/.agent-browser/config.json`; `--project` writes a project file).
 Do this when plugin setup is requested, not as a routine login fallback.
 Auto-discovered `./agent-browser.json` cannot set plugins; an explicitly
-selected config, environment or user config can. Review the executable and
+selected config or user config can. An explicitly loaded file replaces default config discovery. Review the executable and
 requested capability before using an unconfigured plugin.
 
 Capabilities include `credential.read`, `browser.provider`, `launch.mutate`
@@ -108,7 +107,11 @@ or `--provider`; generic custom operations use
 `--confirm-actions` policies still apply, together with Pioneer permissions;
 do not add a new blanket confirmation requirement or bypass a configured gate.
 
+Credential resolution, browser launch and cleanup, and launch mutation errors omit plugin response error text and unsupported protocol values from diagnostics. A credential plugin that answers `success: false` may opt in to one public message with `userMessage`: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw `error` text and plugin stderr stay redacted. Manifest discovery and `plugin run` retain detailed errors. Plugins remain trusted local executables; this redaction does not sandbox them.
+
 ## Cookies and state files
+
+`state load` requires a browser launched by agent-browser. In a session attached over `--cdp` or `--auto-connect` it is refused, because the file would replace that browser's own login. Saved localStorage and sessionStorage are written through Chrome DevTools, not page JavaScript, and only while the page is on the saved origin. If an origin redirects elsewhere or fails to load, its storage is skipped, the rest still loads, and `state load` lists it under `skippedOrigins`. For `--state` and `--restore` at launch, `session info` lists it under `restoreSkippedOrigins`.
 
 For an approved cookie export or request saved by the user to a private file:
 
@@ -176,10 +179,6 @@ complete a challenge, passkey, consent or 2FA step, let them do it in the
 authorized browser and wait for the application-specific completion signal.
 Ask for user intervention only at the actual missing step. Save state after
 verified success if reuse was requested.
-
-For a protected Vercel deployment, use
-[protected deployments](protected-vercel-deployments.md) rather than treating a
-platform protection page as the application's own login.
 
 ## Basic auth and expiry
 

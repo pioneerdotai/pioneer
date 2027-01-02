@@ -3097,6 +3097,7 @@ fn tool_call_summary_from_item(item: &TurnItem) -> Option<ExecutionCheckpointToo
             storage,
             recovery,
             changed_files,
+            changed_file_count,
             exit_code,
             success,
             outcome,
@@ -3106,7 +3107,7 @@ fn tool_call_summary_from_item(item: &TurnItem) -> Option<ExecutionCheckpointToo
             insert_json_field(
                 &mut metadata,
                 "changed_file_count",
-                usize_to_u64(changed_files.len()),
+                usize_to_u64(changed_file_count.unwrap_or(changed_files.len())),
             );
             if let Some(exit_code) = exit_code {
                 insert_json_field(&mut metadata, "exit_code", i64::from(*exit_code));
@@ -5522,6 +5523,9 @@ pub enum TurnItem {
         recovery: Option<ToolRecoveryView>,
         #[serde(default)]
         changed_files: Vec<String>,
+        // Collapsed work rows carry only a bounded path preview.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changed_file_count: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6902,6 +6906,7 @@ mod tests {
                 storage: ToolStoragePayload::default(),
                 recovery: None,
                 changed_files: vec!["/tmp/a.txt".to_owned()],
+                changed_file_count: None,
                 exit_code: Some(0),
                 stdout: Some("FILE_STDOUT_DO_NOT_COPY".to_owned()),
                 stderr: Some("FILE_STDERR_DO_NOT_COPY".to_owned()),
@@ -9073,6 +9078,32 @@ mod tests {
     }
 
     #[test]
+    fn work_file_preview_preserves_count_across_history_stream_and_recollapse() {
+        let status = crate::TurnWorkItemStatus::Completed;
+        for count in [0, 1, 3, 100] {
+            let mut item = sample_tool_items()
+                .into_iter()
+                .find(|item| matches!(item, TurnItem::FileChange { .. }))
+                .unwrap();
+            let TurnItem::FileChange { changed_files, .. } = &mut item else {
+                unreachable!()
+            };
+            *changed_files = (0..count).map(|i| format!("{i}.rs")).collect();
+            let payload = serde_json::to_value(&item).unwrap();
+            assert!(payload.get("changedFileCount").is_none());
+            let fields = TurnItem::work_header_fields(&payload);
+            assert_eq!(fields["changedFileCount"], json!(count));
+            let header =
+                TurnItem::work_header(item.item_type(), item.item_id(), status, &fields).unwrap();
+            assert_eq!(header, item.collapsed_work_item(status).unwrap());
+            assert_eq!(header, header.collapsed_work_item(status).unwrap());
+            let wire = serde_json::to_value(header).unwrap();
+            assert_eq!(wire["changedFiles"].as_array().unwrap().len(), count.min(1));
+            assert_eq!(wire["changedFileCount"], json!(count));
+        }
+    }
+
+    #[test]
     fn stored_and_streamed_work_headers_agree_without_tool_bodies() {
         let status = crate::TurnWorkItemStatus::Running;
         for item in sample_tool_items() {
@@ -9135,6 +9166,7 @@ mod tests {
                 storage: ToolStoragePayload::default(),
                 recovery: recovery.clone(),
                 changed_files: Vec::new(),
+                changed_file_count: None,
                 exit_code: None,
                 stdout: None,
                 stderr: None,

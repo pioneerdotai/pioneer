@@ -480,50 +480,31 @@ impl FileToolPreview {
 
 impl TurnItem {
     // A collapsed change keeps just the first basename and the total, never the other paths.
-    fn changed_file_summary(
-        path: &str,
-        len: usize,
-        preview_count: Option<&str>,
-    ) -> Option<(String, usize)> {
+    fn changed_file_name(path: &str) -> Option<String> {
         let file = path.rsplit(['/', '\\']).next()?.trim();
         if file.is_empty() {
             return None;
         }
-        let name = file
-            .chars()
-            .take(160)
-            .collect::<String>()
-            .replace(['\r', '\n', '\t'], " ");
-        let count = if len == 1 {
-            preview_count
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1)
-                .max(1)
-        } else {
-            len
-        };
-        Some((name, count))
+        Some(
+            file.chars()
+                .take(160)
+                .collect::<String>()
+                .replace(['\r', '\n', '\t'], " "),
+        )
     }
 
     pub fn file_change_preview(&self) -> Option<(String, usize)> {
         let Self::FileChange {
             changed_files,
-            storage,
+            changed_file_count,
             ..
         } = self
         else {
             return None;
         };
-        let count = match storage {
-            crate::ToolStoragePayload::Metadata { metadata } => {
-                match metadata.get("changedFileCount") {
-                    Some(crate::ToolMetadataValue::Number { value }) => Some(value.as_str()),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        Self::changed_file_summary(changed_files.first()?, changed_files.len(), count)
+        let file = Self::changed_file_name(changed_files.first()?)?;
+        let count = changed_file_count.unwrap_or(changed_files.len()).max(1);
+        Some((file, count))
     }
 
     pub fn file_tool_preview(&self) -> Option<FileToolPreview> {
@@ -550,13 +531,22 @@ impl TurnItem {
 }
 
 impl TurnItem {
+    fn work_files(header: &mut JsonValue, count: usize, first: Option<&str>) {
+        header["changedFileCount"] = serde_json::json!(count);
+        if let Some(file) = first.and_then(Self::changed_file_name) {
+            header["changedFiles"] = serde_json::json!([file]);
+        }
+    }
+
     fn work_command<'a>(parts: impl Iterator<Item = &'a str>, arguments: &JsonValue) -> JsonValue {
         // Some providers supply the command only as a tool argument.
         let mut parts = parts.filter(|v| !v.trim().is_empty()).peekable();
-        let fallback = arguments
-            .get("cmd")
-            .and_then(JsonValue::as_str)
-            .filter(|cmd| !cmd.trim().is_empty());
+        let fallback = ["cmd", "command"].into_iter().find_map(|key| {
+            arguments
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .filter(|cmd| !cmd.trim().is_empty())
+        });
         let mut budget = 240;
         let mut bounded = |part: &str| {
             let value: String = part.chars().take(budget).collect();
@@ -616,16 +606,17 @@ impl TurnItem {
                 &payload["arguments"],
             );
         }
-        if let Some(files) = payload["changedFiles"].as_array()
-            && let Some(path) = files.first().and_then(JsonValue::as_str)
-            && let Some((file, count)) = Self::changed_file_summary(
-                path,
-                files.len(),
-                payload["storage"]["metadata"]["changedFileCount"]["value"].as_str(),
-            )
-        {
-            header["changedFiles"] = json!([file]);
-            header["changedFileCount"] = json!(count);
+        if payload["type"] == "fileChange" {
+            let files = payload["changedFiles"].as_array();
+            let count = payload["changedFileCount"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or_else(|| files.map_or(0, Vec::len));
+            Self::work_files(
+                &mut header,
+                count,
+                files.and_then(|v| v.first()).and_then(JsonValue::as_str),
+            );
         }
         for key in ["status", "nativeMethod"] {
             if let Some(value) = payload["details"].get(key).and_then(JsonValue::as_str) {
@@ -675,18 +666,22 @@ impl TurnItem {
             _ => return Err(serde::de::Error::custom("inline row cannot be collapsed")),
         };
         value["type"] = json!(tag);
-        let name = value["toolName"].as_str().unwrap_or(tag).to_owned();
+        let name = value["toolName"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(match kind {
+                TurnItemType::CommandExecution => "exec_command",
+                TurnItemType::FileChange => "apply_patch",
+                TurnItemType::WebSearch => "web_search",
+                TurnItemType::WebFetch => "web_fetch",
+                TurnItemType::DynamicToolCall => "Tool",
+                _ => tag,
+            })
+            .to_owned();
         value["outputPolicy"] = json!(crate::ToolOutputPolicySnapshot::for_tool_name(&name));
         value["toolName"] = json!(name);
         value["arguments"] = json!({});
         value["storage"] = json!({"kind":"none"});
-        if kind == TurnItemType::FileChange
-            && let Some(count) = value["changedFileCount"].as_u64().filter(|&n| n > 1)
-        {
-            value["storage"] = json!(crate::ToolStoragePayload::Metadata {
-                metadata: crate::ToolMetadata::from_json(json!({"changedFileCount": count})),
-            });
-        }
         if kind == TurnItemType::DynamicToolCall
             && matches!(name.as_str(), "read_file" | "grep_files" | "list_dir")
             && let Ok(preview) =
@@ -736,11 +731,17 @@ impl TurnItem {
             } => {
                 v["command"] = Self::work_command(command.iter().map(String::as_str), arguments);
             }
-            Self::FileChange { exit_code, .. } => {
-                if let Some((file, count)) = self.file_change_preview() {
-                    v["changedFiles"] = json!([file]);
-                    v["changedFileCount"] = json!(count);
-                }
+            Self::FileChange {
+                changed_files,
+                changed_file_count,
+                exit_code,
+                ..
+            } => {
+                Self::work_files(
+                    &mut v,
+                    changed_file_count.unwrap_or(changed_files.len()),
+                    changed_files.first().map(String::as_str),
+                );
                 v["exitCode"] = json!(exit_code);
             }
             Self::WebSearch {

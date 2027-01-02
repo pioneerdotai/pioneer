@@ -421,6 +421,7 @@ impl Callbacks {
             .unwrap_or(65536)
             .min(65536)
             .min((self.max_bytes / 8) as u64) as usize;
+        let owner = pioneer_process::Owner::thread(&self.key.workspace_id, &self.key.thread_id);
         tokio::spawn(async move {
             let started = RuntimeEvent::ItemStarted(RuntimeItemStarted {
                 native_thread_id: Some(session.clone()),
@@ -443,7 +444,7 @@ impl Callbacks {
                 });
                 return;
             }
-            let shell = UnifiedExecHandler::default();
+            let shell = UnifiedExecHandler::default().with_owner(owner);
             let mut observed = None;
             let result = {
                 let run = shell.handle_observed_command(invocation, trace, &mut observed);
@@ -504,6 +505,9 @@ impl Callbacks {
                 }
                 Err(error) => {
                     let diagnostic: String = error.to_string().chars().take(2048).collect();
+                    if cfg!(feature = "os") && observed.is_some() {
+                        final_state.append(&diagnostic, limit);
+                    }
                     metadata["error"] = json!(diagnostic);
                     metadata["success"] = json!(false);
                     final_state.failed = true;
@@ -520,7 +524,9 @@ impl Callbacks {
             metadata["exitCode"] = json!(observed.and_then(|status| status.code()));
             metadata["signal"] = json!(final_state.signal);
             if let Some(signal) = &final_state.signal {
-                metadata["error"] = json!(format!("Command terminated by signal {signal}"));
+                if !cfg!(feature = "os") || metadata.get("error").is_none() {
+                    metadata["error"] = json!(format!("Command terminated by signal {signal}"));
+                }
                 metadata["status"] = json!("failed");
                 metadata["success"] = json!(false);
             }

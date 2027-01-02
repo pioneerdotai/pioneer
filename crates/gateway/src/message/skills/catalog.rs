@@ -496,7 +496,7 @@ impl MessageProcessor {
         mcp_availability: &pioneer_agent::AgentMcpAvailability,
         required: &[&str],
     ) -> anyhow::Result<Vec<pioneer_skills::ResolvedSkill>> {
-        if attachments.is_empty() && required.is_empty() {
+        if !cfg!(feature = "os") && attachments.is_empty() && required.is_empty() {
             return Ok(Vec::new());
         }
         let context = self.skills_runtime_context(workspace_id)?;
@@ -554,6 +554,15 @@ impl MessageProcessor {
             {
                 selected.push(skill.clone());
             }
+        }
+        // The browser uses the runtime's own shell, independent of MCP.
+        // Skip disabled or excluded guides and keep explicit selection order.
+        #[cfg(feature = "os")]
+        if let Some(browser) = resolution.active.iter().find(|skill| {
+            skill.reason == pioneer_skills::SkillResolvedReason::Implicit
+                && pioneer_skills::policy::is_os_browser_guide(&skill.definition)
+        }) {
+            selected.push(browser.clone());
         }
         Ok(selected)
     }

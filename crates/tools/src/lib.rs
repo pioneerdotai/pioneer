@@ -13,6 +13,10 @@ mod network_policy;
 mod no_progress_guard;
 pub mod observation;
 mod orchestrator;
+#[cfg(feature = "os")]
+pub mod os_capabilities;
+#[cfg(feature = "os")]
+pub mod os_doctor;
 mod output_dynamic_policy;
 mod output_policy;
 mod output_projection;
@@ -25,6 +29,7 @@ mod runtime;
 mod sandbox_backend;
 mod shell_format;
 mod spec;
+pub mod storage;
 mod tool_index;
 mod visibility;
 mod web;
@@ -481,9 +486,23 @@ pub fn build_tools_with_environment_and_security_snapshot(
         builder.push_configured_spec(configured_spec);
     }
 
-    let unified_exec_handler = Arc::new(UnifiedExecHandler::default());
+    let owner = pioneer_process::Owner::thread(
+        permission_context
+            .workspace_id
+            .as_deref()
+            .expect("validated workspace"),
+        permission_context
+            .thread_id
+            .as_deref()
+            .expect("validated thread"),
+    );
+    let unified_exec_handler = Arc::new(UnifiedExecHandler::default().with_owner(owner.clone()));
     builder.register_handler("exec_command", unified_exec_handler.clone());
     builder.register_handler("write_stdin", unified_exec_handler.clone());
+    #[cfg(feature = "os")]
+    builder.register_handler(os_capabilities::NAME, Arc::new(os_capabilities::Handler));
+    #[cfg(feature = "os")]
+    builder.register_handler(os_doctor::NAME, Arc::new(os_doctor::Handler(owner)));
     builder.register_handler("read_file", Arc::new(ReadFileHandler));
     builder.register_handler("list_dir", Arc::new(ListDirHandler));
     builder.register_handler("grep_files", Arc::new(GrepHandler));
@@ -1874,6 +1893,52 @@ mod tests {
                 "https://instant.internal.example/api/".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn os_contract_host_tools_are_core_only_on_pioneer_os() {
+        let built = build_builtin_tools(
+            ".",
+            "turn_os",
+            test_permission_context("turn_os"),
+            test_web_config(),
+            test_computer_use_config(),
+        );
+        let enabled = cfg!(feature = "os");
+        for name in ["pioneer_os_capabilities", "pioneer_os_doctor"] {
+            assert_eq!(built.router.has_handler(name), enabled);
+            assert_eq!(
+                built.router.core_tool_names().iter().any(|n| n == name),
+                enabled
+            );
+            assert_eq!(built.router.is_model_visible_tool(name).await, enabled);
+            assert!(
+                !crate::builtin_tool_domain_map()
+                    .iter()
+                    .any(|(_, names)| names.contains(&name))
+            );
+            if enabled {
+                let call = |args: &str| {
+                    built.router.build_tool_call(RawToolCall {
+                        call_id: "os_lookup".into(),
+                        tool_name: name.into(),
+                        arguments: args.into(),
+                    })
+                };
+                assert!(call("{}").is_ok());
+                assert!(call(r#"{"path":"/tmp/alternate.json"}"#).is_err());
+                if name == "pioneer_os_doctor" {
+                    assert!(call(r#"{"section":"resources"}"#).is_ok());
+                    assert!(call(r#"{"section":"all"}"#).is_err());
+                    assert!(call(r#"{"full":true}"#).is_ok());
+                    assert!(call(r#"{"full":"yes"}"#).is_err());
+                    assert!(call(r#"{"args":["--version"]}"#).is_err());
+                } else {
+                    assert!(call(r#"{"tool":"ffmpeg"}"#).is_ok());
+                    assert!(call(r#"{"section":"fonts"}"#).is_ok());
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -184,7 +184,7 @@ fn configure_macos_developer_environment(environment: &mut BTreeMap<String, Stri
     }
 }
 
-fn enforce_process_policy(
+pub(crate) fn enforce_process_policy(
     snapshot: &TurnExecutionSecuritySnapshot,
     command: &[String],
 ) -> Result<(), ToolError> {

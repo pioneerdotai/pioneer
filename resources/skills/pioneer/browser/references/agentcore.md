@@ -4,8 +4,7 @@
 
 Use this guide when the requested browser is hosted by AWS Bedrock AgentCore.
 The provider owns the remote browser session; normal snapshot/ref interaction
-continues through agent-browser. Use a configured service connector if it
-already supports the needed operation, and stay within the selected AWS account,
+continues through agent-browser. Stay within the selected AWS account,
 region and resource scope.
 
 Every command below carries the task-selected unique `$browser_session`.
@@ -15,7 +14,7 @@ keys, session tokens or credential-export output.
 
 ## Credentials and configuration
 
-Upstream 0.39.4 resolves credentials from:
+The AgentCore provider resolves credentials from:
 
 1. Existing `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, with
    `AWS_SESSION_TOKEN` when needed.
@@ -127,6 +126,4 @@ of this allocated browser.
 | CLI/provider syntax differs | Compare installed version and narrow help, as described in tools and runtime |
 
 Report the actual unavailable capability or access scope. Do not treat a
-provider error as permission to create new resources or widen policies. For
-user-requested future/recurring checks, use `system:pioneer/tasks` when its
-skill and tools are available; a long remote session is not a durable schedule.
+provider error as permission to create new resources or widen policies.
