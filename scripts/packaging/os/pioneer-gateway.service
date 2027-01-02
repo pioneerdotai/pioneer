@@ -13,6 +13,9 @@ Group=pioneer
 SupplementaryGroups=kvm
 StateDirectory=pioneer pioneer-home pioneer-workdir
 StateDirectoryMode=0700
+RuntimeDirectory=pioneer-gateway
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
 Environment=HOME=/var/lib/pioneer-home
 Environment=PATH=/usr/local/bin:/usr/bin
 WorkingDirectory=/var/lib/pioneer-workdir

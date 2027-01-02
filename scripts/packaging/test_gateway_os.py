@@ -67,7 +67,9 @@ class GatewayOsTests(unittest.TestCase):
                 self.assertIn("DelegateSubgroup=gateway", unit)
                 self.assertIn("OOMPolicy=continue", unit)
                 for setting in ("StartLimitIntervalSec=0", "Restart=on-failure", "RestartSec=5s",
-                                "RestartSteps=5", "RestartMaxDelaySec=5min"):
+                                "RestartSteps=5", "RestartMaxDelaySec=5min",
+                                "RuntimeDirectory=pioneer-gateway", "RuntimeDirectoryMode=0700",
+                                "RuntimeDirectoryPreserve=restart"):
                     self.assertIn(setting, unit.splitlines())
                 self.assertIn("ReadOnlyPaths=/sys/fs/cgroup", unit)
                 self.assertIn("ReadWritePaths=/sys/fs/cgroup/system.slice/pioneer-gateway.service", unit)

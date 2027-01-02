@@ -173,6 +173,16 @@ edition never installs a replacement. Apps and Workflow Code share private
 state under `/var/lib/pioneer/apps-runtime/msb`. Guest OCI images have a
 separate cache. Populate it before running those workloads offline.
 
+## Local diagnostics
+
+The OS service atomically publishes its version, bound address and startup
+results for Nono and Microsandbox in `/run/pioneer-gateway/doctor.json`.
+The directory is private to the service account. Doctor matches the systemd
+invocation ID before using the file and checks `/health` and `/ready` locally.
+Startup results describe that launch only. A workspace quota fallback verifies
+writes in the private temporary directory and leaves a warning in Doctor.
+A failure to publish diagnostics does not prevent Gateway startup.
+
 ## Integration acceptance
 
 On a disposable installation, start with an empty Microsandbox home and
