@@ -863,6 +863,20 @@ async fn run_gateway_until_shutdown_inner(
             .contains(&config.gateway.thread.recent_window_hours),
         "gateway.thread.recent_window_hours is outside the supported range"
     );
+    let home = runtime_home.clone();
+    // Never make recovery a prerequisite for Gateway availability. An
+    // unsupported filesystem keeps the pre-existing, unswept write paths.
+    let staging = match pioneer_observability::work::spawn_blocking(move || {
+        pioneer_artifacts::ArtifactStaging::open(&home)
+    })
+    .await?
+    {
+        Ok(staging) => Some(staging),
+        Err(error) => {
+            tracing::warn!(%error, "Gateway artifact staging recovery unavailable");
+            None
+        }
+    };
     let mut message_processor = MessageProcessor::new_with_memory_runtime_and_task_config(
         thread_manager,
         provider_registry.clone(),
@@ -876,6 +890,7 @@ async fn run_gateway_until_shutdown_inner(
         runtime_home.clone(),
         thread_episodic_lock_root.clone(),
         config.gateway.artifacts.clone(),
+        staging,
         task_runtime_config,
         thread_episodic_runtime_config_from_gateway_config(&config.gateway.thread_episodic),
         MessageProcessorResilienceConfig {

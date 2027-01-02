@@ -10463,6 +10463,7 @@ fn processor_with_review_config(
         runtime_home,
         capsule_root,
         pioneer_config::GatewayArtifactsConfig::default(),
+        None,
         task_runtime_config,
         crate::thread_episodic::ThreadEpisodicRuntimeConfig {
             enabled: false,
@@ -24942,7 +24943,7 @@ async fn artifact_binary_ingress_case(overloaded: bool) {
             )
             .await
             .expect("valid owner chunk completes the upload"),
-        super::artifacts::upload::ArtifactUploadFinishState::Ready(_)
+        super::artifacts::upload::ArtifactUploadFinishState::Ready(..)
     ));
 }
 

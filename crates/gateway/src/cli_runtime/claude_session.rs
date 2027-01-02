@@ -1406,6 +1406,29 @@ fn claude_process_config_from_instance_with_managed_mcp(
     })
 }
 
+fn claude_readiness_directory(runtime_home: &Path, os_mode: bool) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    if os_mode {
+        // The service mounts a private tmpfs here. Only the local readiness
+        // probe is disposable, never the real provider's profile.
+        return builder
+            .prefix("pioneer-claude-probe-")
+            .tempdir_in("/tmp")
+            .context("create temporary PioneerOS Claude readiness directory");
+    }
+    let parent = runtime_home.join("cli-runtime").join("claude-readiness");
+    std::fs::create_dir_all(&parent).context("failed to create Claude readiness probe root")?;
+    builder
+        .prefix("probe-")
+        .tempdir_in(parent)
+        .context("failed to create private Claude readiness directory")
+}
+
 /// Cheap Claude MCP provider probe. It starts the configured binary and its
 /// managed Pioneer stdio helper, but never sends user input or a model request.
 pub(crate) async fn run_claude_mcp_local_provider_probe(
@@ -1416,13 +1439,7 @@ pub(crate) async fn run_claude_mcp_local_provider_probe(
     if instance.kind != GatewayCliAgentRuntimeKindConfig::Claude {
         bail!("Claude local provider probe requires a Claude runtime instance");
     }
-    let probe_parent = runtime_home.join("cli-runtime").join("claude-readiness");
-    std::fs::create_dir_all(probe_parent.as_path())
-        .context("failed to create Claude readiness probe root")?;
-    let temporary = tempfile::Builder::new()
-        .prefix("probe-")
-        .tempdir_in(probe_parent.as_path())
-        .context("failed to create private Claude readiness directory")?;
+    let temporary = claude_readiness_directory(runtime_home, cfg!(feature = "os"))?;
     let probe_root = temporary.path().to_path_buf();
     let config_home = probe_root.join("config-home");
     let workspace = probe_root.join("workspace");
@@ -4387,6 +4404,24 @@ pub(crate) mod tests {
     use std::process::Stdio;
     use tokio::io::duplex;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn claude_readiness_directory_uses_only_the_selected_root() {
+        let home = tempfile::tempdir().unwrap();
+        let persistent = home.path().join("cli-runtime/claude-readiness");
+        #[cfg(unix)]
+        {
+            let probe = claude_readiness_directory(home.path(), true).unwrap();
+            let path = probe.path().to_owned();
+            assert_eq!(path.parent(), Some(Path::new("/tmp")));
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            assert!(!persistent.exists());
+            drop(probe);
+            assert!(!path.exists());
+        }
+        let probe = claude_readiness_directory(home.path(), false).unwrap();
+        assert_eq!(probe.path().parent(), Some(persistent.as_path()));
+    }
 
     #[tokio::test]
     async fn claude_actual_worker_join_retains_cancelled_wait_and_sticky_panic() {
