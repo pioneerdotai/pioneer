@@ -1,4 +1,5 @@
 use super::super::TimelineRowTopSpacing;
+use crate::assets::PioneerIconName;
 use crate::timeline::row_view::RowPresentation;
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::h_flex;
@@ -9,26 +10,16 @@ use gpui_kit::*;
 use pioneer_client::conversation::reducer::ItemView;
 use pioneer_client::conversation::reducer::TimelineEntry;
 use pioneer_client::conversation::reducer::TimelineEntryStatus;
-use pioneer_client::timeline::labels::TimelineFinalStatusKind;
 use pioneer_client::timeline::labels::file_change_display_text;
 use pioneer_client::timeline::types::TurnItem;
 use std::hash::Hash;
 use std::hash::Hasher;
-
-fn changed_files_label(count: usize) -> String {
-    match count {
-        0 => t!("timeline.file_change.no_files").to_string(),
-        1 => t!("timeline.file_change.one_file").to_string(),
-        value => t!("timeline.file_change.files_count", count = value).to_string(),
-    }
-}
 
 impl RowPresentation {
     pub(super) fn render_item_file_change(
         &self,
         entry: &TimelineEntry,
         item_view: &ItemView,
-        content: &pioneer_client::timeline::item_presentation::TimelineItemPresentation,
         item: &TurnItem,
         top_spacing: TimelineRowTopSpacing,
         is_last_row: bool,
@@ -52,10 +43,19 @@ impl RowPresentation {
             _ => ("apply_patch", &[][..], 0, None),
         };
 
-        let headline = if file_count == 0 {
-            tool_name.to_owned()
-        } else {
-            changed_files_label(file_count)
+        let headline = match item.file_change_preview() {
+            Some((file, 1)) => t!("timeline.file_change.edit", file = file).to_string(),
+            Some((file, total)) => t!(
+                "timeline.file_change.edit_more",
+                file = file,
+                count = total - 1
+            )
+            .to_string(),
+            None => match file_count {
+                0 => tool_name.to_owned(),
+                1 => t!("timeline.file_change.one_file").to_string(),
+                count => t!("timeline.file_change.files_count", count = count).to_string(),
+            },
         };
         let is_running = item_view.status == TimelineEntryStatus::Running;
 
@@ -71,7 +71,7 @@ impl RowPresentation {
                     ))
                 })
                 .when(!is_running, |this| {
-                    this.child(Icon::new(IconName::File).size_4().opacity(0.8))
+                    this.child(Icon::new(PioneerIconName::FileCode).size_4().opacity(0.8))
                 })
                 .child(
                     div()
@@ -95,11 +95,6 @@ impl RowPresentation {
         entry.id.hash(&mut toggle_id_hasher);
         let toggle_id = toggle_id_hasher.finish();
 
-        let status = content
-            .final_status
-            .expect("captured published file change status");
-        let final_status = file_change_status_label(status.kind);
-        let is_successful = status.successful;
         let details = self.body_element().unwrap_or_else(|| {
             let output = match item {
                 TurnItem::FileChange { stdout, stderr, .. } => {
@@ -139,7 +134,6 @@ impl RowPresentation {
                                         .gap_2()
                                         .text_sm()
                                         .font_semibold()
-                                        .child(t!("timeline.file_change.running").to_string())
                                         .when_some(running_elapsed_label, |this, elapsed| {
                                             this.child(elapsed)
                                         })
@@ -174,30 +168,7 @@ impl RowPresentation {
                                 .justify_between()
                                 .gap_3()
                                 .child(summary_row())
-                                .child(
-                                    h_flex()
-                                        .flex_none()
-                                        .max_w(px(300.0))
-                                        .items_center()
-                                        .gap_2()
-                                        .text_sm()
-                                        .child(
-                                            Icon::new(if is_successful {
-                                                IconName::Check
-                                            } else {
-                                                IconName::TriangleAlert
-                                            })
-                                            .size_3p5(),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .child(final_status),
-                                        )
-                                        .child(self.work_disclosure(open)),
-                                ),
+                                .child(self.finished_work_disclosure(open)),
                         )
                         .on_click({
                             let entry_id = entry_id.clone();
@@ -334,16 +305,6 @@ impl RowPresentation {
                     ),
             )
             .into_any_element()
-    }
-}
-
-fn file_change_status_label(kind: TimelineFinalStatusKind) -> String {
-    match kind {
-        TimelineFinalStatusKind::Cancelled => t!("timeline.file_change.cancelled").to_string(),
-        TimelineFinalStatusKind::Blocked => t!("timeline.file_change.blocked").to_string(),
-        TimelineFinalStatusKind::Failed => t!("timeline.file_change.failed").to_string(),
-        TimelineFinalStatusKind::Running => t!("timeline.file_change.running").to_string(),
-        TimelineFinalStatusKind::Completed => t!("timeline.file_change.completed").to_string(),
     }
 }
 

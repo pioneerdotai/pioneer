@@ -10,9 +10,7 @@ use gpui_kit::*;
 use pioneer_client::conversation::reducer::ItemView;
 use pioneer_client::conversation::reducer::TimelineEntry;
 use pioneer_client::conversation::reducer::TimelineEntryStatus;
-use pioneer_client::timeline::labels::TimelineFinalStatusKind;
 use pioneer_client::timeline::labels::download_display_url;
-use pioneer_client::timeline::labels::final_download_status;
 use pioneer_client::timeline::labels::format_bytes_human;
 use pioneer_client::timeline::types::TurnItem;
 use std::hash::Hash;
@@ -30,22 +28,18 @@ impl RowPresentation {
         expanded: bool,
         cx: &mut App,
     ) -> AnyElement {
-        let (display_url, status_code, success, bytes_written) = match item {
+        let (display_url, bytes_written) = match item {
             TurnItem::Download {
                 arguments,
                 url,
                 final_url,
-                status_code,
-                success,
                 bytes_written,
                 ..
             } => (
                 download_display_url(arguments, url.as_deref(), final_url.as_deref()),
-                *status_code,
-                *success,
                 *bytes_written,
             ),
-            _ => (None, None, None, None),
+            _ => (None, None),
         };
 
         let requested_url = display_url
@@ -84,10 +78,6 @@ impl RowPresentation {
         entry.id.hash(&mut toggle_id_hasher);
         let toggle_id = toggle_id_hasher.finish();
 
-        let status = final_download_status(item_view.status, success, status_code);
-        let final_status = download_status_label(status.kind);
-        let is_successful = status.successful;
-
         let full_url_row = if display_url.is_none() {
             div()
                 .w_full()
@@ -124,23 +114,6 @@ impl RowPresentation {
                 .gap_2()
                 .pt_1()
                 .child(full_url_row)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .text_sm()
-                        .when(!is_running, |this| {
-                            this.child(
-                                Icon::new(if is_successful {
-                                    IconName::Check
-                                } else {
-                                    IconName::TriangleAlert
-                                })
-                                .size_3p5(),
-                            )
-                        })
-                        .child(final_status),
-                )
                 .when_some(bytes_written, |this, bytes| {
                     this.child(div().text_sm().opacity(0.8).child(
                         t!("timeline.download.size", size = format_bytes_human(bytes)).to_string(),
@@ -176,7 +149,6 @@ impl RowPresentation {
                                         .gap_2()
                                         .text_sm()
                                         .font_semibold()
-                                        .child(t!("timeline.download.running").to_string())
                                         .when_some(running_elapsed_label, |this, elapsed| {
                                             this.child(elapsed)
                                         })
@@ -211,13 +183,7 @@ impl RowPresentation {
                                 .justify_between()
                                 .gap_3()
                                 .child(host_with_favicon_collapsed)
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_sm()
-                                        .child(self.work_disclosure(open)),
-                                ),
+                                .child(self.finished_work_disclosure(open)),
                         )
                         .on_click({
                             let entry_id = entry_id.clone();
@@ -231,15 +197,5 @@ impl RowPresentation {
         };
 
         self.render_item_row(top_spacing, is_last_row, content_width, content)
-    }
-}
-
-fn download_status_label(kind: TimelineFinalStatusKind) -> String {
-    match kind {
-        TimelineFinalStatusKind::Cancelled => t!("timeline.download.cancelled").to_string(),
-        TimelineFinalStatusKind::Blocked => t!("timeline.download.blocked").to_string(),
-        TimelineFinalStatusKind::Failed => t!("timeline.download.failed").to_string(),
-        TimelineFinalStatusKind::Running => t!("timeline.download.running").to_string(),
-        TimelineFinalStatusKind::Completed => t!("timeline.download.completed").to_string(),
     }
 }

@@ -145,7 +145,6 @@ impl RowPresentation {
                                         .gap_2()
                                         .text_sm()
                                         .font_semibold()
-                                        .child(t!("timeline.web_search.running").to_string())
                                         .when_some(running_elapsed_label, |this, elapsed| {
                                             this.child(elapsed)
                                         })
@@ -186,7 +185,7 @@ impl RowPresentation {
                                         .gap_2()
                                         .text_sm()
                                         .child(results_count_label(result_count))
-                                        .child(self.work_disclosure(open)),
+                                        .child(self.finished_work_disclosure(open)),
                                 ),
                         )
                         .on_click({

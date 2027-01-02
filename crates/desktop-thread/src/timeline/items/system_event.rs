@@ -12,7 +12,6 @@ use pioneer_client::timeline::labels::CapabilityRejectionKind;
 use pioneer_client::timeline::labels::CapabilityRejectionLabel;
 use pioneer_client::timeline::labels::SystemEventDetailLabel;
 use pioneer_client::timeline::labels::SystemEventDetailValue;
-use pioneer_client::timeline::labels::SystemEventLabel;
 use pioneer_client::timeline::labels::SystemEventMessage;
 use pioneer_client::timeline::labels::capability_rejection_rows_for_event;
 use pioneer_client::timeline::labels::execution_window_detail_rows;
@@ -73,41 +72,6 @@ fn system_event_message_text(message: &SystemEventMessage) -> String {
         SystemEventMessage::ToolLoopBudgetExceeded => {
             t!("timeline.system.tool_loop_budget_exceeded").to_string()
         }
-    }
-}
-
-fn system_event_label_text(label: &SystemEventLabel) -> String {
-    match label {
-        SystemEventLabel::Level(SystemEventLevel::Info) => t!("timeline.system.info").to_string(),
-        SystemEventLabel::Level(SystemEventLevel::Warning) => {
-            t!("timeline.system.warning").to_string()
-        }
-        SystemEventLabel::Level(SystemEventLevel::Error) => t!("timeline.system.error").to_string(),
-        SystemEventLabel::Attempt { attempt } => {
-            t!("timeline.system.attempt", attempt = *attempt).to_string()
-        }
-        SystemEventLabel::Timeout => t!("timeline.system.timeout_label").to_string(),
-        SystemEventLabel::Recovery => t!("timeline.system.recovery_label").to_string(),
-        SystemEventLabel::Retry => t!("timeline.system.retry_label").to_string(),
-        SystemEventLabel::Recovered => t!("timeline.system.recovered_label").to_string(),
-        SystemEventLabel::Error => t!("timeline.system.error").to_string(),
-        SystemEventLabel::RetryResolved => t!("timeline.system.retry_resolved_label").to_string(),
-        SystemEventLabel::RetriesExhausted => {
-            t!("timeline.system.retries_exhausted_label").to_string()
-        }
-        SystemEventLabel::ExecutionWindow { window_index } => window_index
-            .map(|window_index| {
-                t!(
-                    "timeline.system.execution_window_with_index",
-                    window_index = window_index
-                )
-                .to_string()
-            })
-            .unwrap_or_else(|| t!("timeline.system.execution_window_label").to_string()),
-        SystemEventLabel::Checkpoint => t!("timeline.system.checkpoint_label").to_string(),
-        SystemEventLabel::Continued => t!("timeline.system.continued_label").to_string(),
-        SystemEventLabel::Paused => t!("timeline.system.paused_label").to_string(),
-        SystemEventLabel::Permissions => t!("timeline.system.permissions_label").to_string(),
     }
 }
 
@@ -226,7 +190,6 @@ impl RowPresentation {
             details_value.as_ref(),
         );
         let presentation_message = system_event_message_text(&presentation.message);
-        let presentation_label = system_event_label_text(&presentation.label);
         let has_details = item_view.work_detail().is_some()
             || code
                 .as_deref()
@@ -292,23 +255,7 @@ impl RowPresentation {
                                 .justify_between()
                                 .gap_3()
                                 .child(event_row())
-                                .child(
-                                    h_flex()
-                                        .flex_none()
-                                        .max_w(px(260.0))
-                                        .items_center()
-                                        .gap_2()
-                                        .text_sm()
-                                        .opacity(0.8)
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .child(presentation_label.clone()),
-                                        )
-                                        .child(self.work_disclosure(open)),
-                                ),
+                                .child(self.work_disclosure(open)),
                         )
                         .on_click({
                             let entry_id = entry_id.clone();
