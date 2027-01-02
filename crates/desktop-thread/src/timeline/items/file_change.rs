@@ -1,4 +1,5 @@
 use super::super::TimelineRowTopSpacing;
+use crate::assets::PioneerIconName;
 use crate::timeline::row_view::RowPresentation;
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::h_flex;
@@ -13,14 +14,6 @@ use pioneer_client::timeline::labels::file_change_display_text;
 use pioneer_client::timeline::types::TurnItem;
 use std::hash::Hash;
 use std::hash::Hasher;
-
-fn changed_files_label(count: usize) -> String {
-    match count {
-        0 => t!("timeline.file_change.no_files").to_string(),
-        1 => t!("timeline.file_change.one_file").to_string(),
-        value => t!("timeline.file_change.files_count", count = value).to_string(),
-    }
-}
 
 impl RowPresentation {
     pub(super) fn render_item_file_change(
@@ -44,11 +37,15 @@ impl RowPresentation {
             _ => ("apply_patch", &[][..], None),
         };
 
-        let file_count = changed_files.len();
-        let headline = if file_count == 0 {
-            tool_name.to_owned()
-        } else {
-            changed_files_label(file_count)
+        let headline = match item.file_change_preview() {
+            Some((file, 1)) => t!("timeline.file_change.edit", file = file).to_string(),
+            Some((file, total)) => t!(
+                "timeline.file_change.edit_more",
+                file = file,
+                count = total - 1
+            )
+            .to_string(),
+            None => tool_name.to_owned(),
         };
         let is_running = item_view.status == TimelineEntryStatus::Running;
 
@@ -64,7 +61,7 @@ impl RowPresentation {
                     ))
                 })
                 .when(!is_running, |this| {
-                    this.child(Icon::new(IconName::File).size_4().opacity(0.8))
+                    this.child(Icon::new(PioneerIconName::FileCode).size_4().opacity(0.8))
                 })
                 .child(
                     div()

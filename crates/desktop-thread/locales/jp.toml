@@ -246,6 +246,8 @@
 "timeline.file_change.exit_code" = "終了コード:"
 "timeline.file_change.failed" = "変更は適用されませんでした"
 "timeline.file_change.files_count" = "%{count} ファイル"
+"timeline.file_change.edit" = "%{file} を編集"
+"timeline.file_change.edit_more" = "%{file} ほか %{count} 件を編集"
 "timeline.file_change.more_files" = "他 %{count} 件"
 "timeline.file_change.no_files" = "ファイルが指定されていません"
 "timeline.file_change.one_file" = "1 ファイル"

@@ -246,6 +246,8 @@
 "timeline.file_change.exit_code" = "退出码："
 "timeline.file_change.failed" = "更改未应用"
 "timeline.file_change.files_count" = "%{count} 个文件"
+"timeline.file_change.edit" = "编辑 %{file}"
+"timeline.file_change.edit_more" = "编辑 %{file} 和另外 %{count} 个文件"
 "timeline.file_change.more_files" = "还有 %{count} 个"
 "timeline.file_change.no_files" = "未指定文件"
 "timeline.file_change.one_file" = "1 个文件"

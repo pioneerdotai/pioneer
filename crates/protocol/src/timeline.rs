@@ -479,6 +479,53 @@ impl FileToolPreview {
 }
 
 impl TurnItem {
+    // A collapsed change keeps just the first basename and the total, never the other paths.
+    fn changed_file_summary(
+        path: &str,
+        len: usize,
+        preview_count: Option<&str>,
+    ) -> Option<(String, usize)> {
+        let file = path.rsplit(['/', '\\']).next()?.trim();
+        if file.is_empty() {
+            return None;
+        }
+        let name = file
+            .chars()
+            .take(160)
+            .collect::<String>()
+            .replace(['\r', '\n', '\t'], " ");
+        let count = if len == 1 {
+            preview_count
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1)
+                .max(1)
+        } else {
+            len
+        };
+        Some((name, count))
+    }
+
+    pub fn file_change_preview(&self) -> Option<(String, usize)> {
+        let Self::FileChange {
+            changed_files,
+            storage,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let count = match storage {
+            crate::ToolStoragePayload::Metadata { metadata } => {
+                match metadata.get("changedFileCount") {
+                    Some(crate::ToolMetadataValue::Number { value }) => Some(value.as_str()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Self::changed_file_summary(changed_files.first()?, changed_files.len(), count)
+    }
+
     pub fn file_tool_preview(&self) -> Option<FileToolPreview> {
         let Self::DynamicToolCall {
             tool_name,
@@ -569,11 +616,16 @@ impl TurnItem {
                 &payload["arguments"],
             );
         }
-        if let Some(file) = payload
-            .pointer("/changedFiles/0")
-            .and_then(JsonValue::as_str)
+        if let Some(files) = payload["changedFiles"].as_array()
+            && let Some(path) = files.first().and_then(JsonValue::as_str)
+            && let Some((file, count)) = Self::changed_file_summary(
+                path,
+                files.len(),
+                payload["storage"]["metadata"]["changedFileCount"]["value"].as_str(),
+            )
         {
-            header["changedFiles"] = json!([file.chars().take(240).collect::<String>()]);
+            header["changedFiles"] = json!([file]);
+            header["changedFileCount"] = json!(count);
         }
         for key in ["status", "nativeMethod"] {
             if let Some(value) = payload["details"].get(key).and_then(JsonValue::as_str) {
@@ -628,6 +680,13 @@ impl TurnItem {
         value["toolName"] = json!(name);
         value["arguments"] = json!({});
         value["storage"] = json!({"kind":"none"});
+        if kind == TurnItemType::FileChange
+            && let Some(count) = value["changedFileCount"].as_u64().filter(|&n| n > 1)
+        {
+            value["storage"] = json!(crate::ToolStoragePayload::Metadata {
+                metadata: crate::ToolMetadata::from_json(json!({"changedFileCount": count})),
+            });
+        }
         if kind == TurnItemType::DynamicToolCall
             && matches!(name.as_str(), "read_file" | "grep_files" | "list_dir")
             && let Ok(preview) =
@@ -677,18 +736,11 @@ impl TurnItem {
             } => {
                 v["command"] = Self::work_command(command.iter().map(String::as_str), arguments);
             }
-            Self::FileChange {
-                changed_files,
-                exit_code,
-                ..
-            } => {
-                v["changedFiles"] = json!(
-                    changed_files
-                        .iter()
-                        .take(1)
-                        .map(|s| short(s))
-                        .collect::<Vec<_>>()
-                );
+            Self::FileChange { exit_code, .. } => {
+                if let Some((file, count)) = self.file_change_preview() {
+                    v["changedFiles"] = json!([file]);
+                    v["changedFileCount"] = json!(count);
+                }
                 v["exitCode"] = json!(exit_code);
             }
             Self::WebSearch {
@@ -793,6 +845,29 @@ impl TurnWorkItem {
 mod file_preview_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn file_change_header_keeps_only_the_first_name_and_total() {
+        let status = TurnWorkItemStatus::Completed;
+        let item = TurnItem::work_header(
+            TurnItemType::FileChange,
+            "edit",
+            status,
+            &json!({
+                "toolName": "apply_patch",
+                "changedFiles": [r"private\src\main.rs", "private/lib.rs", "private/mod.rs"]
+            }),
+        )
+        .unwrap();
+        let fields = TurnItem::work_header_fields(&json!(item));
+        assert!(!fields.to_string().contains("private"));
+        let header = TurnItem::work_header(item.item_type(), "edit", status, &fields).unwrap();
+        assert_eq!(header.file_change_preview(), Some(("main.rs".into(), 3)));
+        assert_eq!(TurnItem::work_header_fields(&json!(header)), fields);
+        assert_eq!(json!(header)["changedFiles"], json!(["main.rs"]));
+        assert_eq!(header, item.collapsed_work_item(status).unwrap());
+        assert_eq!(header, header.collapsed_work_item(status).unwrap());
+    }
 
     #[test]
     fn file_headers_survive_replay_and_collapse_without_arguments_or_output() {

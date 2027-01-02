@@ -246,6 +246,8 @@
 "timeline.file_change.exit_code" = "एग्जिट कोड:"
 "timeline.file_change.failed" = "बदलाव लागू नहीं हुए"
 "timeline.file_change.files_count" = "%{count} फाइलें"
+"timeline.file_change.edit" = "%{file} संपादित करें"
+"timeline.file_change.edit_more" = "%{file} और %{count} अन्य फ़ाइलें संपादित करें"
 "timeline.file_change.more_files" = "और %{count}"
 "timeline.file_change.no_files" = "कोई फाइल निर्दिष्ट नहीं"
 "timeline.file_change.one_file" = "1 फाइल"

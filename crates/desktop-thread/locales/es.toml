@@ -246,6 +246,8 @@
 "timeline.file_change.exit_code" = "Código de salida:"
 "timeline.file_change.failed" = "Cambios no aplicados"
 "timeline.file_change.files_count" = "%{count} archivos"
+"timeline.file_change.edit" = "Editar %{file}"
+"timeline.file_change.edit_more" = "Editar %{file} y %{count} más"
 "timeline.file_change.more_files" = "y %{count} más"
 "timeline.file_change.no_files" = "No se especificaron archivos"
 "timeline.file_change.one_file" = "1 archivo"
