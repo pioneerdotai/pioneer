@@ -175,14 +175,14 @@ impl MigrationTrait for Migration {
             .col(a("principal_id"))
             .and_where(Expr::col(a("outgoing")).is_not_null());
         m.create_index(outgoing).await?;
-        db.execute_unprepared(include_str!("sql/m20270102_000033_inbox/up.sql"))
+        db.execute_unprepared(include_str!("sql/m20270102_000035_inbox/up.sql"))
             .await?;
         Ok(())
     }
 
     async fn down(&self, m: &SchemaManager) -> Result<(), DbErr> {
         m.get_connection()
-            .execute_unprepared(include_str!("sql/m20270102_000033_inbox/down.sql"))
+            .execute_unprepared(include_str!("sql/m20270102_000035_inbox/down.sql"))
             .await?;
         Ok(())
     }
