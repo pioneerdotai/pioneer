@@ -2,6 +2,7 @@
 use crate::core::ClientCore;
 use pioneer_protocol::{WorkspacePushNotification, WorkspacePushParams, WorkspacePushResponse};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct PushController {
@@ -18,6 +19,27 @@ struct Scope {
     supported: Option<bool>,
     recovering: bool,
     bootstrap_retry: bool,
+    // Deadline for a missing initial snapshot or a failed registration.
+    // An established stream has no deadline and does no idle work.
+    retry_at: Option<Instant>,
+}
+impl PushController {
+    pub(super) fn retry_at(&self) -> Option<Instant> {
+        self.scopes
+            .values()
+            .filter_map(|scope| scope.retry_at)
+            .min()
+    }
+    pub(super) fn take_due(&mut self, now: Instant) -> Option<String> {
+        let (workspace, scope) = self
+            .scopes
+            .iter_mut()
+            .find(|(_, scope)| scope.retry_at.is_some_and(|at| at <= now))?;
+        scope.retry_at = None;
+        scope.recovering = true;
+        scope.supported = Some(false);
+        Some(workspace.clone())
+    }
 }
 impl ClientCore {
     pub(crate) fn retire_workspace_push(&self) {
@@ -43,6 +65,7 @@ impl ClientCore {
             if let Some(scope) = owner.push.scopes.get_mut(&workspace) {
                 scope.recovering = true;
                 scope.supported = Some(false);
+                scope.retry_at = None;
             }
             // Retain the last tree stamp until replacement registration. Late
             // legacy read replies must not regain count authority at renewal.
@@ -78,6 +101,18 @@ impl ClientCore {
         owner.push.pending.insert(workspace.to_owned());
         owner.wake();
     }
+    // Closing and reopening may coalesce into a single wake with identical
+    // demand. The old scope must still be replaced after discarding its items.
+    pub(crate) fn reset_inbox_watch(&self, workspace: &str, retry: bool) {
+        self.pause_workspace_push_for_page(workspace);
+        if retry {
+            self.workspace_controller
+                .lock()
+                .expect("workspace controller poisoned")
+                .push
+                .unsupported_identity = None;
+        }
+    }
     pub(crate) fn pause_workspace_push_for_page(&self, workspace: &str) {
         let mut owner = self
             .workspace_controller
@@ -86,6 +121,7 @@ impl ClientCore {
         if let Some(scope) = owner.push.scopes.get_mut(workspace) {
             scope.recovering = true;
             scope.supported = Some(false);
+            scope.retry_at = None;
             let mut inbox_owner = self.task_notifications.lock().expect("task inbox poisoned");
             Self::pause_inbox_push_epoch(&mut inbox_owner.store, workspace);
             // Existing tree counts remain protected from legacy acks. Packets
@@ -135,21 +171,21 @@ impl ClientCore {
         if thread_ids.as_ref().is_some_and(|ids| ids.len() > 4096) {
             thread_ids = None;
         }
-        if inbox.as_ref().is_some_and(|(ids, _)| ids.len() > 4096) {
+        if inbox.as_ref().is_some_and(|(ids, _, _)| ids.len() > 4096) {
             inbox = None;
         }
         let mut tree = thread_ids.is_some();
         let mut wants_inbox = inbox.is_some();
         let mut thread_ids = thread_ids.unwrap_or_default();
         thread_ids.sort();
-        let (mut run_ids, mut inbox_cursor) = inbox.unwrap_or_default();
+        let (mut run_ids, mut inbox_cursor, badge_only) = inbox.unwrap_or_default();
         run_ids.sort();
         let params = {
             let mut owner = self
                 .workspace_controller
                 .lock()
                 .expect("workspace controller poisoned");
-            if owner.push.unsupported_identity.as_ref() == Some(&identity) {
+            if !wants_inbox && owner.push.unsupported_identity.as_ref() == Some(&identity) {
                 // A persistently failing bootstrap falls back once per identity.
                 // Retire a possibly live server registration on this worker,
                 // never by blocking the notification ingress on an RPC.
@@ -172,6 +208,7 @@ impl ClientCore {
                     && scope.identity == identity
                     && scope.params.tree == tree
                     && scope.params.inbox == wants_inbox
+                    && scope.params.inbox_badge_only == (wants_inbox && badge_only)
                     && scope.params.thread_ids == thread_ids
                     && scope.params.run_ids == run_ids
                     && scope.params.inbox_cursor == inbox_cursor
@@ -202,6 +239,7 @@ impl ClientCore {
                 epoch,
                 tree,
                 inbox: wants_inbox,
+                inbox_badge_only: wants_inbox && badge_only,
                 thread_ids,
                 run_ids,
                 inbox_cursor,
@@ -226,6 +264,7 @@ impl ClientCore {
                     supported: None,
                     recovering: false,
                     bootstrap_retry,
+                    retry_at: None,
                 },
             );
             // Install before sending: the authoritative snapshot may arrive
@@ -276,6 +315,7 @@ impl ClientCore {
             return;
         };
         if scope.params.epoch != params.epoch
+            || scope.retry_at.is_some()
             || scope.recovering
             || current_identity.as_ref() != Some(&identity)
         {
@@ -283,8 +323,33 @@ impl ClientCore {
         }
         let failed = result.is_err();
         let supported = result.is_ok_and(|response| response.supported);
+        if wants_inbox && scope.revision > 0 {
+            // A valid snapshot is itself proof of registration, even if the ACK was lost.
+            scope.supported = Some(true);
+            return;
+        }
+        if failed && wants_inbox && !scope.bootstrap_retry {
+            // A lost ACK may leave a live registration. A new epoch replaces
+            // it and catches up any commits missed during the handoff.
+            scope.recovering = true;
+            scope.supported = Some(false);
+            scope.revision = 0;
+            owner.push.pending.insert(workspace.to_owned());
+            owner.wake();
+            return;
+        }
         scope.supported = Some(supported);
-        if !supported || (!tree && !wants_inbox) {
+        if wants_inbox {
+            scope.retry_at = Some(Instant::now() + crate::rpc::RPC_REQUEST_TIMEOUT);
+            if !supported {
+                let mut inbox = self.task_notifications.lock().expect("task inbox poisoned");
+                Self::set_inbox_push_epoch(&mut inbox.store, workspace, None);
+                self.inbox_push_failed(&mut inbox.store, workspace);
+            }
+            owner.wake();
+            return;
+        }
+        if !supported || !tree {
             self.thread_registry
                 .lock()
                 .expect("thread registry poisoned")
@@ -293,7 +358,7 @@ impl ClientCore {
                 .remove(workspace);
             let mut inbox_owner = self.task_notifications.lock().expect("task inbox poisoned");
             Self::set_inbox_push_epoch(&mut inbox_owner.store, workspace, None);
-            if !tree && !wants_inbox {
+            if !tree {
                 owner.push.scopes.remove(workspace);
             }
         }
@@ -301,7 +366,7 @@ impl ClientCore {
             owner.push.unsupported_identity = Some(identity);
         }
         drop(owner);
-        if !supported && (tree || wants_inbox) {
+        if !supported && tree {
             if failed {
                 // A lost reply can follow successful registration. One bounded
                 // cleanup attempt restores legacy hints on the same connection.
@@ -309,6 +374,7 @@ impl ClientCore {
                 unsubscribe.tree = false;
                 unsubscribe.thread_sections = false;
                 unsubscribe.inbox = false;
+                unsubscribe.inbox_badge_only = false;
                 let _: anyhow::Result<WorkspacePushResponse> =
                     crate::rpc::send_json_rpc_request_typed(
                         &self.transport_runtime().ws_command_sender(),
@@ -317,16 +383,7 @@ impl ClientCore {
                         crate::rpc::RPC_REQUEST_TIMEOUT,
                     );
             }
-            if tree {
-                self.queue_directory_refresh(workspace);
-            }
-            if wants_inbox {
-                self.task_notification_intent(
-                    crate::tasks::notifications::TaskNotificationIntent::Refresh {
-                        workspace_id: workspace.to_owned(),
-                    },
-                );
-            }
+            self.queue_directory_refresh(workspace);
         }
     }
     pub(crate) fn recover_malformed_workspace_push(&self) {
@@ -491,6 +548,7 @@ impl ClientCore {
                 }
                 scope.revision = packet.revision;
                 scope.bootstrap_retry = false;
+                scope.retry_at = None;
                 let mut sections_changed = false;
                 if let Some(patch) = &packet.thread_sections {
                     let directory = &mut registry.directory;
@@ -588,9 +646,14 @@ impl ClientCore {
                     && valid_tree
                     && valid_sections
                     && disable.is_none();
-                scope.recovering = true;
+                let delayed = domains.1 && disable.is_some();
+                scope.recovering = !delayed;
                 scope.supported = Some(false);
-                if let Some(identity) = disable {
+                scope.retry_at = delayed.then(|| Instant::now() + crate::rpc::RPC_REQUEST_TIMEOUT);
+                if delayed {
+                    self.inbox_push_failed(&mut inbox_owner.store, &packet.workspace_id);
+                    owner.wake();
+                } else if let Some(identity) = disable {
                     owner.push.unsupported_identity = Some(identity);
                 }
                 registry
@@ -618,21 +681,13 @@ impl ClientCore {
                         self.publish_thread_section_change(publication);
                     }
                 }
-                Some(domains)
+                (!delayed).then_some(domains)
             }
         };
-        if let Some((tree, inbox)) = recover {
-            // Retire once, no packet backlog/retry timer. Existing owners perform
-            // authoritative metadata/prefix recovery then register a fresh epoch.
+        if let Some((tree, _)) = recover {
+            // A single gap requests a fresh epoch immediately.
             if tree {
                 self.queue_directory_refresh(&packet.workspace_id);
-            }
-            if inbox {
-                self.task_notification_intent(
-                    crate::tasks::notifications::TaskNotificationIntent::Refresh {
-                        workspace_id: packet.workspace_id.clone(),
-                    },
-                );
             }
             self.queue_workspace_push(&packet.workspace_id);
         }
@@ -1196,6 +1251,86 @@ pub(super) mod tests {
             }
         }
     }
+    #[test]
+    fn inbox_replaces_unanswered_snapshot_and_stops_retrying_after_delivery() {
+        struct AckOnly;
+        impl JsonRpcRequestTransport for AckOnly {
+            fn send_json_rpc_request(
+                &self,
+                _: String,
+                payload: String,
+                tx: crate::rpc::JsonRpcResponseSender,
+            ) -> Result<(), String> {
+                let wire: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(wire["method"], constants::methods::WORKSPACE_PUSH);
+                let params: WorkspacePushParams =
+                    serde_json::from_value(wire["params"].clone()).unwrap();
+                assert!(params.inbox && params.inbox_badge_only && params.run_ids.is_empty());
+                tx.send(Ok(serde_json::json!({"supported":true}))).unwrap();
+                Ok(())
+            }
+        }
+        let core = push_fixture();
+        *core
+            .transport_runtime()
+            .ws_command_sender()
+            .test_requests
+            .lock()
+            .unwrap() = Some(Arc::new(AckOnly));
+        let _binding = core.subscribe(
+            ClientScope::TaskInbox {
+                workspace_id: "ws".into(),
+            },
+            std::num::NonZeroUsize::new(8).unwrap(),
+        );
+        let mut previous = String::new();
+        for _ in 0..3 {
+            core.reconcile_workspace_push("ws");
+            let mut controller = core.workspace_controller.lock().unwrap();
+            let push = &mut controller.push;
+            let next = push.retry_at().unwrap();
+            assert_ne!(push.scopes["ws"].params.epoch, previous);
+            previous = push.scopes["ws"].params.epoch.clone();
+            assert_eq!(push.take_due(next).as_deref(), Some("ws"));
+            assert!(push.retry_at().is_none());
+        }
+        core.reconcile_workspace_push("ws");
+        let epoch = core.workspace_controller.lock().unwrap().push.scopes["ws"]
+            .params
+            .epoch
+            .clone();
+        let mut packet = WorkspacePushNotification {
+            thread_sections: None,
+            workspace_id: "ws".into(),
+            epoch,
+            revision: 1,
+            snapshot: true,
+            resync_required: false,
+            thread_summaries: vec![],
+            indicators: vec![],
+            inbox: Some(TaskInboxPatch {
+                replace: true,
+                upserts: vec![],
+                removes: vec![],
+                unread_count: 42,
+                next_cursor: None,
+            }),
+        };
+        deliver(&core, &packet);
+        assert!(
+            core.workspace_controller
+                .lock()
+                .unwrap()
+                .push
+                .retry_at()
+                .is_none()
+        );
+        packet.epoch = previous;
+        packet.inbox.as_mut().unwrap().unread_count = 999;
+        deliver(&core, &packet);
+        assert_eq!(core.task_inbox("ws").unwrap().unread_count(), 42);
+    }
+
     #[test]
     fn registered_batch_precedes_ack_and_fences_late_snapshot_duplicates_and_gaps() {
         let core = push_fixture();

@@ -837,3 +837,23 @@ async fn pioneer_root_checks_upgrade_and_rollback_preserve_input_priority() -> R
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn inbox_upgrade_seeds_existing_runs_and_rollback_removes_private_storage() -> Result<()> {
+    with_empty_database(async |database|{
+        let db=database.connection();
+        let preceding=Migrator::migrations().iter().position(|m|m.name()=="m20270102_000035_inbox").context("inbox migration")?;
+        Migrator::up(db,Some(preceding.try_into()?)).await?;
+        db.execute_unprepared("INSERT INTO workspace(id,name) VALUES ('ws','Inbox');
+            INSERT INTO task(id,workspace_id,owner_kind,executor_kind,status,title,goal) VALUES ('t','ws','workspace','tool','completed','Title','Goal');
+            INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind,completed_at)
+            VALUES ('r','t','r',1,1,'succeeded','tool',CURRENT_TIMESTAMP)").await?;
+        for _ in 0..2 {
+            Migrator::up(db,Some(1)).await?;
+            assert!(scalar::<bool>(db,"SELECT pioneer_inbox_batch('ws','p',false)->'ids'=jsonb_build_array('r'::text) AS value",[]).await?);
+            Migrator::down(db,Some(1)).await?;
+            assert!(scalar::<bool>(db,"SELECT to_regnamespace('pioneer_inbox') IS NULL AS value",[]).await?);
+        }
+        Ok(())
+    }).await
+}

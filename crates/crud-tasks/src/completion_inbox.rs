@@ -1,4 +1,4 @@
-//! Set queries over saved runs. No delivery rows or per-recipient result copies.
+//! Incremental per-recipient inbox membership. Result payloads stay on the run.
 use super::status::{task_run_status_from_db, task_run_status_to_db};
 use anyhow::{Context, Result};
 use pioneer_crud_access::task_scope::{
@@ -239,7 +239,7 @@ fn access_condition(access: &TaskCompletionInboxAccess<'_>, unread: bool) -> Con
         )
 }
 
-fn read_at(access: &TaskCompletionInboxAccess<'_>) -> Expr {
+fn read_at(access: &TaskCompletionInboxAccess<'_>, unread_scope: bool) -> Expr {
     use InboxAlias as A;
     use user_notification_outbox::Column as N;
     let legacy = Query::select()
@@ -256,6 +256,26 @@ fn read_at(access: &TaskCompletionInboxAccess<'_>) -> Expr {
     Func::coalesce([
         Expr::col((A::Receipt, task_run_read::Column::ReadAt)).cast_as(Alias::new("timestamptz")),
         Expr::from(legacy),
+        Func::cust(Alias::new("pioneer_inbox_read_at"))
+            .args([
+                Expr::val(access.workspace_id),
+                Expr::val(access.principal_id),
+                Expr::col((A::Run, task_run::Column::Id)),
+                Expr::col((A::Run, task_run::Column::InboxSequence)),
+                // Exact history can include runs outside the current grant.
+                // Never turn a pre-grant completion into a read receipt.
+                if unread_scope {
+                    Expr::val(true)
+                } else {
+                    Expr::case(
+                        access_condition(access, true).add(access_interval(access)),
+                        true,
+                    )
+                    .finally(false)
+                    .into()
+                },
+            ])
+            .into(),
     ])
     .into()
 }
@@ -321,13 +341,16 @@ fn eligibility_epoch(start: Expr) -> Expr {
         .into()
 }
 
-fn unread_condition(access: &TaskCompletionInboxAccess<'_>) -> Condition {
+fn access_interval(access: &TaskCompletionInboxAccess<'_>) -> Condition {
     use InboxAlias as A;
     let completed = || unix_seconds(Expr::col((A::Run, task_run::Column::CompletedAt)));
     Condition::all()
-        .add(read_at(access).is_null())
         .add(completed().gte(Expr::from(access_start_query(access, false))))
         .add(after_sequence(Expr::from(access_start_query(access, true))))
+}
+
+fn unread_condition(access: &TaskCompletionInboxAccess<'_>) -> Condition {
+    access_interval(access).add(read_at(access, true).is_null())
 }
 
 /// A retry moves occurrence.run_id, but occurrence_id stays the first run ID.
@@ -545,43 +568,25 @@ fn internal_completion() -> Expr {
     Expr::exists(evidence)
 }
 
-fn relation(access: &TaskCompletionInboxAccess<'_>, workspace_scan: bool) -> SelectStatement {
-    relation_with_access(access, workspace_scan, workspace_scan)
-}
-
-fn relation_with_access(
-    access: &TaskCompletionInboxAccess<'_>,
-    workspace_scan: bool,
-    unread_access: bool,
-) -> SelectStatement {
+fn relation(access: &TaskCompletionInboxAccess<'_>, unread_access: bool) -> SelectStatement {
     use InboxAlias as A;
     let mut query = Query::select();
-    if workspace_scan {
-        // Workspace pages constrain the workspace task and each task's run epoch.
-        query
-            .from_as(task::Entity, S::Task)
-            .cross_join(task_run::Entity.table_ref().alias(A::Run))
-            .and_where(
-                Expr::col((A::Run, task_run::Column::TaskId)).equals((S::Task, task::Column::Id)),
-            );
-    } else {
-        // The exact path resolves the owning task by primary key after the
-        // run lookup. The row limit prevents flattening this into a workspace
-        // scan when the planner estimates that there are few workspace tasks.
-        let owner = Query::select()
-            .expr(Expr::col(Asterisk))
-            .from(task::Entity)
-            .and_where(Expr::col(task::Column::Id).equals((A::Run, task_run::Column::TaskId)))
-            .and_where(Expr::col(task::Column::WorkspaceId).eq(access.workspace_id))
-            .limit(1)
-            .to_owned();
-        query.from_as(task_run::Entity, A::Run).join_lateral(
-            JoinType::InnerJoin,
-            owner,
-            S::Task,
-            Expr::val(true),
-        );
-    }
+    // The exact path resolves the owning task by primary key after the
+    // run lookup. The row limit prevents flattening this into a workspace
+    // scan when the planner estimates that there are few workspace tasks.
+    let owner = Query::select()
+        .expr(Expr::col(Asterisk))
+        .from(task::Entity)
+        .and_where(Expr::col(task::Column::Id).equals((A::Run, task_run::Column::TaskId)))
+        .and_where(Expr::col(task::Column::WorkspaceId).eq(access.workspace_id))
+        .limit(1)
+        .to_owned();
+    query.from_as(task_run::Entity, A::Run).join_lateral(
+        JoinType::InnerJoin,
+        owner,
+        S::Task,
+        Expr::val(true),
+    );
     let mut query = task_scope_query(query);
     query
         .join_as(
@@ -627,7 +632,7 @@ fn relation_with_access(
     query
 }
 
-fn select_metadata(query: &mut SelectStatement, access: &TaskCompletionInboxAccess<'_>) {
+fn select_metadata(query: &mut SelectStatement, receipt: Expr) {
     use InboxAlias as A;
     use InboxField as F;
     query
@@ -647,7 +652,7 @@ fn select_metadata(query: &mut SelectStatement, access: &TaskCompletionInboxAcce
             Expr::col((A::Run, task_run::Column::CompletedAt)),
             F::CompletedKey,
         )
-        .expr_as(read_at(access), F::ReadKey);
+        .expr_as(receipt, F::ReadKey);
 }
 
 fn unix_seconds(value: Expr) -> Expr {
@@ -753,23 +758,27 @@ fn page_query(
 ) -> SelectStatement {
     use InboxAlias as A;
     let mut page = relation(access, true);
-    select_metadata(&mut page, access);
+    select_metadata(
+        &mut page,
+        Expr::val(None::<String>).cast_as(Alias::new("timestamptz")),
+    );
     page.cond_where(unread_condition(access));
-    if let Some((at, id)) = before {
-        page.and_where(
-            Expr::tuple([
-                Expr::col((A::Run, task_run::Column::CompletedAt)),
-                Expr::col((A::Run, task_run::Column::Id)),
-            ])
-            .lt(Expr::tuple([
-                Expr::val(at).cast_as(Alias::new("timestamptz")),
-                Expr::val(id),
-            ])),
-        );
-    }
-    page.order_by((A::Run, task_run::Column::CompletedAt), Order::Desc)
-        .order_by((A::Run, task_run::Column::Id), Order::Desc)
-        .limit(limit.clamp(1, 101) as u64);
+    let key = Alias::new("inbox_run_id");
+    let keys = Query::select()
+        .column(key.clone())
+        .from_function(
+            Func::cust(Alias::new("pioneer_inbox_page")).args([
+                Expr::val(access.workspace_id),
+                Expr::val(access.principal_id),
+                Expr::val(access.absolute),
+                Expr::val(before.map(|pair| pair.0)).cast_as(Alias::new("timestamptz")),
+                Expr::val(before.map(|pair| pair.1)),
+                Expr::val(limit.clamp(1, 101) as i32),
+            ]),
+            key,
+        )
+        .to_owned();
+    page.and_where(Expr::col((A::Run, task_run::Column::Id)).in_subquery(keys));
     project_page(page)
 }
 
@@ -785,26 +794,290 @@ pub async fn list_task_completion_inbox<C: ConnectionTrait>(
         .map(|row| InboxRow::from_query_result(row, "")?.try_into())
         .collect()
 }
-fn unread_count_query(access: &TaskCompletionInboxAccess<'_>) -> SelectStatement {
-    let mut query = relation(access, true);
-    query
-        .expr_as(Func::count(Expr::col(Asterisk)), InboxField::Count)
-        .cond_where(unread_condition(access));
-    query
+
+fn scope_args(access: &TaskCompletionInboxAccess<'_>) -> [Expr; 3] {
+    [
+        Expr::val(access.workspace_id),
+        Expr::val(access.principal_id),
+        Expr::val(access.absolute),
+    ]
 }
-#[derive(FromQueryResult)]
-struct UnreadCount {
-    count: i64,
+fn inbox_call(name: &str, args: impl IntoIterator<Item = Expr>) -> SelectStatement {
+    Query::select()
+        .expr_as(Func::cust(Alias::new(name)).args(args), InboxField::Count)
+        .to_owned()
 }
+
+pub(crate) fn pending_for_task(task_id: &str) -> SelectStatement {
+    let workspace = Query::select()
+        .column(task::Column::WorkspaceId)
+        .from(task::Entity)
+        .and_where(Expr::col(task::Column::Id).eq(task_id))
+        .to_owned();
+    pending_for_workspace(Expr::from(workspace))
+}
+
+fn pending_for_workspace(workspace: Expr) -> SelectStatement {
+    Query::select()
+        .column(Alias::new("workspace_id"))
+        .from((Alias::new("pioneer_inbox"), Alias::new("feed")))
+        .and_where(Expr::col(Alias::new("pending")).eq(true))
+        .and_where(Expr::col(Alias::new("workspace_id")).eq(workspace))
+        .to_owned()
+}
+
+/// A grant at the current completion sequence or an actor created before
+/// its first completion needs no work. Consult the committed ticket only
+/// when the write actually changed the scope.
+pub async fn finish_inbox_scope_change(
+    db: &pioneer_postgres_pools::PostgresDatabase,
+    change: pioneer_postgres_pools::WorkChange,
+    workspace_id: &str,
+    changed: bool,
+) {
+    if changed {
+        finish_if_pending(db, change, pending_for_workspace(Expr::val(workspace_id))).await;
+    } else {
+        change.completed(false);
+    }
+}
+
+pub(crate) async fn finish_if_pending(
+    db: &pioneer_postgres_pools::PostgresDatabase,
+    change: pioneer_postgres_pools::WorkChange,
+    query: SelectStatement,
+) {
+    // On an unknown outcome leave the guard armed for writer settlement.
+    if let Ok(ticket) = db.query_one(&query).await {
+        change.completed(ticket.is_some());
+    }
+}
+
+/// One indexed lookup, including during bootstrap and offline recovery.
 pub async fn count_unread_task_completion_inbox<C: ConnectionTrait>(
     db: &C,
     access: &TaskCompletionInboxAccess<'_>,
 ) -> Result<u64> {
     let row = db
-        .query_one(&unread_count_query(access))
+        .query_one(&inbox_call("pioneer_inbox_total", scope_args(access)))
         .await?
-        .context("inbox count missing")?;
-    Ok(UnreadCount::from_query_result(&row, "")?.count as u64)
+        .context("missing inbox total")?;
+    let count: Option<i64> = row.try_get("", "count")?;
+    Ok(count.unwrap_or_default().try_into()?)
+}
+
+// Resolve a bounded slice on the reader. Only the conditional application
+// occupies the writer. Lost races are retried from the persisted position.
+async fn advance<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    access: &TaskCompletionInboxAccess<'_>,
+) -> Result<bool> {
+    let row = db
+        .query_one(&inbox_call("pioneer_inbox_batch", scope_args(access)))
+        .await?
+        .context("missing inbox batch")?;
+    let batch: serde_json::Value = row.try_get("", "count")?;
+    let ids: Vec<String> = serde_json::from_value(batch["ids"].clone())?;
+    anyhow::ensure!(ids.len() <= 100, "oversized inbox batch");
+    let mut eligible = Vec::new();
+    if !ids.is_empty() {
+        let mut query = relation(access, true);
+        query
+            .expr_as(
+                Expr::col((InboxAlias::Run, task_run::Column::Id)),
+                InboxField::RunId,
+            )
+            .cond_where(unread_condition(access))
+            .and_where(
+                Expr::col((InboxAlias::Run, task_run::Column::Id)).is_in(ids.iter().cloned()),
+            );
+        for row in db.query_all(&query).await? {
+            eligible.push(row.try_get::<String>("", "run_id")?);
+        }
+    }
+    let more = batch["more"].as_bool().context("missing inbox frontier")?;
+    let apply = inbox_call(
+        "pioneer_inbox_apply",
+        scope_args(access)
+            .into_iter()
+            .chain([Expr::val(batch), Expr::val(serde_json::to_value(eligible)?)]),
+    );
+    let tx = db.begin().await?;
+    let affected: i32 = tx
+        .query_one(&apply)
+        .await?
+        .context("missing inbox apply result")?
+        .try_get("", "count")?;
+    tx.commit().await?;
+    anyhow::ensure!(affected >= 0, "inbox recipient busy or changed");
+    Ok(more)
+}
+
+pub enum InboxChange {
+    Reset,
+    Runs(Vec<String>),
+}
+
+#[derive(serde::Deserialize)]
+struct InboxWork {
+    workspace: String,
+    ticket: i64,
+    recipients: Vec<(String, bool)>,
+}
+
+// A crash before handoff leaves the committed patch pending. After handoff
+// the scope owns delivery or resynchronization. A new connection always
+// starts from a snapshot, including when no devices were online.
+async fn deliver_inbox_changes<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    publish: &mut impl FnMut(&str, &std::collections::HashMap<String, InboxChange>),
+) -> Result<()> {
+    let mut cursor = (String::new(), String::new());
+    let mut busy = false;
+    loop {
+        let query = inbox_call(
+            "pioneer_inbox_outgoing",
+            [Expr::val(cursor.0), Expr::val(cursor.1)],
+        );
+        let row = db
+            .query_one(&query)
+            .await?
+            .context("missing inbox dispatch page")?;
+        let rows: Vec<(String, String, i64, Vec<String>)> =
+            serde_json::from_value(row.try_get::<serde_json::Value>("", "count")?)?;
+        let Some((w, p, _, _)) = rows.last() else {
+            break;
+        };
+        cursor = (w.clone(), p.clone());
+        let mut receipts = Vec::with_capacity(rows.len());
+        let mut pages = std::collections::HashMap::<
+            String,
+            std::collections::HashMap<String, InboxChange>,
+        >::new();
+        for (workspace, principal, stamp, ids) in rows {
+            receipts.push(serde_json::json!({"w":workspace,"p":principal,"s":stamp}));
+            let change = if ids.is_empty() {
+                InboxChange::Reset
+            } else {
+                InboxChange::Runs(ids)
+            };
+            pages
+                .entry(workspace)
+                .or_default()
+                .insert(principal, change);
+        }
+        for (workspace, changes) in pages {
+            publish(&workspace, &changes);
+        }
+        let sent = inbox_call(
+            "pioneer_inbox_sent",
+            [Expr::val(serde_json::to_value(&receipts)?)],
+        );
+        let tx = db.begin().await?;
+        let cleared: i64 = tx
+            .query_one(&sent)
+            .await?
+            .context("missing inbox handoff")?
+            .try_get("", "count")?;
+        tx.commit().await?;
+        busy |= cleared != receipts.len() as i64;
+        if receipts.len() < 32 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    anyhow::ensure!(!busy, "inbox dispatch changed or busy");
+    Ok(())
+}
+
+// One quantum per recipient per pass. A busy recipient keeps its ticket
+// without holding up peers. Changes committed behind either cursor leave
+// a newer ticket, so the final conditional UPDATE cannot lose a wakeup.
+pub async fn project_inbox_pass<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    mut publish: impl FnMut(&str, &std::collections::HashMap<String, InboxChange>),
+) -> Result<bool> {
+    let mut workspace = String::new();
+    let mut principal = String::new();
+    let mut ticket = 0;
+    let mut pending = false;
+    let mut more = false;
+    let mut failure = deliver_inbox_changes(db, &mut publish).await.err();
+    loop {
+        let query = inbox_call(
+            "pioneer_inbox_work",
+            [Expr::val(workspace.clone()), Expr::val(principal.clone())],
+        );
+        let value: Option<serde_json::Value> = db
+            .query_one(&query)
+            .await?
+            .context("missing inbox work")?
+            .try_get("", "count")?;
+        let Some(value) = value else { break };
+        let work: InboxWork = serde_json::from_value(value)?;
+        if workspace != work.workspace {
+            workspace = work.workspace;
+            ticket = work.ticket;
+            pending = false;
+        }
+        let has_next = work.recipients.len() == 32;
+        for (id, absolute) in work.recipients {
+            principal = id;
+            let access = TaskCompletionInboxAccess {
+                workspace_id: &workspace,
+                principal_id: &principal,
+                absolute,
+            };
+            match advance(db, &access).await {
+                Ok(remaining) => pending |= remaining,
+                Err(error) => {
+                    pending = true;
+                    failure = Some(error);
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        if let Err(error) = deliver_inbox_changes(db, &mut publish).await {
+            failure = Some(error);
+        }
+        if !has_next {
+            principal.clear();
+            if pending {
+                more = true;
+            } else {
+                let finish = inbox_call(
+                    "pioneer_inbox_finish",
+                    [Expr::val(workspace.clone()), Expr::val(ticket)],
+                );
+                let tx = db.begin().await?;
+                let done: Option<bool> = tx
+                    .query_one(&finish)
+                    .await?
+                    .context("missing inbox ticket")?
+                    .try_get("", "count")?;
+                tx.commit().await?;
+                match done {
+                    Some(applied) => more |= !applied,
+                    None => failure = Some(anyhow::anyhow!("inbox workspace busy")),
+                }
+            }
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(more)
+}
+
+/// Page and badge share one read snapshot. A request never borrows a writer
+/// or waits for background indexing, even if the projection is behind.
+pub async fn inbox_snapshot(
+    db: &pioneer_postgres_pools::PostgresDatabase,
+    access: &TaskCompletionInboxAccess<'_>,
+) -> Result<(pioneer_postgres_pools::PostgresReadTransaction, u64)> {
+    let read = db.begin_read().await?;
+    let total = count_unread_task_completion_inbox(&read, access).await?;
+    Ok((read, total))
 }
 
 /// Exact unread membership, not broad history lookup. Missing requested IDs
@@ -819,9 +1092,8 @@ pub async fn addressed_patch(
     run_ids: &[String],
 ) -> Result<(Vec<TaskCompletionInboxRow>, u64)> {
     anyhow::ensure!(run_ids.len() <= 100, "inbox addressed batch exceeds limit");
-    let snapshot = db.begin_read().await?;
-    let total = count_unread_task_completion_inbox(&snapshot, access).await?;
-    let entries = find_unread_task_completion_inbox_entries(&snapshot, access, run_ids).await?;
+    let (snapshot, total) = inbox_snapshot(db, access).await?;
+    let entries = unread_entries(&snapshot, access, run_ids, true).await?;
     snapshot.commit().await?;
     Ok((entries, total))
 }
@@ -831,12 +1103,37 @@ pub async fn find_unread_task_completion_inbox_entries<C: ConnectionTrait>(
     access: &TaskCompletionInboxAccess<'_>,
     run_ids: &[String],
 ) -> Result<Vec<TaskCompletionInboxRow>> {
+    // Native delivery checks canonical eligibility immediately after commit.
+    // It must not skip a valid notification while the index is catching up.
+    unread_entries(db, access, run_ids, false).await
+}
+
+async fn unread_entries<C: ConnectionTrait>(
+    db: &C,
+    access: &TaskCompletionInboxAccess<'_>,
+    run_ids: &[String],
+    indexed: bool,
+) -> Result<Vec<TaskCompletionInboxRow>> {
     anyhow::ensure!(run_ids.len() <= 100, "inbox addressed batch exceeds limit");
     if run_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut page = relation_with_access(access, false, true);
-    select_metadata(&mut page, access);
+    let mut page = relation(access, true);
+    select_metadata(
+        &mut page,
+        Expr::val(None::<String>).cast_as(Alias::new("timestamptz")),
+    );
+    if indexed {
+        page.and_where(
+            Func::cust(Alias::new("pioneer_inbox_contains"))
+                .args(
+                    scope_args(access)
+                        .into_iter()
+                        .chain([Expr::col((InboxAlias::Run, task_run::Column::Id))]),
+                )
+                .into(),
+        );
+    }
     page.cond_where(unread_condition(access))
         .and_where(
             Expr::col((InboxAlias::Run, task_run::Column::Id)).is_in(run_ids.iter().cloned()),
@@ -855,7 +1152,7 @@ pub async fn find_task_completion_inbox_entry<C: ConnectionTrait>(
     run_id: &str,
 ) -> Result<Option<TaskCompletionInboxRow>> {
     let mut page = relation(access, false);
-    select_metadata(&mut page, access);
+    select_metadata(&mut page, read_at(access, false));
     page.and_where(Expr::col((InboxAlias::Run, task_run::Column::Id)).eq(run_id))
         .limit(1);
     db.query_one(&project_page(page))
@@ -864,28 +1161,25 @@ pub async fn find_task_completion_inbox_entry<C: ConnectionTrait>(
         .transpose()
 }
 
-/// The statement snapshot defines the receipt set, including ACL and workspace.
-/// A completion published later stays unread even if its timestamp is equal.
-pub async fn mark_all_task_completion_inbox_read<C: ConnectionTrait>(
+pub async fn mark_all_task_completion_inbox_read<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     access: &TaskCompletionInboxAccess<'_>,
     at: &str,
-) -> Result<()> {
-    db.execute(&read_all_query(access, at)?).await?;
-    Ok(())
-}
-
-fn read_all_query(
-    access: &TaskCompletionInboxAccess<'_>,
-    at: &str,
-) -> Result<sea_orm::sea_query::InsertStatement> {
-    let mut source = relation(access, true);
-    source
-        .expr(Expr::val(access.principal_id))
-        .column((InboxAlias::Run, task_run::Column::Id))
-        .expr(Expr::val(at))
-        .cond_where(unread_condition(access));
-    receipt_insert(source)
+) -> Result<bool> {
+    let query = inbox_call(
+        "pioneer_inbox_read_all",
+        scope_args(access)
+            .into_iter()
+            .chain([Expr::val(at).cast_as(Alias::new("timestamptz"))]),
+    );
+    let tx = db.begin().await?;
+    let applied: Option<bool> = tx
+        .query_one(&query)
+        .await?
+        .context("missing read-all result")?
+        .try_get("", "count")?;
+    tx.commit().await?;
+    applied.context("inbox access changed during read-all")
 }
 
 fn receipt_insert(source: SelectStatement) -> Result<sea_orm::sea_query::InsertStatement> {
@@ -1134,35 +1428,41 @@ pub async fn mark_viewed_task_completion_inbox_read_with_changes<
             .chain(viewed.result_items.iter().map(|item| item.turn_id.as_str()))
             .collect::<std::collections::BTreeSet<_>>()
     });
-    let tx = db.begin().await?;
     let viewed_thread = Query::select()
         .expr(Expr::val(1))
         .from(thread::Entity)
         .and_where(Expr::col(thread::Column::Id).eq(&viewed.thread_id))
         .and_where(Expr::col(thread::Column::WorkspaceId).eq(access.workspace_id))
         .to_owned();
-    anyhow::ensure!(
-        tx.query_one(&viewed_thread).await?.is_some(),
-        "invalid inbox viewport thread"
-    );
     if let Some(turns) = candidate_turn_ids
         .as_ref()
         .filter(|turns| !turns.is_empty())
     {
         // Deliberately a superset: no role/status/ACL filters can accidentally
-        // exclude a real proof. Existence is checked under the same writer
-        // transaction as viewport belonging and all positive receipt writes.
+        // exclude a real proof. Validate the viewport and absence of any
+        // matching link in one reader snapshot. Ordinary timeline items
+        // never need a writer. Recheck positive evidence under the write lock.
         let candidates = Query::select()
             .expr(Expr::val(1))
             .from(task_run_turn::Entity)
             .and_where(Expr::col(task_run_turn::Column::TurnId).is_in(turns.iter().copied()))
             .limit(1)
             .to_owned();
-        if tx.query_one(&candidates).await?.is_none() {
-            tx.commit().await?;
+        let mut probe = viewed_thread.clone();
+        probe.expr_as(Expr::exists(candidates), Alias::new("has_candidates"));
+        let row = db
+            .query_one(&probe)
+            .await?
+            .context("invalid inbox viewport thread")?;
+        if !row.try_get::<bool>("", "has_candidates")? {
             return Ok(ViewedInboxRead::default());
         }
     }
+    let tx = db.begin().await?;
+    anyhow::ensure!(
+        tx.query_one(&viewed_thread).await?.is_some(),
+        "invalid inbox viewport thread"
+    );
     let mut result = ViewedInboxRead::default();
     #[derive(Clone, Copy)]
     enum Evidence<'a> {
@@ -1339,7 +1639,7 @@ pub async fn mark_viewed_task_completion_inbox_read_with_changes<
                 .expr(Expr::val(at));
             // This is a real viewport read, including an explicitly viewed old
             // result. Activation alone never creates a receipt; actual viewing does.
-            source.and_where(read_at(access).is_null());
+            source.and_where(read_at(access, false).is_null());
             let mut insert = receipt_insert(source)?;
             insert.returning_col(task_run_read::Column::RunId);
             for row in tx.query_all(&insert).await? {
@@ -1397,33 +1697,15 @@ pub async fn mark_task_completion_inbox_read<C: ConnectionTrait>(
     access: &TaskCompletionInboxAccess<'_>,
     run_id: &str,
     read_at: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let mut source = relation(access, false);
     source
         .expr(Expr::val(access.principal_id))
         .column((InboxAlias::Run, task_run::Column::Id))
         .expr(Expr::val(read_at))
         .and_where(Expr::col((InboxAlias::Run, task_run::Column::Id)).eq(run_id))
-        .and_where(self::read_at(access).is_null());
-    let insert = Query::insert()
-        .into_table(task_run_read::Entity)
-        .columns([
-            task_run_read::Column::PrincipalId,
-            task_run_read::Column::RunId,
-            task_run_read::Column::ReadAt,
-        ])
-        .select_from(source)?
-        .on_conflict(
-            OnConflict::columns([
-                task_run_read::Column::PrincipalId,
-                task_run_read::Column::RunId,
-            ])
-            .do_nothing()
-            .to_owned(),
-        )
-        .to_owned();
-    db.execute(&insert).await?;
-    Ok(())
+        .and_where(self::read_at(access, false).is_null());
+    Ok(db.execute(&receipt_insert(source)?).await?.rows_affected() > 0)
 }
 
 #[cfg(test)]
@@ -1442,7 +1724,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn page_and_count_plans_seek_workspace_tasks_before_runs() -> Result<()> {
+    async fn pages_seek_the_active_generation_and_count_avoids_history() -> Result<()> {
         with_database(async |fixture| {
             let writer = fixture.connection();
             writer.execute_unprepared(
@@ -1472,30 +1754,14 @@ mod tests {
                     Some(("2026-10-16T10:00:00Z", "run")),
                     31,
                 )),
-                DbBackend::Postgres.build(&unread_count_query(&access)),
-                DbBackend::Postgres.build(&read_all_query(&access, "2026-10-18T21:00:00Z")?),
+                DbBackend::Postgres.build(&inbox_call("pioneer_inbox_total",scope_args(&access))),
             ] {
                 let values = statement.values.as_ref().context("bound inbox values")?;
                 assert!(values.0.contains(&access.workspace_id.into()));
                 assert!(values.0.contains(&access.principal_id.into()));
-                let plan = explain(&db, statement).await?;
-                let plan_text = plan.join("\n");
-                let task = plan.iter().position(|line| {
-                    line.contains("Index") && line.contains("idx_task_inbox_workspace_id")
-                }).unwrap_or_else(|| panic!("missing workspace task seek: {plan_text}"));
-                let run = plan.iter().position(|line| {
-                    line.contains("Index") && line.contains("idx_task_run_inbox_epoch")
-                }).unwrap_or_else(|| panic!("missing task-local run seek: {plan_text}"));
-                assert!(task < run, "{plan_text}");
-                assert!(plan_text.contains("workspace_id = 'inbox-plan-local'"), "{plan_text}");
-                assert!(plan_text.contains("task_id = t.id"), "{plan_text}");
-                assert!(plan_text.contains("floor(EXTRACT(epoch"), "{plan_text}");
-                assert!(
-                    !plan_text.contains("Seq Scan on task t ")
-                        && !plan_text.contains("Seq Scan on task_run r ")
-                        && !plan_text.contains("Seq Scan on task_run sequence_run"),
-                    "{plan_text}"
-                );
+                let plan = explain(&db, statement).await?.join("\n");
+                assert!(!plan.contains("Seq Scan on task_run r ") && !plan.contains("Seq Scan on task t "),"{plan}");
+                assert!(plan.contains("pioneer_inbox_page") || plan.starts_with("Result"),"{plan}");
             }
 
             let mut exact = relation(&access, false);

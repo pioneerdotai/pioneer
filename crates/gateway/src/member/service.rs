@@ -146,6 +146,7 @@ impl MemberService {
             return Err(scope_mismatch());
         }
         let database = self.store.database_connection();
+        let inbox = database.work_signal("tasks.inbox").changing();
         let transaction = database
             .begin()
             .await
@@ -245,10 +246,12 @@ impl MemberService {
                     .context("failed to commit Member suspension transaction")
                     .map_err(MemberServiceError::Unavailable)?;
                 database.work_signal("tasks.push").notify();
+                inbox.completed(committed.response.changed);
                 Ok(committed)
             }
             Err(error) => {
                 let _ = transaction.rollback().await;
+                inbox.completed(false);
                 Err(error)
             }
         }
@@ -267,6 +270,7 @@ impl MemberService {
             return Err(scope_mismatch());
         }
         let database = self.store.database_connection();
+        let inbox = database.work_signal("tasks.inbox").changing();
         let transaction = database
             .begin()
             .await
@@ -357,10 +361,12 @@ impl MemberService {
                     .await
                     .context("failed to commit Member restore transaction")
                     .map_err(MemberServiceError::Unavailable)?;
+                inbox.completed(committed.response.changed);
                 Ok(committed)
             }
             Err(error) => {
                 let _ = transaction.rollback().await;
+                inbox.completed(false);
                 Err(error)
             }
         }
@@ -379,6 +385,7 @@ impl MemberService {
             return Err(scope_mismatch());
         }
         let database = self.store.database_connection();
+        let inbox = database.work_signal("tasks.inbox").changing();
         let transaction = database
             .begin()
             .await
@@ -497,10 +504,12 @@ impl MemberService {
                     .context("failed to commit Member removal transaction")
                     .map_err(MemberServiceError::Unavailable)?;
                 database.work_signal("tasks.push").notify();
+                inbox.completed(committed.response.changed);
                 Ok(committed)
             }
             Err(error) => {
                 let _ = transaction.rollback().await;
+                inbox.completed(false);
                 Err(error)
             }
         }
@@ -788,6 +797,7 @@ impl MemberService {
             return Err(MemberServiceError::RateLimited);
         }
         let database = self.store.database_connection();
+        let inbox = database.work_signal("tasks.inbox").changing();
         let transaction = database
             .begin()
             .await
@@ -865,10 +875,12 @@ impl MemberService {
                     .await
                     .context("failed to commit workspace member add transaction")
                     .map_err(MemberServiceError::Unavailable)?;
+                inbox.completed(response.changed);
                 Ok(response)
             }
             Err(error) => {
                 let _ = transaction.rollback().await;
+                inbox.completed(false);
                 Err(error)
             }
         }
@@ -887,6 +899,7 @@ impl MemberService {
             return Err(scope_mismatch());
         }
         let database = self.store.database_connection();
+        let inbox = database.work_signal("tasks.inbox").changing();
         let transaction = database
             .begin()
             .await
@@ -959,10 +972,12 @@ impl MemberService {
                     .await
                     .context("failed to commit workspace member removal transaction")
                     .map_err(MemberServiceError::Unavailable)?;
+                inbox.completed(committed.response.changed);
                 Ok(committed)
             }
             Err(error) => {
                 let _ = transaction.rollback().await;
+                inbox.completed(false);
                 Err(error)
             }
         }

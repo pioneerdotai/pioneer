@@ -981,31 +981,19 @@ impl MessageProcessor {
                 | TaskEventPayload::TaskThreadLineageCreated { .. }
                 | TaskEventPayload::ChildThreadLinked { .. }
         ) {
-            let changes_inbox =
-                !matches!(
+            // Only the presentation hint belongs here. The durable fanout
+            // page has already signalled pending inbox work before delivery.
+            if context.run_id.is_none()
+                && matches!(
                     &event.payload,
-                    TaskEventPayload::RunStarted { .. } | TaskEventPayload::TaskResumed { .. }
-                        // Task terminal projections change lifecycle only. Each
-                        // changed run has its own durable Run terminal event;
-                        // direct task terminal/cancel does not rewrite historical
-                        // run cards. Metadata/root/access events below still reset.
-                        | TaskEventPayload::TaskCompleted { .. }
-                        | TaskEventPayload::TaskFailed { .. }
-                        | TaskEventPayload::TaskBlocked { .. }
-                        | TaskEventPayload::TaskCancelled { .. }
-                ) && (!matches!(&event.payload, TaskEventPayload::RunCreated { .. })
-                    || task_response
-                        .run
-                        .as_ref()
-                        .is_some_and(|run| run.status.is_terminal()));
-            if changes_inbox {
-                if let Some(run_id) = context.run_id.as_deref() {
-                    self.dirty_push(&workspace_id, None, None, Some(run_id), false, None);
-                } else {
-                    // Task metadata/root/lineage may affect several historical
-                    // unread runs; a latest-only lookup is insufficient.
-                    self.dirty_push_inbox(&workspace_id, None, None);
-                }
+                    TaskEventPayload::TaskUpdated { .. }
+                        | TaskEventPayload::TaskRecovered { .. }
+                        | TaskEventPayload::TaskThreadLineageCreated { .. }
+                        | TaskEventPayload::ChildThreadLinked { .. }
+                        | TaskEventPayload::DepthLimitExceeded { .. }
+                )
+            {
+                self.dirty_push_inbox(&workspace_id, None, None);
             }
             self.send_notification_to_task_workspace_connections(
                 &notification_task_id,

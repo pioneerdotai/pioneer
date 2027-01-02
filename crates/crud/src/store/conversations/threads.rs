@@ -171,47 +171,55 @@ impl CrudStore {
         let thread_id = thread_id.to_owned();
         let member_principal_id = member_principal_id.cloned();
         let name = name.map(str::to_owned);
-        self.retry_write_on_conflict(|| {
-            let workspace_id = workspace_id.clone();
-            let thread_id = thread_id.clone();
-            let member_principal_id = member_principal_id.clone();
-            let name = name.clone();
-            async move {
-                let transaction = self
-                    .connection
-                    .begin()
-                    .await
-                    .context("failed to begin thread management transaction")?;
-                if let Some(principal_id) = member_principal_id.as_ref()
-                    && find_workspace_membership(&transaction, principal_id, workspace_id.as_str())
+        let inbox = self.connection.work_signal("tasks.inbox").changing();
+        let result = self
+            .retry_write_on_conflict(|| {
+                let workspace_id = workspace_id.clone();
+                let thread_id = thread_id.clone();
+                let member_principal_id = member_principal_id.clone();
+                let name = name.clone();
+                async move {
+                    let transaction = self
+                        .connection
+                        .begin()
+                        .await
+                        .context("failed to begin thread management transaction")?;
+                    if let Some(principal_id) = member_principal_id.as_ref()
+                        && find_workspace_membership(
+                            &transaction,
+                            principal_id,
+                            workspace_id.as_str(),
+                        )
                         .await?
                         .is_none()
-                {
+                    {
+                        transaction
+                            .rollback()
+                            .await
+                            .context("failed to roll back unauthorized thread management")?;
+                        return Ok(None);
+                    }
+                    let result = thread_writes::update_user_thread_management(
+                        &transaction,
+                        workspace_id.as_str(),
+                        thread_id.as_str(),
+                        member_principal_id.as_ref(),
+                        name.as_deref(),
+                        access_class,
+                        archived,
+                        unix_to_datetime(chrono::Utc::now().timestamp()),
+                    )
+                    .await?;
                     transaction
-                        .rollback()
+                        .commit()
                         .await
-                        .context("failed to roll back unauthorized thread management")?;
-                    return Ok(None);
+                        .context("failed to commit thread management transaction")?;
+                    Ok(result)
                 }
-                let result = thread_writes::update_user_thread_management(
-                    &transaction,
-                    workspace_id.as_str(),
-                    thread_id.as_str(),
-                    member_principal_id.as_ref(),
-                    name.as_deref(),
-                    access_class,
-                    archived,
-                    unix_to_datetime(chrono::Utc::now().timestamp()),
-                )
-                .await?;
-                transaction
-                    .commit()
-                    .await
-                    .context("failed to commit thread management transaction")?;
-                Ok(result)
-            }
-        })
-        .await
+            })
+            .await?;
+        inbox.completed(result.as_ref().is_some_and(|change| change.access_changed));
+        Ok(result)
     }
 
     pub async fn list_private_thread_participant_ids(
@@ -240,17 +248,30 @@ impl CrudStore {
         target_principal_id: &PrincipalId,
         actor: PersistedActorRef,
     ) -> Result<Option<PrivateThreadParticipantMutation>> {
-        pioneer_crud_access::thread_participants::ParticipantRepository::new(&self.connection)
-            .add_private_thread_participant(
-                gateway_id,
-                workspace_id,
-                thread_id,
-                acting_member_principal_id,
-                target_principal_id,
-                actor,
-                &pioneer_crud_tasks::completion_inbox::InboxCompletionOrder,
-            )
-            .await
+        let inbox = self.connection.work_signal("tasks.inbox").changing();
+        let result =
+            pioneer_crud_access::thread_participants::ParticipantRepository::new(&self.connection)
+                .add_private_thread_participant(
+                    gateway_id,
+                    workspace_id,
+                    thread_id,
+                    acting_member_principal_id,
+                    target_principal_id,
+                    actor,
+                    &pioneer_crud_tasks::completion_inbox::InboxCompletionOrder,
+                )
+                .await?;
+        pioneer_crud_tasks::completion_inbox::finish_inbox_scope_change(
+            &self.connection,
+            inbox,
+            workspace_id,
+            matches!(
+                &result,
+                Some(PrivateThreadParticipantMutation::Applied { changed: true, .. })
+            ),
+        )
+        .await;
+        Ok(result)
     }
 
     pub async fn remove_private_thread_participant(
@@ -261,15 +282,22 @@ impl CrudStore {
         acting_member_principal_id: Option<&PrincipalId>,
         target_principal_id: &PrincipalId,
     ) -> Result<Option<PrivateThreadParticipantMutation>> {
-        pioneer_crud_access::thread_participants::ParticipantRepository::new(&self.connection)
-            .remove_private_thread_participant(
-                gateway_id,
-                workspace_id,
-                thread_id,
-                acting_member_principal_id,
-                target_principal_id,
-            )
-            .await
+        let inbox = self.connection.work_signal("tasks.inbox").changing();
+        let result =
+            pioneer_crud_access::thread_participants::ParticipantRepository::new(&self.connection)
+                .remove_private_thread_participant(
+                    gateway_id,
+                    workspace_id,
+                    thread_id,
+                    acting_member_principal_id,
+                    target_principal_id,
+                )
+                .await?;
+        inbox.completed(matches!(
+            &result,
+            Some(PrivateThreadParticipantMutation::Applied { changed: true, .. })
+        ));
+        Ok(result)
     }
 
     pub async fn list_accessible_threads_for_principal(

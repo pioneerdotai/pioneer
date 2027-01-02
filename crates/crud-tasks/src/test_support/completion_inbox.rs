@@ -36,3 +36,17 @@ pub async fn run(db: &impl ConnectionTrait, id: &str, task: &str, status: &str, 
         "INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind,completed_at,result_json,created_at,updated_at) VALUES($1,$2,$3,1,$4,$5,(SELECT executor_kind FROM task WHERE id=$2),'2026-10-16 10:00:00 +00:00',$6,CURRENT_TIMESTAMP,'2099-01-01 00:00:00 +00:00')",
         [id.into(),task.into(),id.into(),number.into(),status.into(),serde_json::json!({"summary":"summary","data":{"html":"not for the list"},"artifacts":[]}).to_string().into()])).await.unwrap();
 }
+
+/// Drive the production projector explicitly in fixtures without Gateway.
+/// Keep the reads under test strictly read-only.
+pub async fn project(db: &(impl ConnectionTrait + sea_orm::TransactionTrait)) {
+    for _ in 0..1024 {
+        if !crate::completion_inbox::project_inbox_pass(db, |_, _| {})
+            .await
+            .unwrap()
+        {
+            return;
+        }
+    }
+    panic!("inbox projection did not reach the end of the fixture");
+}

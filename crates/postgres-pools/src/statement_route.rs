@@ -314,6 +314,13 @@ fn read_function(name: &ObjectName) -> bool {
         || (schema.is_none_or(|s| named(s, "public"))
             && [
                 "agent_action_outbox_start_candidate",
+                "pioneer_inbox_total",
+                "pioneer_inbox_batch",
+                "pioneer_inbox_read_at",
+                "pioneer_inbox_page",
+                "pioneer_inbox_work",
+                "pioneer_inbox_outgoing",
+                "pioneer_inbox_contains",
                 "thread_episodic_search_keys",
                 "thread_episodic_search_terms",
             ]

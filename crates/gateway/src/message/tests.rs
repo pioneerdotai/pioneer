@@ -96533,6 +96533,10 @@ async fn task_completion_inbox_rpc_uses_root_acl_and_syncs_personal_reads_withou
         db.execute_unprepared(sql).await.expect("inbox fixture");
     }
     let sessions = Arc::new(SessionManager::new());
+    while pioneer_crud::project_inbox_pass(&db.maintenance(), |_, _| {})
+        .await
+        .unwrap()
+    {}
     async fn device(
         sessions: &SessionManager,
         principal: &str,
@@ -96735,6 +96739,10 @@ async fn task_completion_inbox_rpc_uses_root_acl_and_syncs_personal_reads_withou
     assert_eq!(dedup.unread_count, 1);
     // Explicit bulk read includes a newly saved run that A never loaded.
     db.execute_unprepared("INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind,completed_at,created_at,updated_at) VALUES('R0000000000000000000J','K0000000000000000000I','R0000000000000000000J',1,2,'succeeded','system',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)").await.unwrap();
+    while pioneer_crud::project_inbox_pass(&db.maintenance(), |_, _| {})
+        .await
+        .unwrap()
+    {}
     while a2_rx.try_recv().is_ok() {}
     while b_rx.try_recv().is_ok() {}
     let all: TaskCompletionInboxListResponse = serde_json::from_value(
@@ -96817,6 +96825,10 @@ async fn task_completion_inbox_rpc_uses_root_acl_and_syncs_personal_reads_withou
         "visible task read stays independent of thread cursors"
     );
     db.execute_unprepared("DELETE FROM thread_membership WHERE principal_id='P0000000000000000000B' AND thread_id='T0000000000000000000I'").await.unwrap();
+    while pioneer_crud::project_inbox_pass(&db.maintenance(), |_, _| {})
+        .await
+        .unwrap()
+    {}
     let list: TaskCompletionInboxListResponse = serde_json::from_value(
         rpc(
             &processor,

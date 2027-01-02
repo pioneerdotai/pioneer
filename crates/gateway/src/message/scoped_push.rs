@@ -19,7 +19,7 @@ use std::{
     },
 };
 
-const MAX_SCOPES: usize = 256;
+const MAX_SCOPES: usize = 2048;
 const MAX_METADATA_IDS: usize = 4096;
 const MAX_DIRTY_IDS: usize = 100;
 const MAX_PACKET_BYTES: usize = 1024 * 1024;
@@ -222,7 +222,6 @@ struct Pending {
     metadata_seen: BTreeSet<String>,
     known_inbox: BTreeSet<String>,
     retained_cursor: Option<String>,
-    retained_initialized: bool,
     recovery: bool,
     inbox_reset: bool,
     mutation_holds: usize,
@@ -233,9 +232,6 @@ impl Pending {
         if self.inbox.len() > MAX_DIRTY_IDS {
             self.inbox.clear();
             self.inbox_reset = true;
-            if let Some(ready) = &mut self.ready {
-                ready.inbox = None;
-            }
         }
         self.recovery |= self.unread.len()
             + self.activity.len()
@@ -257,7 +253,6 @@ impl Pending {
 struct ReadyValues {
     generation: u64,
     unread: HashMap<String, u64>,
-    inbox: Option<TaskInboxPatch>,
 }
 /// Holds only a source scope, never DB capacity. Drop safely recovers a failed RPC.
 pub(super) struct PushMutation {
@@ -268,11 +263,7 @@ pub(super) struct PushMutation {
     finished: bool,
 }
 impl PushMutation {
-    pub(super) fn finish(mut self, unread: Option<(String, u64)>, inbox: Option<TaskInboxPatch>) {
-        let bounded_inbox = inbox.as_ref().is_none_or(|patch| {
-            patch.upserts.len() + patch.removes.len() <= MAX_DIRTY_IDS
-                && serde_json::to_vec(patch).is_ok_and(|bytes| bytes.len() <= MAX_PACKET_BYTES)
-        });
+    pub(super) fn finish(mut self, unread: Option<(String, u64)>) {
         let mut pending = self.scope.pending.lock().expect("push pending poisoned");
         let unchanged = pending.generation == self.generation;
         pending.mutation_holds = pending.mutation_holds.saturating_sub(1);
@@ -286,24 +277,6 @@ impl PushMutation {
             pending.unread.insert(id.clone());
             if unchanged {
                 ready.unread.insert(id, count);
-            }
-        }
-        if let Some(patch) = inbox {
-            let covered = patch.replace
-                || (!pending.inbox_reset
-                    && pending.inbox.iter().all(|id| {
-                        patch.removes.contains(id)
-                            || patch.upserts.iter().any(|row| &row.run_id == id)
-                    }));
-            if patch.replace {
-                pending.inbox_reset = true;
-            }
-            pending.inbox.extend(patch.removes.iter().cloned());
-            pending
-                .inbox
-                .extend(patch.upserts.iter().map(|row| row.run_id.clone()));
-            if unchanged && covered && bounded_inbox {
-                ready.inbox = Some(patch);
             }
         }
         pending.ready = unchanged.then_some(ready);
@@ -368,6 +341,8 @@ impl MessageProcessor {
             || (params.thread_sections && !params.tree)
             || params.thread_ids.len() > MAX_METADATA_IDS
             || params.run_ids.len() > MAX_METADATA_IDS
+            || (params.inbox_badge_only
+                && (!params.inbox || !params.run_ids.is_empty() || params.inbox_cursor.is_some()))
             || params.inbox_cursor.as_deref().is_some_and(|cursor| {
                 super::task_completion_inbox::decode_inbox_cursor(cursor).is_err()
             })
@@ -407,7 +382,7 @@ impl MessageProcessor {
                     old.cancel.cancel();
                 }
             }
-            if !scope.params.tree && !scope.params.inbox {
+            if unsubscribe {
                 true
             } else if scopes.len() >= MAX_SCOPES {
                 false
@@ -447,8 +422,8 @@ impl MessageProcessor {
         }
         let mut pending = scope.pending.lock().expect("push pending poisoned");
         pending.generation = pending.generation.wrapping_add(1);
-        // Existing WebSocket domain dispatch serializes source RPCs; this is
-        // a scalar operation hold, not a queue or an independently scheduled job.
+        // Thread and inbox RPCs can overlap. Publish once all holds finish,
+        // and reuse ready values only if the generation is still current.
         pending.mutation_holds += 1;
         pending.ready = None;
         let generation = pending.generation;
@@ -477,6 +452,38 @@ impl MessageProcessor {
         Some(mutation)
     }
 
+    // A batch is committed before this callback. Match all current devices
+    // in one traversal and reuse the existing coalescing/overflow protocol.
+    pub(super) fn publish_inbox_changes(
+        &self,
+        workspace: &str,
+        changes: &HashMap<String, pioneer_crud::InboxChange>,
+    ) {
+        let scopes = self.push_scopes.0.lock().expect("push scopes poisoned");
+        for scope in scopes.values() {
+            if !scope.params.inbox || scope.params.workspace_id != workspace {
+                continue;
+            }
+            let Some(change) = changes.get(scope.principal.principal_id.as_str()) else {
+                continue;
+            };
+            let mut pending = scope.pending.lock().expect("push pending poisoned");
+            pending.generation = pending.generation.wrapping_add(1);
+            pending.ready = None;
+            match change {
+                pioneer_crud::InboxChange::Reset => {
+                    pending.inbox_reset = true;
+                    pending.inbox.clear();
+                }
+                pioneer_crud::InboxChange::Runs(ids) => {
+                    pending.inbox.extend(ids.iter().cloned());
+                    pending.enforce_limits();
+                }
+            }
+            scope.wake.notify_one();
+        }
+    }
+
     pub(super) fn dirty_push_inbox(
         &self,
         workspace: &str,
@@ -501,18 +508,12 @@ impl MessageProcessor {
         }
     }
 
-    pub(super) fn dirty_push_peers(
-        &self,
-        context: &RequestContext,
-        workspace: &str,
-        unread: Option<&str>,
-        run: Option<&str>,
-    ) {
+    pub(super) fn dirty_push_peers(&self, context: &RequestContext, workspace: &str, thread: &str) {
         self.dirty_push_except(
             workspace,
-            unread,
+            Some(thread),
             None,
-            run,
+            None,
             false,
             Some(&context.principal().principal_id),
             Some(context.connection_id()),
@@ -936,13 +937,6 @@ impl MessageProcessor {
                 pending.unread.extend(unread);
                 pending.activity.extend(activity);
                 pending.recent.extend(recent);
-                // A source RPC's prepared delta covered the pending keys it
-                // saw. It cannot replace inbox work we just put back.
-                if (inbox_reset || !runs.is_empty())
-                    && let Some(ready) = &mut pending.ready
-                {
-                    ready.inbox = None;
-                }
                 if !pending.inbox_reset && !inbox_reset {
                     pending.inbox.extend(runs);
                 }
@@ -1218,7 +1212,6 @@ impl MessageProcessor {
                             if inbox.replace || frame.snapshot {
                                 pending.known_inbox.clear();
                                 pending.retained_cursor = inbox.next_cursor.clone();
-                                pending.retained_initialized = true;
                             }
                             for id in &inbox.removes {
                                 pending.known_inbox.remove(id);
@@ -1506,19 +1499,7 @@ impl MessageProcessor {
                 thread_id,
             })
             .collect();
-        // Cached values come only from this exact authorized source RPC. The
-        // captured scope/generation must survive the whole operation; any ACL
-        // signal retires the scope, any dirty event invalidates the cache, and
-        // the final enqueue checks current principal/workspace/lease expiry.
-        // This cache is never reused across connections or authorization scopes.
-        let inbox = if scope.params.inbox
-            && ready
-                .inbox
-                .as_ref()
-                .is_some_and(|patch| (!(snapshot || inbox_reset)) || patch.replace)
-        {
-            ready.inbox
-        } else if scope.params.inbox && (snapshot || inbox_reset || !runs.is_empty()) {
+        let inbox = if scope.params.inbox && (snapshot || inbox_reset || !runs.is_empty()) {
             let gate = AuthorizationService::new().authorize_action(
                 principal.kind,
                 principal.role_key.as_ref(),
@@ -1549,25 +1530,26 @@ impl MessageProcessor {
                 .expect("push pending poisoned")
                 .retained_cursor
                 .clone();
-            let (rows, total) = if !reset {
+            let (rows, total) = if reset && scope.params.inbox_badge_only {
+                (
+                    Vec::new(),
+                    pioneer_crud::count_unread_task_completion_inbox(&db, &access).await?,
+                )
+            } else if !reset {
                 self.crud_store
                     .task_completion_inbox_patch(&access, &ids)
                     .await?
             } else {
-                let (retained_count, initialized) = {
+                let retained_count = {
                     let pending = scope.pending.lock().expect("push pending poisoned");
-                    (pending.known_inbox.len(), pending.retained_initialized)
+                    pending.known_inbox.len()
                 };
                 let frontier = retained_cursor
                     .as_deref()
                     .map(super::task_completion_inbox::decode_inbox_cursor)
                     .transpose()?;
-                let cap = if !initialized && retained_count == 0 && frontier.is_none() {
-                    30
-                } else {
-                    MAX_METADATA_IDS
-                };
-                let read = db.begin_read().await?;
+                let cap = retained_count.clamp(30, MAX_METADATA_IDS);
+                let (read, total) = pioneer_crud::inbox_snapshot(&db, &access).await?;
                 let mut rows = Vec::new();
                 {
                     let mut before: Option<(String, String)> = None;
@@ -1597,22 +1579,21 @@ impl MessageProcessor {
                         }
                     }
                 }
-                let total =
-                    pioneer_crud::count_unread_task_completion_inbox(&read, &access).await?;
                 read.commit().await?;
                 (rows, total)
             };
-            let next_cursor = if reset && total > rows.len() as u64 {
-                if rows.len() < MAX_METADATA_IDS && retained_cursor.is_some() {
-                    retained_cursor.clone()
+            let next_cursor =
+                if reset && !scope.params.inbox_badge_only && total > rows.len() as u64 {
+                    if rows.is_empty() {
+                        retained_cursor.clone()
+                    } else {
+                        rows.last()
+                            .map(|row| serde_json::to_string(&(&row.completed_key, &row.run_id)))
+                            .transpose()?
+                    }
                 } else {
-                    rows.last()
-                        .map(|row| serde_json::to_string(&(&row.completed_key, &row.run_id)))
-                        .transpose()?
-                }
-            } else {
-                None
-            };
+                    None
+                };
             let members: HashSet<_> = rows.iter().map(|row| row.run_id.clone()).collect();
             let removes = ids.into_iter().filter(|id| !members.contains(id)).collect();
             let mut seen = HashSet::new();
@@ -2017,6 +1998,7 @@ mod section_budget_tests {
                     tree: true,
                     thread_sections: true,
                     inbox: false,
+                    inbox_badge_only: false,
                     thread_ids: Vec::new(),
                     run_ids: Vec::new(),
                     inbox_cursor: None,

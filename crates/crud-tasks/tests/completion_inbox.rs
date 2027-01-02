@@ -1,7 +1,7 @@
 //! Public Task completion inbox persistence under the migrated PostgreSQL schema.
 
 use pioneer_crud_execution::canonical_id::canonical_agent_id;
-use pioneer_crud_tasks::completion_inbox::*;
+use pioneer_crud_tasks::completion_inbox::{self, *};
 use pioneer_postgres_test::scoped_database;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, Statement};
 
@@ -25,7 +25,7 @@ fn access(principal: &str) -> TaskCompletionInboxAccess<'_> {
         absolute: false,
     }
 }
-async fn unread(db: &impl ConnectionTrait, principal: &str) -> u64 {
+async fn unread(db: &(impl ConnectionTrait + sea_orm::TransactionTrait), principal: &str) -> u64 {
     count_unread_task_completion_inbox(db, &access(principal))
         .await
         .unwrap()
@@ -147,6 +147,7 @@ async fn inbox_waits_for_a_revision_retry_to_settle_before_showing_or_reading_th
         assert_eq!(tasks[0].id, expected_id);
         assert_eq!(tasks[0].error_json.as_ref(), Some(expected_error));
     }
+    test_fixture::project(db).await;
     let page = list_task_completion_inbox(db, &recipient, None, 10)
         .await
         .unwrap();
@@ -186,8 +187,15 @@ async fn inbox_waits_for_a_revision_retry_to_settle_before_showing_or_reading_th
         .await
         .unwrap();
     let receipts = task_run_read::Entity::find().all(db).await.unwrap();
-    assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0].run_id, ordinary_block);
+    assert!(receipts.is_empty());
+    assert!(
+        find_task_completion_inbox_entry(db, &recipient, ordinary_block)
+            .await
+            .unwrap()
+            .unwrap()
+            .read_at
+            .is_some()
+    );
 
     // Recovery clears the intermediate error and publishes the final result
     // using the same logical Run ID and a fresh completion boundary.
@@ -207,6 +215,7 @@ async fn inbox_waits_for_a_revision_retry_to_settle_before_showing_or_reading_th
     .exec(db)
     .await
     .unwrap();
+    test_fixture::project(db).await;
     let page = list_task_completion_inbox(db, &recipient, None, 10)
         .await
         .unwrap();
@@ -279,6 +288,7 @@ async fn visible_results_resolve_exact_occurrence_and_delivery_with_personal_cro
             .unwrap(),
         ["turn:child-answer"]
     );
+    test_fixture::project(db).await;
     assert_eq!(unread(db, A).await, 2);
     assert_eq!(unread(db, B).await, 3);
     // Same receipt is visible through a second independent reader and idempotent.
@@ -378,6 +388,7 @@ async fn failed_dedicated_delivery_status_uses_its_exact_canonical_turn_link() {
         .len(),
         1
     );
+    test_fixture::project(db).await;
     assert_eq!(unread(db, A).await, 0);
     assert_eq!(unread(db, B).await, 1);
 }
@@ -471,6 +482,7 @@ async fn child_delivery_item_does_not_read_the_parent_execution_run_sharing_its_
         .unwrap();
     assert_eq!(repeated.confirmed_proofs, viewed.confirmed_proofs);
     assert!(repeated.changed_run_ids.is_empty());
+    test_fixture::project(db).await;
     assert_eq!(unread(db, A).await, 2);
     assert_eq!(unread(db, B).await, 3);
     assert!(
@@ -619,6 +631,7 @@ async fn reviewed_run_requires_accepted_candidate_not_old_answer_or_reviewer() {
                 );
             }
         }
+        test_fixture::project(db).await;
         assert_eq!(unread(db, A).await, 1);
     }
     assert!(
@@ -678,6 +691,7 @@ async fn terminal_errors_without_candidates_require_the_matching_work_frontier()
                 .is_empty()
         );
     }
+    test_fixture::project(db).await;
     assert_eq!(unread(db, A).await, 0);
     assert_eq!(unread(db, B).await, 5);
 }
@@ -713,6 +727,7 @@ async fn legacy_grant_uses_epoch_and_retains_the_ambiguous_second_without_receip
         .await
         .unwrap();
     }
+    test_fixture::project(db).await;
     assert_eq!(
         unread(db, A).await,
         2,
@@ -773,6 +788,7 @@ async fn addressed_patch_uses_unread_membership_and_exact_completion_order() {
         .await
         .unwrap();
     let ids = ["earlier", "later", "read", "historical", "missing"].map(str::to_owned);
+    test_fixture::project(&db).await;
     let (entries, total) = addressed_patch(&db, &access(A), &ids).await.unwrap();
     assert_eq!(total, 2);
     assert_eq!(
@@ -802,6 +818,7 @@ async fn addressed_patch_uses_unread_membership_and_exact_completion_order() {
     )
     .await
     .unwrap();
+    test_fixture::project(&db).await;
     let (entries, total) = addressed_patch(&db, &access(A), &ids).await.unwrap();
     assert!(entries.is_empty());
     assert_eq!(total, 0);
@@ -838,6 +855,7 @@ async fn read_all_covers_unloaded_pages_and_leaves_later_commits_at_the_same_tim
     }
     run(db, "hidden-bulk-run", "hidden-bulk", "failed", 1).await;
     db.execute_unprepared("DELETE FROM thread_membership WHERE principal_id='P0000000000000000000A' AND thread_id='T0000000000000000000V'").await.unwrap();
+    test_fixture::project(db).await;
     assert_eq!(
         list_task_completion_inbox(db, &access(A), None, 30)
             .await
@@ -862,10 +880,22 @@ async fn read_all_covers_unloaded_pages_and_leaves_later_commits_at_the_same_tim
             .await
             .unwrap()
             .len(),
-        65
+        0,
+        "a generation boundary needs no per-run inserts"
     );
+    for id in ["bulk-000", "bulk-064"] {
+        assert!(
+            find_task_completion_inbox_entry(db, &access(A), id)
+                .await
+                .unwrap()
+                .unwrap()
+                .read_at
+                .is_some()
+        );
+    }
     // Writer order, not a lossy time watermark or lexicographic run ID, defines inclusion.
     run(db, "aaa-later", "bulk", "succeeded", 66).await;
+    test_fixture::project(db).await;
     assert_eq!(unread(db, A).await, 1);
     assert_eq!(
         list_task_completion_inbox(db, &access(A), None, 30)
@@ -899,6 +929,7 @@ async fn read_all_covers_unloaded_pages_and_leaves_later_commits_at_the_same_tim
         )
         .await;
         if completion_first {
+            // No projector between commit and the read boundary.
             tx.commit().await.unwrap();
             mark_all_task_completion_inbox_read(
                 db,
@@ -923,16 +954,18 @@ async fn read_all_covers_unloaded_pages_and_leaves_later_commits_at_the_same_tim
             .unwrap();
             tx.commit().await.unwrap();
         }
-        let included =
-            pioneer_entity::task_run_read::Entity::find_by_id((A.to_owned(), racing.to_owned()))
-                .one(db)
-                .await
-                .unwrap()
-                .is_some();
+        let included = find_task_completion_inbox_entry(db, &access(A), racing)
+            .await
+            .unwrap()
+            .unwrap()
+            .read_at
+            .is_some();
         assert_eq!(included, completion_first);
+        test_fixture::project(db).await;
         assert_eq!(unread(db, A).await, u64::from(!completion_first));
     }
     run(db, "strictly-after-race", "bulk", "succeeded", 69).await;
+    test_fixture::project(db).await;
     assert_eq!(unread(db, A).await, 2);
     writer.close().await.unwrap();
 }
@@ -1010,6 +1043,7 @@ async fn read_entity_preserves_personal_keys_and_cascades_deleted_run() {
             .unwrap()
             .is_some()
     );
+    test_fixture::project(db).await;
     for (principal, expected_unread) in [(A, 0), (B, 1)] {
         let page = list_task_completion_inbox(db, &access(principal), None, 30)
             .await
@@ -1144,6 +1178,7 @@ async fn terminal_statuses_policies_executors_attachment_and_recurring_runs_shar
     run(db, "service-run", "service", "succeeded", 1).await;
     run(db, "second-occurrence", "task-0-0", "succeeded", 2).await;
     expected += 1;
+    test_fixture::project(db).await;
     assert_eq!(unread(db, A).await, expected);
     let page = list_task_completion_inbox(db, &access(A), None, 100)
         .await
@@ -1153,8 +1188,13 @@ async fn terminal_statuses_policies_executors_attachment_and_recurring_runs_shar
         && e.summary.as_deref() == Some("summary")
         && e.completed_at == 1792144800));
     assert_eq!(page.iter().filter(|e| e.task_id == "task-0-0").count(), 2);
+    // Use a real absolute recipient, independent of workspace membership.
+    db.execute_unprepared("INSERT INTO gateway_principal(id,gateway_id,kind,status,display_name,nickname,nickname_key,created_at,updated_at)
+        VALUES ('P0000000000000000000O','G00000000000000000001','superuser','active','Owner','owner','owner','2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')").await.unwrap();
+    test_fixture::project(db).await;
     let absolute = TaskCompletionInboxAccess {
         absolute: true,
+        principal_id: "P0000000000000000000O",
         ..access(A)
     };
     assert_eq!(
@@ -1206,6 +1246,7 @@ async fn personal_reads_survive_reopen_and_acl_revocation_removes_list_count_get
     .await
     .unwrap();
     run(db, "run", "child", "blocked", 1).await;
+    test_fixture::project(db).await;
     assert_eq!(unread(db, A).await, 1);
     assert_eq!(unread(db, B).await, 1);
     let scope = resolve_task_authorization_scope(db, "child", Some("W0000000000000000000I"), None)
@@ -1242,6 +1283,7 @@ async fn personal_reads_survive_reopen_and_acl_revocation_removes_list_count_get
             .is_some()
     );
     db.execute_unprepared("DELETE FROM thread_membership WHERE principal_id='P0000000000000000000B' AND thread_id='T0000000000000000000V'").await.unwrap();
+    test_fixture::project(db).await;
     assert_eq!(unread(db, B).await, 0);
     assert!(
         list_task_completion_inbox(db, &access(B), None, 30)
@@ -1302,6 +1344,7 @@ async fn time_and_id_seek_pages_are_stable_and_total_unread_is_not_page_size() {
         )
         .await;
     }
+    test_fixture::project(db).await;
     assert_eq!(unread(db, A).await, 65);
     let first = list_task_completion_inbox(db, &access(A), None, 30)
         .await
@@ -1312,6 +1355,7 @@ async fn time_and_id_seek_pages_are_stable_and_total_unread_is_not_page_size() {
     mark_personal_read(db, A, &anchor.run_id).await;
     // A new occurrence with the same completion time cannot shift the seek.
     run(db, "run-999", "recurring", "succeeded", 66).await;
+    test_fixture::project(db).await;
     let second = list_task_completion_inbox(
         db,
         &access(A),
@@ -1395,6 +1439,7 @@ async fn scheduled_and_recurring_trigger_history_does_not_depend_on_current_task
     )
     .await
     .unwrap();
+    test_fixture::project(db).await;
     assert_eq!(unread(db, A).await, 7);
     assert_eq!(
         list_task_completion_inbox(db, &access(A), None, 30)
@@ -1429,6 +1474,7 @@ async fn same_run_updates_preserve_personal_read_and_list_projection_is_bounded(
     ))
     .await
     .unwrap();
+    test_fixture::project(db).await;
     let rows = list_task_completion_inbox(db, &access(A), None, 30)
         .await
         .unwrap();
@@ -1471,6 +1517,7 @@ async fn same_run_updates_preserve_personal_read_and_list_projection_is_bounded(
         .await
         .unwrap();
     // Reopening the same run does not revoke its personal read receipt.
+    test_fixture::project(db).await;
     assert!(
         list_task_completion_inbox(db, &access(A), None, 30)
             .await
@@ -1519,6 +1566,7 @@ async fn an_unloaded_old_payload_is_not_parsed_to_return_a_metadata_page_or_tota
     ))
     .await
     .unwrap();
+    test_fixture::project(db).await;
     let page = list_task_completion_inbox(db, &access(A), None, 30)
         .await
         .unwrap();
@@ -1582,6 +1630,7 @@ async fn empty_and_small_workspaces_page_independently_of_large_foreign_history(
     for ix in 0..5 {
         run(db, &format!("local-{ix}"), "local", "succeeded", ix + 1).await;
     }
+    test_fixture::project(db).await;
     let mut cursor: Option<(String, String)> = None;
     let mut ids = Vec::new();
     loop {
@@ -1629,6 +1678,7 @@ async fn empty_and_small_workspaces_page_independently_of_large_foreign_history(
     db.execute_unprepared("UPDATE task_run SET status='running' WHERE id='local-3'")
         .await
         .unwrap();
+    test_fixture::project(db).await;
     let page = list_task_completion_inbox(db, &access(A), None, 3)
         .await
         .unwrap();
@@ -1683,7 +1733,8 @@ async fn unread_filter_precedes_limit_and_keyset_cursor() {
         fixture.connect_read_only().await.unwrap(),
         db.clone(),
     );
-    let snapshot = database.begin_read().await.unwrap();
+    test_fixture::project(db).await;
+    let (snapshot, total) = inbox_snapshot(&database, &access(A)).await.unwrap();
     let first = list_task_completion_inbox(&snapshot, &access(A), None, 30)
         .await
         .unwrap();
@@ -1700,9 +1751,274 @@ async fn unread_filter_precedes_limit_and_keyset_cursor() {
     .unwrap();
     assert_eq!(next.len(), 5);
     mark_personal_read(db, A, "page-034").await;
-    assert_eq!(unread(&snapshot, A).await, 35);
+    assert_eq!(total, 35);
     snapshot.commit().await.unwrap();
-    let current = database.begin_read().await.unwrap();
-    assert_eq!(unread(&current, A).await, 34);
+    let (current, total) = inbox_snapshot(&database, &access(A)).await.unwrap();
+    assert_eq!(total, 34);
     current.commit().await.unwrap();
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn inbox_replays_multiple_batches_once_across_devices_and_access_changes() {
+    let fixture = fixture().await;
+    let db = fixture.connection();
+    let other = fixture.connect().await.unwrap();
+    task(
+        db,
+        "replay",
+        Some("T0000000000000000000V"),
+        None,
+        "tool",
+        "none",
+        "detached",
+    )
+    .await;
+    for n in 1..=205 {
+        run(db, &format!("replay-{n}"), "replay", "succeeded", n).await;
+    }
+    assert!(project_inbox_pass(db, |_, _| {}).await.unwrap());
+    assert_eq!(unread(&other, A).await, 100);
+    // Simulate restart between quanta using a different connection and no local hints.
+    test_fixture::project(&other).await;
+    let (a, b) = tokio::join!(unread(db, A), unread(&other, A));
+    assert_eq!((a, b), (205, 205));
+    // An unchanged grant and a duplicate receipt must leave an immediately
+    // readable badge without any additional projection pass.
+    db.execute_unprepared("UPDATE thread_membership SET created_at=created_at WHERE principal_id='P0000000000000000000A'").await.unwrap();
+    mark_personal_read(db, A, "replay-1").await;
+    mark_personal_read(&other, A, "replay-1").await;
+    let ready = other
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pioneer_inbox_total($1,$2,false) AS total",
+            [access(A).workspace_id.into(), A.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ready.try_get::<Option<i64>>("", "total").unwrap(),
+        Some(204)
+    );
+    db.execute_unprepared("DELETE FROM thread_membership WHERE principal_id='P0000000000000000000A' AND thread_id='T0000000000000000000V'").await.unwrap();
+    test_fixture::project(db).await;
+    assert_eq!(unread(&other, A).await, 0);
+    assert_eq!(unread(&other, B).await, 205);
+    mark_all_task_completion_inbox_read(&other, &access(B), "2026-10-16T12:00:00Z")
+        .await
+        .unwrap();
+    run(db, "replay-late", "replay", "failed", 206).await;
+    test_fixture::project(db).await;
+    assert_eq!(unread(db, B).await, 1);
+    assert_eq!(unread(db, A).await, 0);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn pending_badge_never_blocks_readers_or_projection_for_other_devices() {
+    use sea_orm::TransactionTrait;
+    let fixture = fixture().await;
+    let db = fixture.connection();
+    let reader = fixture.connect_read_only().await.unwrap();
+    let other = fixture.connect().await.unwrap();
+    task(
+        db,
+        "queue",
+        Some("T0000000000000000000P"),
+        None,
+        "tool",
+        "none",
+        "detached",
+    )
+    .await;
+    run(db, "first", "queue", "succeeded", 1).await;
+    test_fixture::project(db).await;
+    let lock = other.begin().await.unwrap();
+    lock.execute_unprepared(
+        "UPDATE pioneer_inbox.badge SET stamp=stamp WHERE principal_id='P0000000000000000000A'",
+    )
+    .await
+    .unwrap();
+    run(db, "second", "queue", "succeeded", 2).await;
+    assert_eq!(unread(&reader, A).await, 1);
+    let page = list_task_completion_inbox(&reader, &access(A), None, 30)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].run_id, "first");
+    assert!(project_inbox_pass(db, |_, _| {}).await.is_err());
+    assert_eq!(unread(&reader, B).await, 2);
+    assert_eq!(unread(&reader, A).await, 1);
+    lock.rollback().await.unwrap();
+    test_fixture::project(&other).await;
+    assert_eq!(unread(&reader, A).await, 2);
+    assert!(
+        !project_inbox_pass(db, |_, _| panic!("duplicate publication"))
+            .await
+            .unwrap()
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn offline_recipients_span_multiple_pages_and_recover_without_subscriptions() {
+    let fixture = fixture().await;
+    let db = fixture.connection();
+    db.execute_unprepared("
+      INSERT INTO gateway_principal(id,gateway_id,kind,role_key,status,display_name,nickname,nickname_key,created_at,updated_at)
+      SELECT 'P'||lpad(n::text,20,'0'),'G00000000000000000001','user','member','active',
+        'Member '||n,'member'||n,'member'||n,'2026-10-01','2026-10-01' FROM generate_series(1,65) n;
+      INSERT INTO workspace_membership(principal_id,workspace_id,granted_by_actor_kind,created_at,updated_at)
+      SELECT 'P'||lpad(n::text,20,'0'),'W0000000000000000000I','system','2026-10-01','2026-10-01'
+      FROM generate_series(1,65) n").await.unwrap();
+    task(
+        db,
+        "fanout",
+        Some("T0000000000000000000P"),
+        None,
+        "tool",
+        "none",
+        "detached",
+    )
+    .await;
+    run(db, "broadcast", "fanout", "succeeded", 1).await;
+    let other = fixture.connect().await.unwrap();
+    let mut recipients = std::collections::HashSet::new();
+    assert!(
+        !project_inbox_pass(&other, |_, changes| {
+            assert!(changes.len() <= 32);
+            for id in changes.keys() {
+                assert!(recipients.insert(id.clone()));
+            }
+        })
+        .await
+        .unwrap()
+    );
+    assert_eq!(recipients.len(), 67);
+    assert_eq!(unread(db, "P00000000000000000065").await, 1);
+    assert_eq!(unread(db, B).await, 1);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn revoke_hides_the_old_page_and_publishes_a_reset_even_with_new_work_pending() {
+    let fixture = fixture().await;
+    let db = fixture.connection();
+    task(
+        db,
+        "private",
+        Some("T0000000000000000000V"),
+        None,
+        "tool",
+        "none",
+        "detached",
+    )
+    .await;
+    run(db, "before", "private", "succeeded", 1).await;
+    test_fixture::project(db).await;
+    assert_eq!(unread(db, A).await, 1);
+    db.execute_unprepared(
+        "DELETE FROM thread_membership WHERE principal_id='P0000000000000000000A'",
+    )
+    .await
+    .unwrap();
+    run(db, "after", "private", "succeeded", 2).await;
+    assert_eq!(unread(db, A).await, 0);
+    assert!(
+        list_task_completion_inbox(db, &access(A), None, 30)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut reset = false;
+    assert!(
+        project_inbox_pass(db, |_, changes| {
+            reset |= matches!(changes.get(A), Some(InboxChange::Reset));
+        })
+        .await
+        .unwrap()
+    );
+    assert!(reset);
+    test_fixture::project(db).await;
+    assert_eq!(unread(db, A).await, 0);
+    assert_eq!(unread(db, B).await, 2);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn committed_delivery_survives_lost_handoff_and_stale_device_ack() {
+    let fixture = fixture().await;
+    let db = fixture.connection();
+    task(
+        db,
+        "handoff",
+        Some("T0000000000000000000P"),
+        None,
+        "tool",
+        "none",
+        "detached",
+    )
+    .await;
+    test_fixture::project(db).await;
+    run(db, "pending", "handoff", "succeeded", 1).await;
+    // Lose the handoff acknowledgement after the counter commit.
+    db.execute_unprepared(
+        "CREATE FUNCTION interrupt_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'handoff interrupted'; END $$;
+        CREATE TRIGGER interrupt_ack BEFORE UPDATE OF outgoing ON pioneer_inbox.badge
+        FOR EACH ROW WHEN (OLD.outgoing IS NOT NULL AND NEW.outgoing IS NULL)
+        EXECUTE FUNCTION interrupt_ack()",
+    )
+    .await
+    .unwrap();
+    let mut handed_off = false;
+    assert!(
+        project_inbox_pass(db, |_, changes| handed_off |= changes.contains_key(A))
+            .await
+            .is_err()
+    );
+    assert!(handed_off);
+    assert_eq!(unread(db, A).await, 1);
+    db.execute_unprepared(
+        "DROP TRIGGER interrupt_ack ON pioneer_inbox.badge; DROP FUNCTION interrupt_ack()",
+    )
+    .await
+    .unwrap();
+    let other = fixture.connect().await.unwrap();
+    let stale = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT stamp FROM pioneer_inbox.badge WHERE workspace_id=$1 AND principal_id=$2",
+            [access(A).workspace_id.into(), A.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "stamp")
+        .unwrap();
+    mark_task_completion_inbox_read(&other, &access(A), "pending", "2026-10-16T12:00:00Z")
+        .await
+        .unwrap();
+    let receipts = serde_json::json!([{"w":access(A).workspace_id,"p":A,"s":stale}]);
+    let ack = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pioneer_inbox_sent($1::jsonb) AS cleared",
+            [receipts.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack.try_get::<i64>("", "cleared").unwrap(), 0);
+    let mut replayed = std::collections::HashSet::new();
+    assert!(
+        !project_inbox_pass(&other, |_, changes| replayed
+            .extend(changes.keys().cloned()))
+        .await
+        .unwrap()
+    );
+    assert!(replayed.contains(A) && replayed.contains(B));
+    assert_eq!(unread(db, A).await, 0);
+    assert_eq!(unread(db, B).await, 1);
+    assert!(
+        !project_inbox_pass(db, |_, _| panic!("already handed off"))
+            .await
+            .unwrap()
+    );
 }

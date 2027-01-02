@@ -23,6 +23,10 @@ pub enum TaskNotificationIntent {
     Viewed {
         params: pioneer_protocol::TaskCompletionInboxViewedParams,
     },
+    Watch {
+        workspace_id: String,
+        list_visible: Option<bool>,
+    },
     Refresh {
         workspace_id: String,
     },
@@ -230,6 +234,7 @@ impl From<TaskNotificationIntent> for PendingAction {
 }
 #[derive(Default)]
 struct Inbox {
+    list_visible: bool,
     dispatching_action: bool,
     push_paused: bool,
     push_revision: Option<(String, u64)>,
@@ -245,6 +250,7 @@ pub struct TaskNotificationStore {
     identity: Option<InboxIdentity>,
     native_completed: std::collections::HashSet<TaskNotificationEffect>,
     subscriptions: HashMap<String, usize>,
+    suspended: std::collections::HashMap<String, bool>,
     viewed_confirmed: std::collections::HashSet<(String, String, String)>,
     viewed_epochs: HashMap<String, u64>,
     viewed_attempted: std::collections::HashSet<(String, String, String)>,
@@ -336,26 +342,29 @@ impl TaskNotificationStore {
             ));
         }
     }
+    fn ensure_inbox(&mut self, identity: InboxIdentity, workspace: &str) -> &mut Inbox {
+        if self.identity.as_ref() != Some(&identity) {
+            self.invalidate();
+            self.identity = Some(identity);
+        }
+        self.inboxes
+            .entry(workspace.to_owned())
+            .or_insert_with(|| Inbox {
+                publication: TaskInboxPublication {
+                    workspace_id: workspace.to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+    }
     fn begin(
         &mut self,
         identity: InboxIdentity,
         workspace: String,
         notification: Option<(String, u64)>,
     ) -> Option<Request> {
-        if self.identity.as_ref() != Some(&identity) {
-            self.invalidate();
-            self.identity = Some(identity.clone());
-        }
-        let inbox = self
-            .inboxes
-            .entry(workspace.clone())
-            .or_insert_with(|| Inbox {
-                publication: TaskInboxPublication {
-                    workspace_id: workspace.clone(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
+        self.ensure_inbox(identity.clone(), &workspace);
+        let inbox = self.inboxes.get_mut(&workspace)?;
         if inbox.request.is_some() {
             if notification.is_none() {
                 inbox.refresh_again = true;
@@ -449,13 +458,11 @@ impl TaskNotificationStore {
                 {
                     inbox.publication.items.clear();
                     inbox.publication.next_cursor = None;
-                    inbox.publication.unread_count = 0;
                 }
                 inbox.publication.error = Some(error);
             }
             Ok(None) => {}
             Ok(Some(response)) => {
-                inbox.publication.unread_count = response.unread_count;
                 if response
                     .entries
                     .iter()
@@ -463,7 +470,6 @@ impl TaskNotificationStore {
                 {
                     inbox.publication.items.clear();
                     inbox.publication.next_cursor = None;
-                    inbox.publication.unread_count = 0;
                     inbox.publication.error = Some("Task inbox scope mismatch".into());
                 } else if let Some((id, revision)) = &request.notification {
                     if let Some(next) = response.entries.into_iter().find(|n| n.run_id == *id) {
@@ -625,6 +631,7 @@ impl ClientCore {
         let suspended = *count == 0;
         if suspended {
             owner.store.subscriptions.remove(workspace_id);
+            owner.store.suspended.remove(workspace_id);
         }
         drop(owner);
         if suspended {
@@ -641,16 +648,17 @@ impl ClientCore {
             return;
         };
         if demand != crate::core::ClientDemand::Suspended {
-            let needs_bootstrap = {
-                let owner = self.task_notifications.lock().expect("task inbox poisoned");
-                owner.store.subscriptions.contains_key(workspace_id)
-                    && !owner.store.inboxes.contains_key(workspace_id)
-            };
-            if needs_bootstrap {
-                self.task_notification_intent(TaskNotificationIntent::Refresh {
-                    workspace_id: workspace_id.clone(),
-                });
+            let identity = self.task_inbox_identity(workspace_id, false);
+            let mut owner = self.task_notifications.lock().expect("task inbox poisoned");
+            if let Some(visible) = owner.store.suspended.remove(workspace_id)
+                && let Some(identity) = identity
+            {
+                owner
+                    .store
+                    .ensure_inbox(identity, workspace_id)
+                    .list_visible = visible;
             }
+            drop(owner);
             self.queue_workspace_push(workspace_id);
             return;
         }
@@ -659,7 +667,15 @@ impl ClientCore {
             .store
             .native_completed
             .retain(|effect| &effect.workspace_id != workspace_id);
-        if owner.store.inboxes.remove(workspace_id).is_some() {
+        let removed = owner.store.inboxes.remove(workspace_id);
+        if owner.store.subscriptions.contains_key(workspace_id) {
+            owner
+                .store
+                .suspended
+                .entry(workspace_id.clone())
+                .or_insert_with(|| removed.as_ref().is_some_and(|i| i.list_visible));
+        }
+        if removed.is_some() {
             owner.store.generation += 1;
             let revision = self
                 .snapshot(scope)
@@ -736,9 +752,8 @@ impl ClientCore {
                     .store
                     .record_viewed(request, result.as_ref().ok().map(Vec::as_slice));
             }
-            if result?.is_empty() || self.workspace_push_inbox_active(&request.workspace) {
-                return Ok(None);
-            }
+            result?;
+            return Ok(None);
         }
         if let Some((id, _)) = &request.notification {
             return inbox_entry_rpc(&sender, &request.workspace, id, true).map(|response| {
@@ -858,6 +873,55 @@ impl ClientCore {
         intent: TaskNotificationIntent,
         opening: Option<crate::threads::opening::Handle>,
     ) -> ClientTransition {
+        if let TaskNotificationIntent::Watch {
+            workspace_id,
+            list_visible,
+        } = &intent
+        {
+            let authority = ClientMutationAuthority { _private: () };
+            let Some(identity) = self.task_inbox_identity(workspace_id, false) else {
+                return self.transition(&authority, vec![], vec![]);
+            };
+            let mut owner = self.task_notifications.lock().expect("task inbox poisoned");
+            let inbox = owner.store.ensure_inbox(identity, workspace_id);
+            let mut retired_page = false;
+            let change = list_visible.filter(|visible| *visible != inbox.list_visible);
+            if let Some(visible) = change {
+                inbox.list_visible = visible;
+                // A closed list no longer owns an in-flight page. Mutations
+                // and navigation still run to completion on the same worker.
+                if !visible
+                    && inbox.request.as_ref().is_some_and(|r| {
+                        r.notification.is_none() && !r.read_all && r.viewed.is_none() && !r.open
+                    })
+                {
+                    inbox.request = None;
+                    retired_page = true;
+                }
+                inbox.publication.loading = visible;
+                inbox.publication.next_cursor = None;
+                inbox.publication.items.clear();
+                inbox.publication.error = None;
+                inbox.refresh_again = false;
+                inbox.pending_actions.retain(|action| {
+                    !matches!(
+                        action.intent,
+                        TaskNotificationIntent::LoadMore { .. }
+                            | TaskNotificationIntent::Refresh { .. }
+                    )
+                });
+            }
+            let transition = self.publish_task_inbox(&mut owner.store, workspace_id);
+            drop(owner);
+            if let Some(visible) = change {
+                self.reset_inbox_watch(workspace_id, visible);
+            }
+            if retired_page {
+                self.continue_task_inbox_actions(workspace_id);
+            }
+            self.queue_workspace_push(workspace_id);
+            return transition;
+        }
         if let TaskNotificationIntent::NativeCompletion {
             workspace_id,
             effect,
@@ -925,11 +989,13 @@ impl ClientCore {
                     .entry(workspace_id.clone())
                     .or_default() += 1;
             }
+            self.reset_inbox_watch(workspace_id, true);
             self.refresh_viewed_task_inbox(workspace_id);
             return self.task_notification_intent(TaskNotificationIntent::Refresh {
                 workspace_id: workspace_id.clone(),
             });
         }
+        let refresh = matches!(&intent, TaskNotificationIntent::Refresh { .. });
         let read_all = matches!(&intent, TaskNotificationIntent::ReadAll { .. });
         let mut viewed = if let TaskNotificationIntent::Viewed { params } = &intent {
             Some(params.clone())
@@ -940,7 +1006,8 @@ impl ClientCore {
         let open = matches!(&intent, TaskNotificationIntent::Open { .. });
         let load_more = matches!(&intent, TaskNotificationIntent::LoadMore { .. });
         let (workspace, notification) = match intent {
-            TaskNotificationIntent::NativeCompletion { .. } => {
+            TaskNotificationIntent::Watch { .. }
+            | TaskNotificationIntent::NativeCompletion { .. } => {
                 unreachable!("handled native completion")
             }
             TaskNotificationIntent::ReadAll { workspace_id }
@@ -1006,6 +1073,12 @@ impl ClientCore {
             deferred_intent = TaskNotificationIntent::Viewed {
                 params: params.clone(),
             };
+        }
+        if refresh {
+            owner
+                .store
+                .ensure_inbox(identity.clone(), &workspace)
+                .list_visible = true;
         }
         if notification.is_some() || read_all || viewed.is_some() || load_more {
             if let Some(inbox) = owner.store.inboxes.get_mut(&workspace) {
@@ -1087,6 +1160,15 @@ impl ClientCore {
         };
         request.cursor = cursor;
         request.read_all = read_all;
+        if viewed.is_some() {
+            owner
+                .store
+                .inboxes
+                .get_mut(&workspace)
+                .expect("inbox exists")
+                .publication
+                .loading = false;
+        }
         request.viewed = viewed;
         request.viewed_epoch = owner
             .store
@@ -1252,7 +1334,6 @@ impl ClientCore {
             }
             Err(error) => {
                 inbox.publication.items.clear();
-                inbox.publication.unread_count = 0;
                 inbox.publication.next_cursor = None;
                 inbox.publication.error = Some(format!("{error:#}"));
             }
@@ -1444,11 +1525,8 @@ impl ClientCore {
             _ => None,
         };
         if let Some(workspace) = workspace {
-            if self.task_inbox(workspace).is_some() && !self.workspace_push_inbox_active(workspace)
-            {
-                self.task_notification_intent(TaskNotificationIntent::Refresh {
-                    workspace_id: workspace.to_owned(),
-                });
+            if !self.workspace_push_inbox_active(workspace) {
+                self.queue_workspace_push(workspace);
             }
             if matches!(
                 notification,
@@ -1569,19 +1647,31 @@ fn notification_thread_target(
 }
 
 impl ClientCore {
+    pub(crate) fn inbox_push_failed(&self, store: &mut TaskNotificationStore, workspace: &str) {
+        if let Some(inbox) = store.inboxes.get_mut(workspace) {
+            inbox.publication.loading = false;
+            if inbox.list_visible {
+                inbox.publication.error = Some("Inbox subscription unavailable".into());
+            }
+            self.publish_task_inbox(store, workspace);
+        }
+    }
     pub(crate) fn inbox_push_demand(
         &self,
         workspace: &str,
-    ) -> Option<(Vec<String>, Option<String>)> {
-        self.task_inbox_identity(workspace, false)?;
-        let owner = self.task_notifications.lock().expect("task inbox poisoned");
-        if !owner.store.subscriptions.contains_key(workspace) {
+    ) -> Option<(Vec<String>, Option<String>, bool)> {
+        let identity = self.task_inbox_identity(workspace, false)?;
+        let mut owner = self.task_notifications.lock().expect("task inbox poisoned");
+        if !owner.store.subscriptions.contains_key(workspace)
+            || owner.store.suspended.contains_key(workspace)
+        {
             return None;
         }
-        let inbox = owner.store.inboxes.get(workspace)?;
-        if (inbox.request.is_some() && inbox.push_revision.is_none())
-            || inbox.publication.error.is_some()
-        {
+        let inbox = owner.store.ensure_inbox(identity, workspace);
+        if !inbox.list_visible {
+            return Some((Vec::new(), None, true));
+        }
+        if inbox.push_paused && inbox.request.is_some() {
             return None;
         }
         Some((
@@ -1592,6 +1682,7 @@ impl ClientCore {
                 .map(|i| i.notification.run_id.clone())
                 .collect(),
             inbox.publication.next_cursor.clone(),
+            false,
         ))
     }
     pub(crate) fn pause_inbox_push_epoch(store: &mut TaskNotificationStore, workspace: &str) {
@@ -1725,6 +1816,7 @@ impl ClientCore {
         let mut items = next.into_values().collect::<Vec<_>>();
         items.sort_by(|a, b| compare_inbox_entries(&b.notification, &a.notification));
         if replace {
+            inbox.publication.loading = false;
             inbox.publication.next_cursor = patch.next_cursor.clone();
         } else if items.len() > budget {
             items.truncate(budget);
@@ -1737,6 +1829,8 @@ impl ClientCore {
             });
         }
         inbox.publication.items = items;
+        // The badge belongs exclusively to the versioned workspace stream.
+        // A page response may arrive before registration or after retirement.
         inbox.publication.unread_count = patch.unread_count;
         inbox.publication.error = None;
         inbox.push_revision = Some((packet.epoch.clone(), packet.revision));
@@ -1927,7 +2021,20 @@ mod tests {
             inbox.items().last().unwrap().notification().run_id,
             "run-00"
         );
+        assert_eq!(inbox.unread_count(), 51);
         assert_eq!(inbox.next_cursor(), Some(frontier.as_str()));
+        // A page returning between two epochs cannot take ownership of the badge.
+        ClientCore::set_inbox_push_epoch(&mut store, "a", None);
+        let request = store.begin(identity("p"), "a".into(), None).unwrap();
+        store.complete(
+            &request,
+            Ok(TaskCompletionInboxListResponse {
+                entries: vec![],
+                unread_count: 999,
+                next_cursor: None,
+            }),
+        );
+        assert_eq!(store.inboxes["a"].publication.unread_count(), 51);
     }
 
     #[test]
@@ -2229,7 +2336,7 @@ mod tests {
         assert_eq!(store.complete(&dismiss, response(vec![])), None);
     }
     #[test]
-    fn paginated_history_uses_server_total_merges_by_run_and_updates_existing_rows() {
+    fn paginated_history_merges_rows_without_overwriting_the_stream_badge() {
         let mut store = TaskNotificationStore::default();
         let first = store.begin(identity("p"), "a".into(), None).unwrap();
         store.complete(
@@ -2240,7 +2347,7 @@ mod tests {
                 next_cursor: Some("cursor".into()),
             }),
         );
-        assert_eq!(store.inboxes["a"].publication.unread_count(), 87);
+        assert_eq!(store.inboxes["a"].publication.unread_count(), 0);
         assert_eq!(store.inboxes["a"].publication.items().len(), 2);
         let mut next = store.begin(identity("p"), "a".into(), None).unwrap();
         next.cursor = Some("cursor".into());
@@ -2262,7 +2369,7 @@ mod tests {
         );
         let publication = &store.inboxes["a"].publication;
         assert_eq!(publication.items().len(), 2);
-        assert_eq!(publication.unread_count(), 86);
+        assert_eq!(publication.unread_count(), 0);
         assert!(
             publication
                 .items()
@@ -2380,7 +2487,7 @@ mod tests {
         store.complete(&request, Ok(response));
         let inbox = &store.inboxes["a"].publication;
         assert_eq!(inbox.items.len(), 60);
-        assert_eq!(inbox.unread_count, 99);
+        assert_eq!(inbox.unread_count, 0, "page RPCs must not set the badge");
         assert_eq!(inbox.next_cursor, Some(history_cursor("r039")));
         assert!(
             inbox
@@ -2430,7 +2537,7 @@ mod tests {
         assert_eq!(inbox.items.len(), 60);
         assert_eq!(inbox.items[0].notification.run_id, "r100");
         assert_eq!(inbox.next_cursor, Some(history_cursor("r038")));
-        assert_eq!(inbox.unread_count, 98);
+        assert_eq!(inbox.unread_count, 0, "page RPCs must not set the badge");
         assert!(
             inbox.items.iter().all(
                 |item| item.notification.run_id != "r055" && item.notification.run_id != "r040"
@@ -2663,6 +2770,7 @@ mod tests {
         let identity = core.task_inbox_identity("a", true).unwrap();
         let mut owner = core.task_notifications.lock().unwrap();
         let request = owner.store.begin(identity, "a".into(), None).unwrap();
+        owner.store.inboxes.get_mut("a").unwrap().list_visible = true;
         let mut entry = notification("run", "a");
         entry.completed_key = "2026-10-22 09:00:00.000000".into();
         let cursor = serde_json::to_string(&(&entry.completed_key, &entry.run_id)).unwrap();
@@ -2835,7 +2943,7 @@ mod tests {
         response
             .send(Ok(serde_json::to_value(TaskCompletionInboxListResponse {
                 entries: vec![older],
-                unread_count: 8,
+                unread_count: 7,
                 next_cursor: Some(frontier.clone()),
             })
             .unwrap()))
@@ -2850,6 +2958,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["new", "run", "older"]
         );
+        assert_eq!(inbox.unread_count(), 8);
         assert_eq!(inbox.next_cursor(), Some(frontier.as_str()));
         core.shutdown();
     }
@@ -2886,54 +2995,29 @@ mod tests {
         core.shutdown();
     }
     #[test]
-    fn visible_inbox_reloads_after_suspend_without_shell_refresh() {
+    fn inbox_subscription_tracks_visibility_without_fetching_history() {
         let (core, requests) = worker_fixture();
         let scope = ClientScope::TaskInbox {
             workspace_id: "a".into(),
         };
         let _binding = core.subscribe(scope.clone(), std::num::NonZeroUsize::new(8).unwrap());
-        core.task_notification_intent(TaskNotificationIntent::Refresh {
+        assert_eq!(core.inbox_push_demand("a"), Some((vec![], None, true)));
+        core.task_notification_intent(TaskNotificationIntent::Watch {
             workspace_id: "a".into(),
+            list_visible: Some(true),
         });
-        worker_request(
-            &requests,
-            pioneer_protocol::constants::methods::TASK_COMPLETION_INBOX_LIST,
-        )
-        .send(Ok(serde_json::to_value(TaskCompletionInboxListResponse {
-            entries: vec![notification("old", "a")],
-            unread_count: 1,
-            next_cursor: None,
-        })
-        .unwrap()))
-        .unwrap();
-        wait_worker_idle(&core);
-        assert_eq!(
-            core.task_inbox("a").unwrap().items()[0]
-                .notification()
-                .run_id,
-            "old"
-        );
+        assert_eq!(core.inbox_push_demand("a"), Some((vec![], None, false)));
         core.task_inbox_demand_changed(&scope, crate::core::ClientDemand::Suspended);
-        assert!(core.task_inbox("a").is_none());
+        assert!(core.inbox_push_demand("a").is_none());
         core.task_inbox_demand_changed(&scope, crate::core::ClientDemand::Visible);
-        worker_request(
-            &requests,
-            pioneer_protocol::constants::methods::TASK_COMPLETION_INBOX_LIST,
-        )
-        .send(Ok(serde_json::to_value(TaskCompletionInboxListResponse {
-            entries: vec![notification("new", "a")],
-            unread_count: 1,
-            next_cursor: None,
-        })
-        .unwrap()))
-        .unwrap();
-        wait_worker_idle(&core);
-        assert_eq!(
-            core.task_inbox("a").unwrap().items()[0]
-                .notification()
-                .run_id,
-            "new"
-        );
+        assert_eq!(core.inbox_push_demand("a"), Some((vec![], None, false)));
+        core.task_notification_intent(TaskNotificationIntent::Watch {
+            workspace_id: "a".into(),
+            list_visible: Some(false),
+        });
+        assert_eq!(core.inbox_push_demand("a"), Some((vec![], None, true)));
+        assert!(requests.try_iter().all(|(method, _)| method
+            != pioneer_protocol::constants::methods::TASK_COMPLETION_INBOX_LIST));
         core.shutdown();
     }
     fn worker_view_params() -> pioneer_protocol::TaskCompletionInboxViewedParams {
@@ -3058,7 +3142,6 @@ mod tests {
             )
             .send(Ok(serde_json::json!(["run:run"])))
             .unwrap();
-            finish_worker_page(&requests);
             wait_worker_idle(&core);
             real_view(&core);
             assert!(
@@ -3072,7 +3155,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_negative_view_keeps_prefix_and_continues_independent_refresh() {
+    fn worker_negative_view_and_hint_do_not_fetch_the_list() {
         let (core, requests) = worker_fixture();
         core.task_notification_intent(TaskNotificationIntent::Refresh {
             workspace_id: "a".into(),
@@ -3104,31 +3187,12 @@ mod tests {
             ),
         );
         response.send(Ok(serde_json::json!([]))).unwrap();
-        let refresh = worker_request(
-            &requests,
-            pioneer_protocol::constants::methods::TASK_COMPLETION_INBOX_LIST,
-        );
+        wait_worker_idle(&core);
         let retained = core.task_inbox("a").unwrap();
         assert_eq!(retained.items(), before.items());
-        assert_eq!(retained.unread_count(), 1);
-        refresh
-            .send(Ok(serde_json::to_value(TaskCompletionInboxListResponse {
-                entries: vec![],
-                unread_count: 0,
-                next_cursor: None,
-            })
-            .unwrap()))
-            .unwrap();
-        wait_worker_idle(&core);
-        assert_eq!(core.task_inbox("a").unwrap().unread_count(), 0);
-        assert!(
-            requests
-                .recv_timeout(std::time::Duration::from_millis(30))
-                .is_err(),
-            "only the independent refresh, no negative-view list/count"
-        );
-        // Neither the cached count=0 nor a previous negative proof may suppress
-        // a new concrete result proof.
+        assert_eq!(retained.unread_count(), before.unread_count());
+        assert!(requests.try_recv().is_err());
+        // A later concrete proof is still admitted.
         let mut next = worker_view_params();
         next.run_ids = vec!["late-run".into()];
         core.renew_task_inbox_view(&next);
@@ -3139,7 +3203,6 @@ mod tests {
         )
         .send(Ok(serde_json::json!(["run:late-run"])))
         .unwrap();
-        finish_worker_page(&requests);
         wait_worker_idle(&core);
         assert!(
             requests
@@ -3150,7 +3213,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_positive_view_reloads_once_and_retains_independent_pending_hint() {
+    fn worker_positive_view_and_hint_do_not_fetch_the_list() {
         for independent_hint in [false, true] {
             let (core, requests) = worker_fixture();
             real_view(&core);
@@ -3169,10 +3232,7 @@ mod tests {
             }
             // Gateway skips only this successful viewed's own source hint.
             response.send(Ok(serde_json::json!(["run:run"]))).unwrap();
-            finish_worker_page(&requests);
-            if independent_hint {
-                finish_worker_page(&requests);
-            }
+
             wait_worker_idle(&core);
             assert!(
                 requests
@@ -3246,7 +3306,6 @@ mod tests {
         )
         .send(Ok(serde_json::json!(["run:run"])))
         .unwrap();
-        finish_worker_page(&requests);
         wait_worker_idle(&core);
         assert_eq!(
             core.task_notifications
@@ -3345,7 +3404,7 @@ mod tests {
         );
         store.complete(&request, Ok(response));
         let inbox = &store.inboxes["a"].publication;
-        assert_eq!(inbox.unread_count, 135);
+        assert_eq!(inbox.unread_count, 0, "page RPCs must not set the badge");
         assert_eq!(inbox.items.len(), 120);
         for old in before {
             assert_eq!(

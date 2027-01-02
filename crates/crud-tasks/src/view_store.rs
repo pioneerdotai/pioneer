@@ -208,12 +208,20 @@ impl<'a> TaskViewStore<'a> {
     ) -> Result<()> {
         let change = TaskWorkChange::for_tasks(self.connection, [contract.task_id.clone()]);
         let before = self.get_task_actor_contract(&contract.task_id).await?;
+        let inbox = self.connection.work_signal("tasks.inbox").changing();
         let result = async {
             task_actor_contract::upsert_task_actor_contract(self.connection, contract, now).await
         }
         .await;
         if result.is_ok() {
             let after = self.get_task_actor_contract(&contract.task_id).await?;
+            crate::completion_inbox::finish_inbox_scope_change(
+                self.connection,
+                inbox,
+                &contract.workspace_id,
+                before.is_none() && after.is_some(),
+            )
+            .await;
             change.completed(before != after);
         }
         result

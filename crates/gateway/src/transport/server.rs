@@ -41,12 +41,14 @@ const MAX_TASK_WAITERS: usize = 4;
 // Independent resource reads share a small connection budget, separate from
 // control/wait capacity. Saturation uses the existing deferred FIFO.
 const MAX_READ_HANDLERS: usize = 4;
+const MAX_INBOX_HANDLERS: usize = 4;
 
 #[derive(Clone, Copy)]
 enum ConnectionRequestClass {
     Cancel,
     VoiceCancel,
     TaskWait,
+    Inbox,
     Catalog,
     Read,
     AppPackage(usize),
@@ -100,6 +102,13 @@ fn connection_request_class(
     match request.method.as_str() {
         methods::TURN_CANCEL => Some(ConnectionRequestClass::Cancel),
         methods::VOICE_SESSION_CANCEL => Some(ConnectionRequestClass::VoiceCancel),
+        methods::TASK_COMPLETION_INBOX_LIST
+        | methods::TASK_COMPLETION_INBOX_GET
+        | methods::TASK_COMPLETION_INBOX_READ
+        | methods::TASK_COMPLETION_INBOX_READ_ALL
+        | methods::TASK_COMPLETION_INBOX_VIEWED
+        | methods::TASK_USER_NOTIFICATION_LIST
+        | methods::TASK_USER_NOTIFICATION_ACKNOWLEDGE => Some(ConnectionRequestClass::Inbox),
         methods::TASK_WAIT => Some(ConnectionRequestClass::TaskWait),
         methods::APPS_CATALOG_INSTALL => Some(ConnectionRequestClass::AppPackage(bytes)),
         methods::SKILLS_UPLOAD_START
@@ -132,6 +141,7 @@ pub(crate) struct ConnectionHandlers {
     cancels: JoinSet<()>,
     voice_cancels: JoinSet<()>,
     waits: JoinSet<()>,
+    inbox: JoinSet<()>,
     catalogs: JoinSet<()>,
     catalog_reads: Arc<catalog_reads::Lane>,
     reads: JoinSet<()>,
@@ -192,6 +202,7 @@ impl ConnectionHandlers {
         self.cancels.is_empty()
             && self.voice_cancels.is_empty()
             && self.waits.is_empty()
+            && self.inbox.is_empty()
             && self.catalogs.is_empty()
             && self.reads.is_empty()
             && self.package_jobs.is_empty()
@@ -206,6 +217,9 @@ impl ConnectionHandlers {
             result?;
         }
         while let Some(result) = self.cancels.try_join_next() {
+            result?;
+        }
+        while let Some(result) = self.inbox.try_join_next() {
             result?;
         }
         while let Some(result) = self.waits.try_join_next() {
@@ -228,6 +242,7 @@ impl ConnectionHandlers {
             result = async { self.audio.as_mut().expect("audio owner").next().await }, if self.audio.is_some() => { result?; }
             result = self.voice_cancels.join_next(), if !self.voice_cancels.is_empty() => { result.expect("active voice cancel")?; }
             result = self.cancels.join_next(), if !self.cancels.is_empty() => { result.expect("active cancel")?; }
+            result = self.inbox.join_next(), if !self.inbox.is_empty() => { result.expect("active inbox")?; }
             result = self.waits.join_next(), if !self.waits.is_empty() => { result.expect("active wait")?; }
             result = self.catalogs.join_next(), if !self.catalogs.is_empty() => { result.expect("active catalog")?; }
             result = self.reads.join_next(), if !self.reads.is_empty() => { result.expect("active read")?; }
@@ -246,6 +261,9 @@ impl ConnectionHandlers {
         let (tasks, capacity) = match class {
             ConnectionRequestClass::Cancel => (&mut self.cancels, Some(MAX_CANCEL_HANDLERS)),
             ConnectionRequestClass::VoiceCancel => (&mut self.voice_cancels, Some(1)),
+            // The shared client serializes inbox operations. Bound custom
+            // clients separately so a burst cannot consume thread read slots.
+            ConnectionRequestClass::Inbox => (&mut self.inbox, Some(MAX_INBOX_HANDLERS)),
             ConnectionRequestClass::TaskWait => (&mut self.waits, Some(MAX_TASK_WAITERS)),
             ConnectionRequestClass::Catalog => {
                 (&mut self.catalogs, Some(catalog_reads::MAX_OUTSTANDING))
@@ -294,12 +312,14 @@ impl ConnectionHandlers {
         }
         self.voice_cancels.abort_all();
         self.cancels.abort_all();
+        self.inbox.abort_all();
         self.waits.abort_all();
         self.catalogs.abort_all();
         self.reads.abort_all();
         self.package_jobs.abort_all();
         while self.voice_cancels.join_next().await.is_some() {}
         while self.cancels.join_next().await.is_some() {}
+        while self.inbox.join_next().await.is_some() {}
         while self.waits.join_next().await.is_some() {}
         while self.catalogs.join_next().await.is_some() {}
         while self.reads.join_next().await.is_some() {}
@@ -882,7 +902,16 @@ pub(crate) async fn run_normal_connection_inner(
                         continue;
                     }
                     if let Some(class) = request.as_ref().and_then(|request| connection_request_class(request, payload.len())) {
-                        if handlers.admit(class, dispatch_text(connection_context.clone(), payload.to_string())).is_err() {
+                        let context = if matches!(class, ConnectionRequestClass::Inbox) {
+                            handlers.dispatch_context(&connection_context, arrived)
+                        } else {
+                            connection_context.clone()
+                        };
+                        if handlers.admit(class, dispatch_text(context, payload.to_string())).is_err() {
+                            if matches!(class, ConnectionRequestClass::Inbox) {
+                                reject_inbox_capacity(&outbound_tx, request.as_ref().expect("classified request").id.clone());
+                                continue;
+                            }
                             if matches!(class, ConnectionRequestClass::VoiceCancel) {
                                 reject_voice_cancel_capacity(&outbound_tx, request.as_ref().expect("classified request").id.clone());
                                 continue;
@@ -1384,7 +1413,17 @@ where
                             continue;
                         }
                         if let Some(class) = connection_request_class(&request, bytes) {
-                            if handlers.admit(class, dispatch(connection.clone(), payload.to_string())).is_err() {
+                            let context = if matches!(class, ConnectionRequestClass::Inbox) {
+                                time.bypass_queue();
+                                handlers.dispatch_context(connection, time)
+                            } else {
+                                connection.clone()
+                            };
+                            if handlers.admit(class, dispatch(context, payload.to_string())).is_err() {
+                                if matches!(class, ConnectionRequestClass::Inbox) {
+                                    reject_inbox_capacity(outbound, request.id.clone());
+                                    continue;
+                                }
                                 if matches!(class, ConnectionRequestClass::VoiceCancel) {
                                     reject_voice_cancel_capacity(outbound, request.id.clone());
                                     continue;
@@ -1596,6 +1635,13 @@ async fn normal_ingress_lease_failure(
         })
 }
 
+fn reject_inbox_capacity(outbound: &SessionOutbound, id: pioneer_protocol::RequestId) {
+    let error = pioneer_protocol::JsonRpcErrorResponse::new(Some(id), -32029, "inbox.busy");
+    if let Ok(text) = serde_json::to_string(&error) {
+        let _ = outbound.try_send(Message::Text(text.into()));
+    }
+}
+
 fn reject_voice_cancel_capacity(outbound: &SessionOutbound, id: pioneer_protocol::RequestId) {
     let response = pioneer_protocol::JsonRpcErrorResponse {
         jsonrpc: pioneer_protocol::JSONRPC_VERSION.into(),
@@ -1707,6 +1753,54 @@ mod tests {
             drained, 130,
             "rejected request promises deadline failure, not a delivered error frame"
         );
+    }
+
+    #[test]
+    fn inbox_uses_its_own_budget_outside_the_thread_barrier() {
+        use pioneer_protocol::constants::methods;
+        for method in [
+            methods::TASK_COMPLETION_INBOX_LIST,
+            methods::TASK_COMPLETION_INBOX_GET,
+            methods::TASK_COMPLETION_INBOX_READ,
+            methods::TASK_COMPLETION_INBOX_READ_ALL,
+            methods::TASK_COMPLETION_INBOX_VIEWED,
+            methods::TASK_USER_NOTIFICATION_LIST,
+            methods::TASK_USER_NOTIFICATION_ACKNOWLEDGE,
+        ] {
+            let request = pioneer_protocol::JsonRpcRequest {
+                jsonrpc: pioneer_protocol::JSONRPC_VERSION.into(),
+                id: pioneer_protocol::RequestId::new("R00000000000000000001").unwrap(),
+                method: method.into(),
+                params: None,
+            };
+            assert!(matches!(
+                connection_request_class(&request, 1024),
+                Some(ConnectionRequestClass::Inbox)
+            ));
+            assert!(!independent_read_request(&request));
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_inbox_keeps_the_entire_thread_read_budget_available() {
+        let mut handlers = ConnectionHandlers::default();
+        for _ in 0..MAX_INBOX_HANDLERS {
+            handlers
+                .admit(ConnectionRequestClass::Inbox, std::future::pending())
+                .unwrap();
+        }
+        assert!(
+            handlers
+                .admit(ConnectionRequestClass::Inbox, async {})
+                .is_err()
+        );
+        for _ in 0..MAX_READ_HANDLERS {
+            handlers
+                .admit(ConnectionRequestClass::Read, std::future::pending())
+                .unwrap();
+        }
+        handlers.shutdown().await;
+        assert!(handlers.is_empty());
     }
 
     #[test]
@@ -1884,6 +1978,7 @@ mod tests {
             ConnectionRequestClass::Cancel,
             ConnectionRequestClass::VoiceCancel,
             ConnectionRequestClass::TaskWait,
+            ConnectionRequestClass::Inbox,
             ConnectionRequestClass::Catalog,
             ConnectionRequestClass::Read,
         ] {
@@ -1910,6 +2005,7 @@ mod tests {
 
         for class in [
             ConnectionRequestClass::TaskWait,
+            ConnectionRequestClass::Inbox,
             ConnectionRequestClass::Catalog,
             ConnectionRequestClass::Read,
         ] {

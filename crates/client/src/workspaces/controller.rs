@@ -93,6 +93,11 @@ impl WorkspaceController {
             .as_ref()
             .map(|retry| retry.plan.next_attempt_at.saturating_duration_since(now))
             .into_iter()
+            .chain(
+                self.push
+                    .retry_at()
+                    .map(|at| at.saturating_duration_since(now)),
+            )
             .chain(self.section_deadline.as_ref().map(|(_, deadline)| {
                 let elapsed = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -125,7 +130,11 @@ impl WorkspaceController {
             .is_some_and(|retry| retry.plan.next_attempt_at <= now)
         {
             self.draft_retry.take().map(WorkspaceRequest::RetryDraft)
-        } else if let Some(push) = self.push.pending.pop_first() {
+        } else if let Some(push) = self
+            .push
+            .take_due(now)
+            .or_else(|| self.push.pending.pop_first())
+        {
             Some(WorkspaceRequest::ReconcilePush(push))
         } else {
             self.refresh
