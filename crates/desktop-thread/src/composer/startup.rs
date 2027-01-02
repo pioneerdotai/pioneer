@@ -255,10 +255,12 @@ fn model_selection_outcome(
     {
         return None;
     }
+    if current.model_ready_for_submission() {
+        return Some(DesktopStartupOutcome::Ready);
+    }
     if current.has_complete_model_selection() {
         use pioneer_client::composer::model_display::ComposerModelDisplayRequestState as State;
         return match current.selected_model_request() {
-            Some(State::Ready) => Some(DesktopStartupOutcome::Ready),
             Some(State::Failed { .. } | State::Cancelled) => Some(DesktopStartupOutcome::Degraded),
             _ => None,
         };
@@ -338,6 +340,49 @@ mod tests {
             });
         }
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn agent_catalog_lookup_only_changes_the_picker_not_send_readiness() {
+        use crate::composer::queries::selected_model_display;
+        use pioneer_client::providers::presentation::ProviderModelDisplayState as Display;
+
+        let mut value = serde_json::to_value(publication(ThreadMode::Agent, None, true)).unwrap();
+        value["draft"]["domain"]["selected_provider"] = json!("openai");
+        value["model_display"]["key"]["provider"] = json!("openai");
+        for (request, label, expected) in [
+            (json!({"kind":"loading"}), None, Display::Loading),
+            (
+                json!({"kind":"ready"}),
+                Some("Model Name"),
+                Display::Label("Model Name".into()),
+            ),
+            (
+                json!({"kind":"ready"}),
+                None,
+                Display::Label("model".into()),
+            ),
+            (
+                json!({"kind":"failed","message":"unavailable"}),
+                None,
+                Display::Label("model".into()),
+            ),
+            (
+                json!({"kind":"cancelled"}),
+                None,
+                Display::Label("model".into()),
+            ),
+        ] {
+            value["model_display"]["request"] = request;
+            value["model_display"]["label"] = json!(label);
+            let current: ComposerPublication = serde_json::from_value(value.clone()).unwrap();
+            assert!(current.model_ready_for_submission());
+            assert_eq!(
+                model_selection_outcome(&current, "workspace", None),
+                Some(DesktopStartupOutcome::Ready)
+            );
+            assert_eq!(selected_model_display(&current), Some(expected));
+        }
     }
 
     #[test]

@@ -2285,6 +2285,14 @@ pub fn protocol_schema_documents() -> Vec<SchemaDocument> {
             ProviderListModelsResponse
         ),
         schema_doc!(
+            "provider_model_display_params.json",
+            crate::ProviderModelDisplayParams
+        ),
+        schema_doc!(
+            "provider_model_display_response.json",
+            crate::ProviderModelDisplayResponse
+        ),
+        schema_doc!(
             "provider_transcription_model_metadata.json",
             ProviderTranscriptionModelMetadata
         ),

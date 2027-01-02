@@ -9221,6 +9221,72 @@ async fn provider_set_api_key_rejects_empty_key_without_store_write() {
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn provider_model_display_uses_only_the_local_catalog_for_the_selected_authority() {
+    crate::compaction::load_test_catalog();
+    let (processor, _, mut rx, connection_id, _, workspace_id, _) =
+        setup_provider_api_key_processor("provider_model_display").await;
+    let method = pioneer_protocol::constants::methods::PROVIDER_MODEL_DISPLAY;
+    assert!(pioneer_protocol::constants::is_catalog_read(method));
+    processor
+        .session_manager
+        .set_connection_workspace(connection_id, None)
+        .await;
+    let request = |id: &str, model: &str| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": method,
+            "params": {"workspace_id": workspace_id, "provider":"openai", "model":model}
+        })
+        .to_string()
+    };
+
+    // No API key, discovery or picker state is needed to display a known name.
+    let catalog = pioneer_provider::catalog::model_catalog().unwrap();
+    let name = catalog.model("openai", "gpt-5.4").unwrap().name.trim();
+    assert_ne!(name, "gpt-5.4");
+    for (case, model, expected) in [
+        ("known", "gpt-5.4", Some(name)),
+        ("missing", "unknown/model", None),
+        ("override", "gpt-5.4", None),
+    ] {
+        if case == "override" {
+            processor
+                .gateway_secrets
+                .set_workspace_provider_base_url(
+                    &workspace_id,
+                    "openai",
+                    "https://custom.example.invalid/v1",
+                )
+                .unwrap();
+        }
+        let id = generate_test_request_id("display", case);
+        processor
+            .process_request_for_connection(connection_id, &request(&id, model))
+            .await;
+        let response = recv_response_by_id(&mut rx, &id).await;
+        assert_eq!(response.result, json!({"name": expected}));
+        assert_eq!(
+            processor
+                .session_manager
+                .connection_workspace_id(connection_id)
+                .await,
+            None
+        );
+    }
+    assert_eq!(
+        processor
+            .provider_registry
+            .invalidate_workspace_provider(&workspace_id, "openai"),
+        0
+    );
+    let id = generate_test_request_id("display", "blank");
+    processor
+        .process_request_for_connection(connection_id, &request(&id, " "))
+        .await;
+    let error = recv_error_by_id(&mut rx, &id).await;
+    assert_eq!(error.error.code, pioneer_protocol::INVALID_PARAMS_CODE);
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn provider_list_transcription_models_covers_success_and_validation_errors() {
     let (
         processor,
@@ -22395,6 +22461,19 @@ async fn member_workspace_discovery_default_and_selection_are_membership_scoped(
     );
     assert!(ollama.base_url.is_none());
     assert!(!serialized_providers.contains("member-ollama-private"));
+
+    for (case, workspace, provider) in [
+        ("foreign", global_default_id.as_str(), "openai"),
+        ("unconfigured", MEMBER_WORKSPACE_ID, "gemini"),
+    ] {
+        let id = generate_test_request_id("display", case);
+        processor.process_request_for_connection(member_connection_id, &json!({
+            "jsonrpc":"2.0", "id":id, "method":"provider/model/display",
+            "params":{"workspace_id":workspace,"provider":provider,"model":"gpt-5.4"}
+        }).to_string()).await;
+        let denied = recv_error_by_id(&mut member_rx, &id).await;
+        assert_eq!(denied.error.message, "not_found");
+    }
 
     let models_id = generate_test_request_id("memberws", "urlmodels");
     processor

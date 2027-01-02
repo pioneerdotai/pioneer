@@ -137,6 +137,9 @@ impl ComposerView {
                 return (draft.targets.loading || draft.targets.failed)
                     .then_some(draft.targets.failed);
             }
+            if draft.model_display_is_optional() {
+                return None;
+            }
             draft.domain().selected_model.as_ref()?;
             draft.domain().selected_provider.as_ref()?;
             let runtime = draft.runtime_selection().filter(|r| {

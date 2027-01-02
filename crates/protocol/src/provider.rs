@@ -148,6 +148,19 @@ pub struct ProviderListModelsResponse {
     pub models: Vec<ProviderModelInfo>,
 }
 
+// A label for an existing selection, not evidence of provider availability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderModelDisplayParams {
+    pub workspace_id: String,
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderModelDisplayResponse {
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderModelPricing {
     pub input_token: Option<f64>,

@@ -269,6 +269,79 @@ impl MessageProcessor {
         }
     }
 
+    pub(super) async fn provider_model_display(
+        &self,
+        request_context: &RequestContext,
+        request_id: RequestId,
+        params: pioneer_protocol::ProviderModelDisplayParams,
+    ) {
+        let connection_id = request_context.connection_id();
+        let provider = params.provider.trim();
+        let model = params.model.trim();
+        if provider.is_empty() || model.is_empty() {
+            self.send_error(
+                connection_id,
+                JsonRpcErrorResponse::new(
+                    Some(request_id),
+                    INVALID_PARAMS_CODE,
+                    "provider and model are required".to_owned(),
+                ),
+            )
+            .await;
+            return;
+        }
+        let Some(workspace_id) = self
+            .validate_provider_workspace(
+                connection_id,
+                request_id.clone(),
+                methods::PROVIDER_MODEL_DISPLAY,
+                params.workspace_id,
+            )
+            .await
+        else {
+            return;
+        };
+        let auth = crate::authorization::AuthorizationService::new();
+        let principal = request_context.principal();
+        let role = principal.role_key.as_ref();
+        let member = auth.role_disclosure_policy(principal.kind, role)
+            == Some(crate::authorization::RoleDisclosurePolicy::Collaborator);
+        if !auth.provider_model_allowed(principal.kind, role, provider, model)
+            || (member && !self.member_provider_is_configured(&workspace_id, provider))
+        {
+            self.send_error(
+                connection_id,
+                AuthorizationExternalError::NotFound.response(request_id),
+            )
+            .await;
+            return;
+        }
+
+        let result = pioneer_protocol::ProviderModelDisplayResponse {
+            name: self
+                .provider_registry
+                .catalog_model_display_name(&workspace_id, provider, model),
+        };
+        let response = match JsonRpcResponse::from_result(request_id.clone(), &result) {
+            Ok(response) => response,
+            Err(error) => {
+                self.send_error(
+                    connection_id,
+                    JsonRpcErrorResponse::new(
+                        Some(request_id),
+                        INVALID_REQUEST_CODE,
+                        format!("failed to encode response: {error}"),
+                    ),
+                )
+                .await;
+                return;
+            }
+        };
+        if let Err(error) = self.send_json(connection_id, &response).await {
+            warn!(connection_id, error = %format!("{error:#}"), "failed to send provider/model/display response");
+        }
+    }
+
     pub(super) async fn provider_list_models(
         &self,
         request_context: &RequestContext,
@@ -1487,9 +1560,13 @@ impl MessageProcessor {
             }
         };
 
-        self.session_manager
-            .set_connection_workspace(connection_id, Some(workspace_id.clone()))
-            .await;
+        // A background label lookup can outlive navigation to another workspace.
+        // Validate its scope without changing the connection's selection.
+        if method != methods::PROVIDER_MODEL_DISPLAY {
+            self.session_manager
+                .set_connection_workspace(connection_id, Some(workspace_id.clone()))
+                .await;
+        }
         super::catalog_reads::selected(self)
             .await
             .then_some(workspace_id)

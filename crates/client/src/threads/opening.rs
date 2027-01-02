@@ -1073,7 +1073,9 @@ impl ClientCore {
                     if !input.model_ready_for_submission() {
                         return Some(ComposerReadiness::SetupRequired);
                     }
-                } else if mode != pioneer_protocol::ThreadMode::Message {
+                } else if mode != pioneer_protocol::ThreadMode::Message
+                    && !input.model_display_is_optional()
+                {
                     use crate::composer::model_display::ComposerModelDisplayRequestState as State;
                     match input.selected_model_request() {
                         Some(State::Ready) => {}
