@@ -193,27 +193,45 @@ impl CrudStore {
         &self,
         resolution: ResolveCliRuntimePendingRequest,
     ) -> Result<Option<CliRuntimePendingRequestRecord>> {
-        self.cli_runtime_store()
+        let push = self.connection.work_signal("tasks.push").changing();
+        let result = self
+            .cli_runtime_store()
             .resolve_native_human_interaction_request(resolution)
-            .await
+            .await;
+        if let Ok(row) = &result {
+            push.completed(row.is_some());
+        }
+        result
     }
 
     pub async fn accept_native_human_interaction_response(
         &self,
         response: AcceptCliRuntimePendingRequestResponse,
     ) -> Result<Option<CliRuntimePendingRequestRecord>> {
-        self.cli_runtime_store()
+        let push = self.connection.work_signal("tasks.push").changing();
+        let result = self
+            .cli_runtime_store()
             .accept_native_human_interaction_response(response)
-            .await
+            .await;
+        if let Ok(row) = &result {
+            push.completed(row.is_some());
+        }
+        result
     }
 
     pub async fn transition_native_human_interaction_delivery(
         &self,
         transition: TransitionCliRuntimePendingRequestDelivery,
     ) -> Result<Option<CliRuntimePendingRequestRecord>> {
-        self.cli_runtime_store()
+        let push = self.connection.work_signal("tasks.push").changing();
+        let result = self
+            .cli_runtime_store()
             .transition_native_human_interaction_delivery(transition)
-            .await
+            .await;
+        if let Ok(row) = &result {
+            push.completed(row.is_some());
+        }
+        result
     }
 
     pub async fn get_cli_runtime_pending_request(
@@ -259,6 +277,7 @@ impl CrudStore {
             resolution.request_id.as_str().to_owned(),
         )];
         let cli_changes = [
+            self.connection.work_signal("tasks.push").changing(),
             self.control_work_change("gateway.control", &control_wakes),
             self.control_work_change("gateway.cli", &control_wakes),
         ];
@@ -306,6 +325,7 @@ impl CrudStore {
             response.request_id.as_str().to_owned(),
         )];
         let cli_changes = [
+            self.connection.work_signal("tasks.push").changing(),
             self.control_work_change("gateway.control", &control_wakes),
             self.control_work_change("gateway.cli", &control_wakes),
         ];
@@ -357,6 +377,7 @@ impl CrudStore {
         let cli_changes = [
             self.control_work_change("gateway.control", &control_wakes),
             self.control_work_change("gateway.cli", &control_wakes),
+            self.connection.work_signal("tasks.push").changing(),
         ];
         let cli_result = async {
             self.retry_write_on_conflict(|| async {
@@ -407,6 +428,7 @@ impl CrudStore {
         let cli_changes = [
             self.control_work_change("gateway.control", &control_wakes),
             self.control_work_change("gateway.cli", &control_wakes),
+            self.connection.work_signal("tasks.push").changing(),
         ];
         let cli_result =
             async {
@@ -458,6 +480,7 @@ impl CrudStore {
         let cli_changes = [
             self.control_work_change("gateway.control", &control_wakes),
             self.control_work_change("gateway.cli", &control_wakes),
+            self.connection.work_signal("tasks.push").changing(),
         ];
         let cli_result =
             async {

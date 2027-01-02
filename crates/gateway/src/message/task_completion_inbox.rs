@@ -80,12 +80,14 @@ impl MessageProcessor {
             // and receipt revision. Release it before projection/serialization.
             let db = self.crud_store.database_connection();
             if read_all {
+                let wake = db.work_signal("tasks.push").changing();
                 pioneer_crud::mark_all_task_completion_inbox_read(
                     &db,
                     &access,
                     &chrono::Utc::now().to_rfc3339(),
                 )
                 .await?;
+                wake.completed(true);
                 // The mutation is durable and writer capacity has been released.
                 // Invalidate even if the subsequent response snapshot fails.
                 self.dirty_push_inbox(
@@ -193,8 +195,10 @@ impl MessageProcessor {
             let db = self.crud_store.database_connection();
             if mark_read {
                 let at = chrono::Utc::now().to_rfc3339();
+                let wake = db.work_signal("tasks.push").changing();
                 pioneer_crud::mark_task_completion_inbox_read(&db, &access, &params.run_id, &at)
                     .await?;
+                wake.completed(true);
                 self.dirty_push_peers(
                     context,
                     workspace.workspace_id(),
@@ -290,8 +294,10 @@ impl MessageProcessor {
             .await;
             return;
         }
+        let db = self.crud_store.database_connection();
+        let wake = db.work_signal("tasks.push").changing();
         let result = pioneer_crud::mark_viewed_task_completion_inbox_read_with_changes(
-            &self.crud_store.database_connection(),
+            &db,
             &access,
             &params,
             &chrono::Utc::now().to_rfc3339(),
@@ -299,6 +305,7 @@ impl MessageProcessor {
         .await;
         match result {
             Ok(viewed) => {
+                wake.completed(!viewed.changed_run_ids.is_empty());
                 if !viewed.changed_run_ids.is_empty() {
                     for run in &viewed.changed_run_ids {
                         self.dirty_push(

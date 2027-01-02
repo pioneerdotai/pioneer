@@ -11,7 +11,7 @@ WITH receipt AS MATERIALIZED (
  WHERE b.gateway_id=$1 AND b.principal_id=$2 AND b.device_id=$3 AND b.session_id=$4
  AND b.origin=$5 AND b.subscription_id=$6 AND e.event_id=$7 AND b.secret_ref IS NOT NULL
  AND e.cleanup_at>extract(epoch FROM now()) AND j.attempts>0
- AND (j.failure_class='accepted' OR j.claim IS NOT NULL OR j.failure_class='retry')
+ AND (j.failure_class IN ('accepted','dismiss_pending','dismiss_queued','retry') OR j.claim IS NOT NULL)
  AND p.kind IN ('user','superuser') AND p.status='active' AND p.removed_at IS NULL AND d.status='active' AND d.revoked_at IS NULL
  AND s.status='active' AND s.revoked_at IS NULL AND (s.refresh_expires_at IS NULL OR s.refresh_expires_at>now())
 )
