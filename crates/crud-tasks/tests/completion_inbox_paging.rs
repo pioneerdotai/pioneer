@@ -1361,6 +1361,7 @@ async fn cancellation_receipt_tracks_actor_exact_transition_and_rolls_back_with_
     assert_eq!(unread(&store, A).await, 3);
     assert_eq!(unread(&store, B).await, 4);
     run(&store, "future-repeat", "cancel", "succeeded", 6).await;
+    fixture_data::project(&store.maintenance()).await;
     assert_eq!(
         unread(&store, A).await,
         4,

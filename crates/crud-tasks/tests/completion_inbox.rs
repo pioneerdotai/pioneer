@@ -1355,6 +1355,7 @@ async fn time_and_id_seek_pages_are_stable_and_total_unread_is_not_page_size() {
     mark_personal_read(db, A, &anchor.run_id).await;
     // A new occurrence with the same completion time cannot shift the seek.
     run(db, "run-999", "recurring", "succeeded", 66).await;
+    test_fixture::project(db).await;
     let second = list_task_completion_inbox(
         db,
         &access(A),
