@@ -1,6 +1,9 @@
 //! Fixed loopback services are provisioned by Pioneer OS. No ambient URLs,
 //! provider environment, per-user settings or writable workspace files select them.
+mod doctor;
+pub(crate) mod storage;
 use anyhow::{Context, Result, ensure};
+pub(crate) use doctor::Startup;
 use std::{fs, path::Path};
 use zeroize::Zeroizing;
 
@@ -76,7 +79,7 @@ pub(crate) fn livekit(
     )
 }
 
-pub(crate) fn prepare(home: &Path) -> Result<()> {
+pub(crate) fn prepare(home: &Path) -> Result<Startup> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     // SAFETY: geteuid has no arguments or preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -95,10 +98,15 @@ pub(crate) fn prepare(home: &Path) -> Result<()> {
         .write(true)
         .open("/dev/kvm")
         .context("Pioneer OS requires access to KVM")?;
-    check_native_sandbox(home).context("check mandatory native sandbox")
+    let mut checks = Startup::default();
+    let sandbox = check_native_sandbox(home, &mut checks);
+    checks.publish();
+    sandbox.context("check mandatory native sandbox")?;
+    pioneer_process::initialize().context("initialize delegated PioneerOS process groups")?;
+    Ok(checks)
 }
 
-fn check_native_sandbox(home: &Path) -> Result<()> {
+fn check_native_sandbox(home: &Path, checks: &mut Startup) -> Result<()> {
     // Open a fresh file as the same uid on both sides of the Landlock boundary.
     // A successful apply alone would not catch an overly broad allow rule.
     let private = tempfile::NamedTempFile::new_in(home)?;
@@ -112,13 +120,17 @@ fn check_native_sandbox(home: &Path) -> Result<()> {
             probe.as_file().sync_data()
         };
         // An exhausted shared quota must not prevent Gateway from restarting
-        // to free space. Only EDQUOT permits a retry on the private tmpfs.
+        // to free space. XFS can report either EDQUOT or ENOSPC.
         if let Err(error) = write_probe(allowed) {
-            if error.kind() != ErrorKind::QuotaExceeded {
+            if !storage::quota_failure(error.kind(), storage::workspace_stats) {
                 return Err(error.into());
             }
             write_probe(Path::new("/tmp"))?;
+            checks.nono_workspace = Some(doctor::Workspace::QuotaExceeded);
+        } else {
+            checks.nono_workspace = Some(doctor::Workspace::Writable);
         }
+        checks.nono_private = Some(false);
         for access in [
             fs::File::open(path),
             fs::OpenOptions::new().write(true).open(path),
@@ -131,5 +143,6 @@ fn check_native_sandbox(home: &Path) -> Result<()> {
         Ok(())
     })?;
     private.reopen()?;
+    checks.nono_private = Some(true);
     Ok(())
 }

@@ -16,6 +16,8 @@ pub mod registration;
 pub mod security;
 pub mod service;
 pub mod source;
+mod staging;
+pub use staging::ArtifactStaging;
 pub mod tools;
 
 pub use blob_store::{

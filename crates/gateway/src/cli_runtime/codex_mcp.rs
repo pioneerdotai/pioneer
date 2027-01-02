@@ -497,8 +497,8 @@ pub(crate) fn preflight_codex_mcp_schemas(
         tool_timeout_secs: projection
             .tools
             .iter()
-            .any(crate::turn_mcp::native_tools::requires_extended_provider_deadline)
-            .then_some(crate::cli_runtime::mcp::limits::MANAGED_DURABLE_TOOL_TIMEOUT_SECS),
+            .filter_map(crate::turn_mcp::native_tools::provider_deadline_secs)
+            .max(),
         tools,
     })
 }

@@ -1216,6 +1216,7 @@ impl MessageProcessor {
             runtime_home,
             thread_episodic_lock_root,
             artifacts_config,
+            None,
             TaskRuntimeConfig::default(),
             ThreadEpisodicRuntimeConfig::default(),
             MessageProcessorResilienceConfig::default(),
@@ -1235,6 +1236,7 @@ impl MessageProcessor {
         runtime_home: PathBuf,
         thread_episodic_lock_root: PathBuf,
         artifacts_config: GatewayArtifactsConfig,
+        artifact_staging: Option<pioneer_artifacts::ArtifactStaging>,
         task_runtime_config: TaskRuntimeConfig,
         thread_episodic_runtime_config: ThreadEpisodicRuntimeConfig,
         resilience_config: MessageProcessorResilienceConfig,
@@ -1304,18 +1306,25 @@ impl MessageProcessor {
                 .cli_runtime_command_heartbeat
                 .interval_secs,
         );
+        let mut blob_store = LocalArtifactBlobStore::new(runtime_home.clone());
+        let artifact_uploads = Arc::new(match artifact_staging {
+            Some(staging) => {
+                blob_store = blob_store.with_staging(staging.clone());
+                artifacts::upload::ArtifactUploadSessionManager::with_staging(staging)
+            }
+            None => artifacts::upload::ArtifactUploadSessionManager::new(
+                runtime_home.join("artifacts").join("upload_sessions"),
+            ),
+        });
         let artifact_service = Arc::new(ArtifactService::new_with_policies(
             crud_store.clone(),
-            Arc::new(LocalArtifactBlobStore::new(runtime_home.clone())),
+            Arc::new(blob_store),
             artifact_quota_policy_from_config(&artifacts_config),
             ArtifactGcPolicy {
                 grace_secs: artifacts_config.gc_grace_secs,
                 output_dir_ttl_secs: artifacts_config.output_dir_ttl_secs,
                 readable_copy_ttl_secs: artifacts_config.readable_copy_ttl_secs,
             },
-        ));
-        let artifact_uploads = Arc::new(artifacts::upload::ArtifactUploadSessionManager::new(
-            runtime_home.join("artifacts").join("upload_sessions"),
         ));
         let thread_episodic_backend: Arc<dyn ThreadEpisodicSearchBackend> =
             Arc::new(PostgresThreadEpisodicBackend::new(crud_store.clone()));
@@ -3355,8 +3364,10 @@ impl MessageProcessor {
                     processor.clone(),
                 )),
             );
+            let uploads = owner.artifact_uploads.clone();
             drop(owner);
             let _isolated_workers = IsolatedWorkerGuard(vec![
+                tokio::spawn(uploads.run_expiry()),
                 tokio::spawn(workflows.run()),
                 tokio::spawn(Self::run_turn_execution_owner_heartbeat_worker(
                     processor.clone(),

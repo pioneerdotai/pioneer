@@ -231,7 +231,7 @@ async fn run_gateway_until_shutdown_inner(
     let runtime_stage = startup.stage(pioneer_observability::GatewayStartupStage::RuntimePrepare);
     let runtime_home = config.ensure_runtime_home_dir()?;
     #[cfg(feature = "os")]
-    system_services::prepare(&runtime_home)?;
+    let mut os_checks = system_services::prepare(&runtime_home)?;
     let _database_owner = database::lock_gateway_database_owner(&runtime_home)?;
     #[cfg(windows)]
     let shutdown_event = windows_shutdown::ShutdownEvent::listen(&runtime_home)
@@ -863,6 +863,20 @@ async fn run_gateway_until_shutdown_inner(
             .contains(&config.gateway.thread.recent_window_hours),
         "gateway.thread.recent_window_hours is outside the supported range"
     );
+    let home = runtime_home.clone();
+    // Never make recovery a prerequisite for Gateway availability. An
+    // unsupported filesystem keeps the pre-existing, unswept write paths.
+    let staging = match pioneer_observability::work::spawn_blocking(move || {
+        pioneer_artifacts::ArtifactStaging::open(&home)
+    })
+    .await?
+    {
+        Ok(staging) => Some(staging),
+        Err(error) => {
+            tracing::warn!(%error, "Gateway artifact staging recovery unavailable");
+            None
+        }
+    };
     let mut message_processor = MessageProcessor::new_with_memory_runtime_and_task_config(
         thread_manager,
         provider_registry.clone(),
@@ -876,6 +890,7 @@ async fn run_gateway_until_shutdown_inner(
         runtime_home.clone(),
         thread_episodic_lock_root.clone(),
         config.gateway.artifacts.clone(),
+        staging,
         task_runtime_config,
         thread_episodic_runtime_config_from_gateway_config(&config.gateway.thread_episodic),
         MessageProcessorResilienceConfig {
@@ -894,10 +909,12 @@ async fn run_gateway_until_shutdown_inner(
     // Validate the OS runtime before accepting connections. Recovery and
     // guest launches reuse this context without opening a second catalog.
     #[cfg(feature = "os")]
-    message_processor
-        .microsandbox_backend()
-        .await
-        .context("check Pioneer OS Microsandbox runtime")?;
+    {
+        let backend = message_processor.microsandbox_backend().await;
+        os_checks.microsandbox_sdk = Some(backend.is_ok());
+        os_checks.publish();
+        backend.context("check Pioneer OS Microsandbox runtime")?;
+    }
     message_processor.apply_workspace_compaction_settings(&gateway_settings)?;
     message_processor.apply_app_idle_settings(&config.gateway, &gateway_settings);
     let cli_runtime_manager = build_cli_runtime_manager(
@@ -1023,6 +1040,11 @@ async fn run_gateway_until_shutdown_inner(
         session_manager,
     )
     .await?;
+    #[cfg(feature = "os")]
+    {
+        os_checks.listen = Some(handle.local_addr());
+        os_checks.publish();
+    }
     listener_bind_stage.succeed();
     let services_start_stage =
         startup.stage(pioneer_observability::GatewayStartupStage::ServicesStart);

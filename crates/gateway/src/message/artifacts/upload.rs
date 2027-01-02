@@ -72,21 +72,66 @@ pub(in crate::message) enum ArtifactUploadStatus {
 
 #[derive(Debug, Clone)]
 pub(in crate::message) enum ArtifactUploadFinishState {
-    Ready(ArtifactUploadSession),
+    Ready(ArtifactUploadSession, Arc<tempfile::TempPath>),
     Completed(pioneer_protocol::ArtifactRef),
 }
 
 #[derive(Debug)]
 pub(in crate::message) struct ArtifactUploadSessionManager {
     temp_root: PathBuf,
-    sessions: Mutex<HashMap<String, ArtifactUploadSession>>,
+    staging: Option<pioneer_artifacts::ArtifactStaging>,
+    changed: tokio::sync::Notify,
+    sessions: Mutex<HashMap<String, UploadEntry>>,
+}
+
+#[derive(Debug)]
+struct UploadEntry {
+    session: ArtifactUploadSession,
+    // Finalization retains a second reference through ingestion. Expiry,
+    // cancellation and disconnect can retire the session without unlinking
+    // a file still being read. Completed receipts retain no file.
+    payload: Option<Arc<tempfile::TempPath>>,
 }
 
 impl ArtifactUploadSessionManager {
     pub fn new(temp_root: PathBuf) -> Self {
         Self {
             temp_root,
+            staging: None,
+            changed: tokio::sync::Notify::new(),
             sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_staging(staging: pioneer_artifacts::ArtifactStaging) -> Self {
+        Self {
+            staging: Some(staging.clone()),
+            ..Self::new(staging.root().to_owned())
+        }
+    }
+
+    pub async fn run_expiry(self: Arc<Self>) {
+        loop {
+            let next = self
+                .sessions
+                .lock()
+                .await
+                .values()
+                .map(|entry| entry.session.expires_at)
+                .min();
+            let Some(deadline) = next else {
+                self.changed.notified().await;
+                continue;
+            };
+            let now = now_timestamp_secs();
+            if deadline <= now {
+                self.prune_expired(now).await;
+                continue;
+            }
+            tokio::select! {
+                _ = self.changed.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(deadline.abs_diff(now))) => {}
+            }
         }
     }
 
@@ -100,29 +145,23 @@ impl ArtifactUploadSessionManager {
         O: Into<AuthenticatedTransferOwner>,
     {
         let owner = owner.into();
-        self.prune_expired(now).await;
         let upload_id = pioneer_protocol::generate_id(21);
-        let upload_dir = self
-            .temp_root
-            .join(sanitize_path_segment(params.workspace_id.as_str()))
-            .join(upload_id.as_str());
-        let temp_path = upload_dir.join("payload.bin");
-        tokio::fs::create_dir_all(upload_dir.as_path())
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to create artifact upload dir {}",
-                    upload_dir.display()
-                )
-            })?;
-        tokio::fs::File::create(temp_path.as_path())
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to initialize artifact upload payload {}",
-                    temp_path.display()
-                )
-            })?;
+        let root = self.temp_root.clone();
+        let staging = self.staging.clone();
+        let payload = pioneer_observability::work::spawn_blocking(move || {
+            if staging.is_none() {
+                fs::create_dir_all(&root)?;
+            }
+            tempfile::Builder::new()
+                .prefix("upload-")
+                .suffix(".part")
+                .rand_bytes(21)
+                .tempfile_in(root)
+                .map(|file| file.into_temp_path())
+        })
+        .await?
+        .context("create artifact upload payload")?;
+        let temp_path = payload.to_path_buf();
 
         let session = ArtifactUploadSession {
             upload_id: upload_id.clone(),
@@ -141,10 +180,14 @@ impl ArtifactUploadSessionManager {
             source_kind: params.source_kind,
             status: ArtifactUploadStatus::Receiving,
         };
-        self.sessions
-            .lock()
-            .await
-            .insert(upload_id, session.clone());
+        self.sessions.lock().await.insert(
+            upload_id,
+            UploadEntry {
+                session: session.clone(),
+                payload: Some(Arc::new(payload)),
+            },
+        );
+        self.changed.notify_one();
         Ok(session)
     }
 
@@ -159,10 +202,10 @@ impl ArtifactUploadSessionManager {
         O: Into<AuthenticatedTransferOwner>,
     {
         let owner = owner.into();
-        self.prune_expired(now).await;
         let mut guard = self.sessions.lock().await;
         let session = guard
             .get_mut(header.upload_id.as_str())
+            .map(|entry| &mut entry.session)
             .ok_or_else(|| anyhow::anyhow!("artifact upload not found"))?;
         validate_session_owner(session, &owner, header.workspace_id.as_str(), now)?;
         if session.status != ArtifactUploadStatus::Receiving {
@@ -197,12 +240,12 @@ impl ArtifactUploadSessionManager {
         O: Into<AuthenticatedTransferOwner>,
     {
         let owner = owner.into();
-        self.prune_expired(now).await;
-        let session = {
+        let (session, payload) = {
             let mut guard = self.sessions.lock().await;
-            let session = guard
+            let entry = guard
                 .get_mut(upload_id)
                 .ok_or_else(|| anyhow::anyhow!("artifact upload not found"))?;
+            let session = &mut entry.session;
             validate_session_owner(session, &owner, workspace_id, now)?;
             match &session.status {
                 ArtifactUploadStatus::Completed { artifact } => {
@@ -216,8 +259,9 @@ impl ArtifactUploadSessionManager {
             if session.received_bytes != session.expected_size_bytes {
                 bail!("artifact upload is incomplete");
             }
+            let payload = entry.payload.clone().context("missing upload payload")?;
             session.status = ArtifactUploadStatus::Finalizing;
-            session.clone()
+            (session.clone(), payload)
         };
         let actual_sha256 = match sha256_file(session.temp_path.as_path()) {
             Ok(value) => value,
@@ -230,24 +274,24 @@ impl ArtifactUploadSessionManager {
             self.abort_upload(upload_id).await;
             bail!("artifact upload final sha256 mismatch");
         }
-        Ok(ArtifactUploadFinishState::Ready(session))
+        Ok(ArtifactUploadFinishState::Ready(session, payload))
     }
 
     pub async fn complete_success(&self, upload_id: &str, artifact: pioneer_protocol::ArtifactRef) {
-        let temp_path = {
+        let payload = {
             let mut guard = self.sessions.lock().await;
-            let Some(session) = guard.get_mut(upload_id) else {
+            let Some(entry) = guard.get_mut(upload_id) else {
                 return;
             };
-            session.status = ArtifactUploadStatus::Completed { artifact };
-            session.temp_path.clone()
+            entry.session.status = ArtifactUploadStatus::Completed { artifact };
+            entry.payload.take()
         };
-        remove_upload_temp(temp_path).await;
+        drop(payload);
     }
 
     pub async fn fail_finalizing(&self, upload_id: &str) {
         let mut guard = self.sessions.lock().await;
-        if let Some(session) = guard.get_mut(upload_id)
+        if let Some(session) = guard.get_mut(upload_id).map(|entry| &mut entry.session)
             && session.status == ArtifactUploadStatus::Finalizing
         {
             session.status = ArtifactUploadStatus::Receiving;
@@ -265,12 +309,11 @@ impl ArtifactUploadSessionManager {
         O: Into<AuthenticatedTransferOwner>,
     {
         let owner = owner.into();
-        self.prune_expired(now).await;
         let session = {
             let guard = self.sessions.lock().await;
             guard
                 .get(upload_id)
-                .cloned()
+                .map(|entry| entry.session.clone())
                 .ok_or_else(|| anyhow::anyhow!("artifact upload not found"))?
         };
         validate_session_owner(&session, &owner, workspace_id, now)?;
@@ -279,17 +322,8 @@ impl ArtifactUploadSessionManager {
     }
 
     pub async fn abort_connection(&self, connection_id: ConnectionId) {
-        let upload_ids = {
-            let guard = self.sessions.lock().await;
-            guard
-                .values()
-                .filter(|session| session.owner.connection_id == connection_id)
-                .map(|session| session.upload_id.clone())
-                .collect::<Vec<_>>()
-        };
-        for upload_id in upload_ids {
-            self.abort_upload(upload_id.as_str()).await;
-        }
+        self.retire(|session| session.owner.connection_id == connection_id)
+            .await;
     }
 
     pub async fn abort_connection_scope(
@@ -298,28 +332,12 @@ impl ArtifactUploadSessionManager {
         workspace_id: &str,
         thread_id: Option<&str>,
     ) -> usize {
-        let sessions = {
-            let mut guard = self.sessions.lock().await;
-            let upload_ids = guard
-                .values()
-                .filter(|session| {
-                    session.owner.connection_id == connection_id
-                        && session.workspace_id == workspace_id
-                        && thread_id
-                            .is_none_or(|thread_id| session.thread_id.as_deref() == Some(thread_id))
-                })
-                .map(|session| session.upload_id.clone())
-                .collect::<Vec<_>>();
-            upload_ids
-                .into_iter()
-                .filter_map(|upload_id| guard.remove(upload_id.as_str()))
-                .collect::<Vec<_>>()
-        };
-        let removed = sessions.len();
-        for session in sessions {
-            remove_upload_temp(session.temp_path).await;
-        }
-        removed
+        self.retire(|session| {
+            session.owner.connection_id == connection_id
+                && session.workspace_id == workspace_id
+                && thread_id.is_none_or(|id| session.thread_id.as_deref() == Some(id))
+        })
+        .await
     }
 
     pub async fn lookup_for_owner(
@@ -329,51 +347,42 @@ impl ArtifactUploadSessionManager {
         upload_id: &str,
         now: i64,
     ) -> Result<ArtifactUploadSession> {
-        self.prune_expired(now).await;
         let session = self
             .sessions
             .lock()
             .await
             .get(upload_id)
-            .cloned()
+            .map(|entry| entry.session.clone())
             .ok_or_else(|| anyhow::anyhow!("artifact upload not found"))?;
         validate_session_owner(&session, owner, workspace_id, now)?;
         Ok(session)
     }
 
     pub async fn prune_expired(&self, now: i64) -> usize {
-        let expired_sessions = {
-            let mut guard = self.sessions.lock().await;
-            let upload_ids = guard
-                .values()
-                .filter(|session| session.expires_at <= now)
-                .map(|session| session.upload_id.clone())
-                .collect::<Vec<_>>();
-            upload_ids
-                .into_iter()
-                .filter_map(|upload_id| guard.remove(upload_id.as_str()))
-                .collect::<Vec<_>>()
-        };
-        let removed = expired_sessions.len();
-        for session in expired_sessions {
-            remove_upload_temp(session.temp_path).await;
+        self.retire(|session| session.expires_at <= now).await
+    }
+
+    async fn retire(&self, matches: impl Fn(&ArtifactUploadSession) -> bool) -> usize {
+        let retired = self
+            .sessions
+            .lock()
+            .await
+            .extract_if(|_, entry| matches(&entry.session))
+            .collect::<Vec<_>>();
+        let count = retired.len();
+        if count != 0 {
+            self.changed.notify_one();
+            // Filesystem cleanup must not hold the session map lock.
+            drop(retired);
         }
-        removed
+        count
     }
 
     async fn abort_upload(&self, upload_id: &str) {
-        let session = self.sessions.lock().await.remove(upload_id);
-        if let Some(session) = session {
-            remove_upload_temp(session.temp_path).await;
+        let removed = self.sessions.lock().await.remove(upload_id);
+        if removed.is_some() {
+            self.changed.notify_one();
         }
-    }
-}
-
-async fn remove_upload_temp(temp_path: PathBuf) {
-    if let Some(parent) = temp_path.parent() {
-        let _ = tokio::fs::remove_dir_all(parent).await;
-    } else {
-        let _ = tokio::fs::remove_file(temp_path).await;
     }
 }
 
@@ -515,7 +524,7 @@ impl MessageProcessor {
                 return;
             }
         };
-        let session = match finish_state {
+        let (session, payload) = match finish_state {
             ArtifactUploadFinishState::Completed(artifact) => {
                 let payload = ArtifactUploadFinishResponse {
                     upload_id: params.upload_id,
@@ -530,7 +539,7 @@ impl MessageProcessor {
                 .await;
                 return;
             }
-            ArtifactUploadFinishState::Ready(session) => session,
+            ArtifactUploadFinishState::Ready(session, payload) => (session, payload),
         };
         if !authorization.permits(
             session.workspace_id.as_str(),
@@ -615,6 +624,7 @@ impl MessageProcessor {
             }
         };
 
+        drop(payload);
         let artifact = summary.artifact.clone();
         self.artifact_uploads
             .complete_success(params.upload_id.as_str(), artifact.clone())
@@ -1015,13 +1025,7 @@ fn validate_session_owner(
 fn append_chunk(path: &Path, chunk: &[u8], offset: u64) -> Result<()> {
     use std::io::{Seek, SeekFrom, Write};
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!("failed to create artifact upload dir {}", parent.display())
-        })?;
-    }
     let mut file = fs::OpenOptions::new()
-        .create(true)
         .write(true)
         .read(true)
         .open(path)
@@ -1079,19 +1083,6 @@ fn is_lower_hex_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn sanitize_path_segment(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 fn sanitize_file_name(value: &str) -> String {
@@ -1224,7 +1215,7 @@ mod tests {
                 .finish(7, "ws_a", session.upload_id.as_str(), 11)
                 .await
                 .expect("finish empty upload"),
-            ArtifactUploadFinishState::Ready(_)
+            ArtifactUploadFinishState::Ready(..)
         ));
     }
 
@@ -1383,7 +1374,8 @@ mod tests {
             .finish(7, "ws_a", upload_id.as_str(), 12)
             .await
             .expect("finish upload");
-        assert!(matches!(first, ArtifactUploadFinishState::Ready(_)));
+        assert!(matches!(first, ArtifactUploadFinishState::Ready(..)));
+        drop(first);
         assert!(
             manager
                 .finish(7, "ws_a", upload_id.as_str(), 13)
@@ -1486,5 +1478,89 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!temp_path.exists());
         assert!(!manager.sessions.lock().await.contains_key(&upload_id));
+    }
+
+    #[tokio::test]
+    async fn artifact_upload_finalizer_keeps_payload_through_expiry_and_disconnect() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = pioneer_artifacts::ArtifactStaging::open(home.path()).unwrap();
+        let manager = ArtifactUploadSessionManager::with_staging(staging);
+        for disconnect in [true, false] {
+            let session = manager
+                .start(7, start_params("ws_a", sha256_bytes(b""), 0), 10)
+                .await
+                .unwrap();
+            let pending = manager
+                .finish(7, "ws_a", &session.upload_id, 11)
+                .await
+                .unwrap();
+            if disconnect {
+                manager.abort_connection(7).await;
+            } else {
+                assert_eq!(manager.prune_expired(session.expires_at).await, 1);
+            }
+            assert!(session.temp_path.exists());
+            drop(pending);
+            assert!(!session.temp_path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn artifact_upload_expiry_wakes_for_earlier_deadline_without_another_request() {
+        let home = tempfile::tempdir().unwrap();
+        let manager = Arc::new(ArtifactUploadSessionManager::new(
+            home.path().join("uploads"),
+        ));
+        let worker = tokio::spawn(manager.clone().run_expiry());
+        tokio::task::yield_now().await;
+        let now = now_timestamp_secs();
+        let live = manager
+            .start(7, start_params("ws_a", sha256_bytes(b""), 0), now)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        let expiring = manager
+            .start(
+                8,
+                start_params("ws_b", sha256_bytes(b""), 0),
+                now_timestamp_secs() - ARTIFACT_UPLOAD_TTL_SECS + 1,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while expiring.temp_path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expired payload should disappear without a request");
+        assert!(live.temp_path.exists());
+        manager.abort_connection(7).await;
+        assert!(!live.temp_path.exists());
+        worker.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn artifact_upload_expiry_has_no_idle_timer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = tempfile::tempdir().unwrap();
+        let manager = Arc::new(ArtifactUploadSessionManager::new(
+            home.path().join("unused"),
+        ));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = polls.clone();
+        let mut expiry = Box::pin(manager.run_expiry());
+        let worker = tokio::spawn(std::future::poll_fn(move |cx| {
+            count.fetch_add(1, Ordering::Relaxed);
+            expiry.as_mut().poll(cx)
+        }));
+        tokio::task::yield_now().await;
+        for _ in 0..24 {
+            tokio::time::advance(Duration::from_secs(3600)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        assert!(!home.path().join("unused").exists());
+        worker.abort();
     }
 }

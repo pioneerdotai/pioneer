@@ -82,6 +82,8 @@ impl Output {
 }
 
 struct Process {
+    #[cfg(feature = "os")]
+    lease: Option<pioneer_process::Lease>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
 }
 impl Drop for Process {
@@ -207,6 +209,17 @@ pub(super) struct PtyOwner {
     sessions: BTreeMap<String, Pty>,
     creates: BTreeMap<String, (String, Value)>,
 }
+#[cfg(feature = "os")]
+fn pty_launch_error(error: anyhow::Error) -> anyhow::Error {
+    match error
+        .downcast_ref::<std::io::Error>()
+        .and_then(pioneer_process::launch_hint)
+    {
+        Some(hint) => error.context(format!("PioneerOS PTY launch failed. {hint}")),
+        None => error,
+    }
+}
+
 impl PtyOwner {
     pub(super) fn with_output(output: Arc<tokio::sync::Notify>) -> Self {
         Self {
@@ -312,7 +325,11 @@ impl PtyOwner {
                 }));
                 let io_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let master: SharedMaster = Arc::new(Mutex::new(None));
-                let process = Arc::new(Mutex::new(Process { child: None }));
+                let process = Arc::new(Mutex::new(Process {
+                    child: None,
+                    #[cfg(feature = "os")]
+                    lease: None,
+                }));
                 let (input_start, input_ready) =
                     std::sync::mpsc::sync_channel::<IoEndpoint<Box<dyn Write + Send>>>(1);
                 let (output_start, output_ready) =
@@ -504,7 +521,10 @@ impl PtyOwner {
                 drop(output_worker);
                 #[cfg(windows)]
                 super::windows::check_supported()?;
-                let pair = portable_pty::native_pty_system().openpty(p.dimensions.size()?)?;
+                let pair = portable_pty::native_pty_system().openpty(p.dimensions.size()?);
+                #[cfg(feature = "os")]
+                let pair = pair.map_err(pty_launch_error);
+                let pair = pair?;
                 #[cfg(unix)]
                 let fd = {
                     let fd = pair
@@ -548,15 +568,35 @@ impl PtyOwner {
                 // depend on it. On spawn error the drainer remains alive.
                 let slave = startup.slave.take().expect("startup slave");
                 #[cfg(feature = "os")]
-                let child = pioneer_os_policy::spawn(move || slave.spawn_command(command));
+                let (child, lease) = {
+                    let shell = command.get_shell();
+                    let lease =
+                        pioneer_process::Lease::prepare_pty(command.get_argv_mut(), &shell)?;
+                    let mut child = pioneer_process::launch(move || slave.spawn_command(command))
+                        .map_err(pty_launch_error)?;
+                    if let Err(e) = lease.resume_pty(child.process_id()) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e.into());
+                    }
+                    (child, lease)
+                };
                 #[cfg(not(feature = "os"))]
                 let child = {
                     let result = slave.spawn_command(command);
                     drop(slave);
                     result
                 };
+                #[cfg(not(feature = "os"))]
                 let child = child?;
-                process.lock().unwrap_or_else(|e| e.into_inner()).child = Some(child);
+                {
+                    let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
+                    state.child = Some(child);
+                    #[cfg(feature = "os")]
+                    {
+                        state.lease = Some(lease);
+                    }
+                }
                 #[cfg(windows)]
                 let exit_handle = {
                     use std::os::windows::io::BorrowedHandle;
@@ -617,6 +657,12 @@ impl PtyOwner {
                                     }
                                     // The owned Child records its reaped status. Its Drop cannot signal a reused PID.
                                     process.child.take();
+                                    #[cfg(feature = "os")]
+                                    if let Some(cause) =
+                                        process.lease.take().and_then(|l| l.limit())
+                                    {
+                                        tracing::warn!("{}", cause.message());
+                                    }
                                     drop(out);
                                     drop(process);
                                     // ConPTY does not EOF merely because the shell

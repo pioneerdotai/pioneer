@@ -1,11 +1,7 @@
 //! Local CLI process lifecycle primitives.
 
 use anyhow::{Context, Result, anyhow, bail};
-#[cfg(windows)]
-use process_wrap::tokio::JobObject;
-#[cfg(unix)]
-use process_wrap::tokio::ProcessGroup;
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use process_wrap::tokio::ChildWrapper;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -279,6 +275,7 @@ pub struct PreparedCLIAgentCommand {
 pub struct CLIAgentProcess {
     observation: pioneer_observability::resources::ChildRegistration,
     child: Box<dyn ChildWrapper>,
+    lease: pioneer_process::Lease,
     #[cfg(unix)]
     owned_process_group: Option<u32>,
     process_group_requested: bool,
@@ -311,13 +308,27 @@ impl CLIAgentProcess {
         Ok((stdout, stdin))
     }
 
+    fn record_exit(&mut self, status: ExitStatus) {
+        self.observation.exited(status.success());
+        if !status.success()
+            && let Some(cause) = self.lease.limit()
+            && self.stderr.limit.set(cause).is_ok()
+        {
+            // ACP may close its connection before it asks for stderr.
+            eprintln!(
+                "CLI process generation {:?} exited ({status}): {}",
+                self.stderr.process_generation(),
+                cause.message()
+            );
+        }
+    }
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
         let status = self
             .child
             .try_wait()
             .context("failed to poll CLI process")?;
         if let Some(status) = status {
-            self.observation.exited(status.success());
+            self.record_exit(status);
         }
         Ok(status)
     }
@@ -328,7 +339,7 @@ impl CLIAgentProcess {
             .wait()
             .await
             .context("failed to wait for CLI process")?;
-        self.observation.exited(status.success());
+        self.record_exit(status);
         self.wait_for_stderr().await?;
         Ok(status)
     }
@@ -383,7 +394,7 @@ impl CLIAgentProcess {
                     .context("failed to wait for force-killed CLI process")
             }
         }?;
-        self.observation.exited(status.success());
+        self.record_exit(status);
         Ok(status)
     }
 
@@ -502,6 +513,7 @@ impl Drop for CLIAgentProcess {
 
 #[derive(Clone)]
 pub struct StderrRing {
+    limit: Arc<std::sync::OnceLock<pioneer_process::Limit>>,
     inner: Arc<Mutex<VecDeque<String>>>,
     max_lines: usize,
     exact_redactions: Arc<Vec<SecretString>>,
@@ -530,6 +542,7 @@ impl StderrRing {
         process_generation: Option<u64>,
     ) -> Self {
         Self {
+            limit: Default::default(),
             inner: Arc::new(Mutex::new(VecDeque::new())),
             max_lines: max_lines.max(1),
             exact_redactions: Arc::new(exact_redactions),
@@ -552,16 +565,38 @@ impl StderrRing {
         tokio::spawn(async move {
             let mut buffer = [0_u8; 1024];
             let mut pending = String::new();
+            // Keep draining the pipe even when a provider never sends a newline.
+            // Discard the entire oversized line, never a partial secret.
+            const MAX_LINE: usize = if cfg!(feature = "os") {
+                64 * 1024
+            } else {
+                usize::MAX
+            };
+            let mut oversized = false;
             loop {
                 let read = match reader.read(&mut buffer).await {
                     Ok(0) => break,
                     Ok(read) => read,
                     Err(_) => break,
                 };
-                pending.push_str(String::from_utf8_lossy(&buffer[..read]).as_ref());
-                while let Some(newline) = pending.find('\n') {
-                    let line = pending.drain(..=newline).collect::<String>();
-                    ring.push_line(normalize_stderr_line(line.as_str())).await;
+                for part in buffer[..read].split_inclusive(|b| *b == b'\n') {
+                    let text = String::from_utf8_lossy(part);
+                    if !oversized && pending.len() + text.len() > MAX_LINE {
+                        pending.clear();
+                        oversized = true;
+                        ring.push_line("[oversized stderr line omitted]".into())
+                            .await;
+                    }
+                    if !oversized {
+                        pending.push_str(&text);
+                    }
+                    if part.ends_with(b"\n") {
+                        if !oversized {
+                            ring.push_line(normalize_stderr_line(&pending)).await;
+                        }
+                        pending.clear();
+                        oversized = false;
+                    }
                 }
             }
             if !pending.is_empty() {
@@ -572,7 +607,11 @@ impl StderrRing {
     }
 
     pub async fn lines(&self) -> Vec<String> {
-        self.inner.lock().await.iter().cloned().collect()
+        let mut lines: Vec<_> = self.inner.lock().await.iter().cloned().collect();
+        if let Some(cause) = self.limit.get() {
+            lines.push(cause.message().to_owned());
+        }
+        lines
     }
 
     pub async fn joined(&self) -> String {
@@ -601,6 +640,18 @@ pub fn spawn_cli_agent_process(config: &CLIAgentProcessSpawnConfig) -> Result<CL
 pub fn spawn_prepared_cli_agent_process(
     prepared: &PreparedCLIAgentCommand,
 ) -> Result<CLIAgentProcess> {
+    spawn_owned(prepared, None)
+}
+pub fn spawn_cli_agent_process_for(
+    config: &CLIAgentProcessSpawnConfig,
+    owner: &pioneer_process::Owner,
+) -> Result<CLIAgentProcess> {
+    spawn_owned(&config.prepare()?, Some(owner))
+}
+fn spawn_owned(
+    prepared: &PreparedCLIAgentCommand,
+    owner: Option<&pioneer_process::Owner>,
+) -> Result<CLIAgentProcess> {
     let _startup_stage = pioneer_observability::turn_startup::current_stage(
         pioneer_observability::turn_startup::Stage::CliSpawn,
     );
@@ -618,23 +669,14 @@ pub fn spawn_prepared_cli_agent_process(
     }
     command.envs(prepared.env.expose_iter());
 
-    let mut wrapped = CommandWrap::from(command);
-    wrapped.wrap(KillOnDrop);
-    #[cfg(unix)]
-    if prepared.process_group {
-        wrapped.wrap(ProcessGroup::leader());
-    }
-    #[cfg(windows)]
-    if prepared.process_group {
-        wrapped.wrap(JobObject);
-    }
-
-    #[cfg(feature = "os")]
-    let result = pioneer_os_policy::spawn(|| wrapped.spawn());
-    #[cfg(not(feature = "os"))]
-    let result = wrapped.spawn();
-    let mut child =
-        result.with_context(|| format!("failed to spawn CLI process `{}`", prepared.executable))?;
+    let role = if owner.is_some() {
+        pioneer_process::Role::Provider
+    } else {
+        pioneer_process::Role::Service
+    };
+    let (mut child, lease) =
+        pioneer_process::spawn(command, prepared.process_group, role, owner)
+            .with_context(|| format!("failed to spawn CLI process {}", prepared.executable))?;
     let observation = pioneer_observability::resources::ChildRegistration::register(
         child.id(),
         pioneer_observability::resources::ChildRole::CliAgent,
@@ -658,6 +700,7 @@ pub fn spawn_prepared_cli_agent_process(
     });
 
     let process = CLIAgentProcess {
+        lease,
         observation,
         #[cfg(unix)]
         owned_process_group: prepared.process_group.then(|| child.id()).flatten(),
@@ -798,6 +841,24 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn os_contract_oversized_stderr_does_not_hide_later_diagnostics() {
+        let ring = StderrRing::new(2);
+        let mut bytes = vec![b'x'; 1024 * 1024];
+        bytes.extend_from_slice(b"\nnext\n");
+        ring.spawn_reader_tracked(std::io::Cursor::new(bytes))
+            .await
+            .unwrap();
+        let lines = ring.lines().await;
+        assert_eq!(lines.len(), 2);
+        if cfg!(feature = "os") {
+            assert_eq!(lines[0], "[oversized stderr line omitted]");
+        } else {
+            assert_eq!(lines[0].len(), 1024 * 1024);
+        }
+        assert_eq!(lines[1], "next");
+    }
 
     #[test]
     fn codex_app_server_prepare_never_passes_literal_tilde_home() {

@@ -57,7 +57,22 @@ struct ReservedChild {
 }
 
 pub(super) fn plugin_error(id: &RequestId, message: &str) -> JsonRpcErrorResponse {
-    JsonRpcErrorResponse::new(Some(id.clone()), INVALID_REQUEST_CODE, message)
+    let response = JsonRpcErrorResponse::new(Some(id.clone()), INVALID_REQUEST_CODE, message);
+    #[cfg(feature = "os")]
+    {
+        use pioneer_tools::storage::StorageIssue;
+        let issue = match message {
+            "apps.disk_capacity" => StorageIssue::DiskFull,
+            "apps.disk_quota" => StorageIssue::SharedQuota,
+            "apps.disk_capacity_unavailable" => StorageIssue::Unavailable,
+            _ => return response,
+        };
+        let mut response = response;
+        response.error.data = Some(json!({"code":message,"message":issue.message()}));
+        response
+    }
+    #[cfg(not(feature = "os"))]
+    response
 }
 fn validate_registry_package(
     id: &RequestId,
@@ -442,6 +457,10 @@ fn publish_package_cancellable(
             .any(|entry| matches!(entry, Entry::Denied)),
         "plugins.package_rejected"
     );
+    #[cfg(feature = "os")]
+    if let Some(space) = crate::message::package_delivery::storage::shared_space(root)? {
+        space.check(snapshot.payload_bytes()?)?;
+    }
     std::fs::create_dir(root)?;
     let result = (|| {
         for (key, entry) in snapshot.entries() {
@@ -943,10 +962,10 @@ impl MessageProcessor {
                         .await; // Best-effort cleanup cannot replace the committed result.
                     }
                     drop(_upload_guard);
-                    if kind == PackageKind::App
-                        && outcome
-                            .as_ref()
-                            .is_err_and(|error| error.error.message == "apps.disk_capacity")
+                    if (kind == PackageKind::App || cfg!(feature = "os"))
+                        && outcome.as_ref().is_err_and(|error| {
+                            AppStorage::disk_code(&error.error.message).is_some()
+                        })
                     {
                         self.abort_invalid_materialized_upload(&owner, &source, id)
                             .await;
@@ -1090,6 +1109,8 @@ impl MessageProcessor {
         }
         let source = source.map_err(|error| match error.error.message.as_str() {
             "package_delivery.busy" => plugin_error(id, "plugins.busy"),
+            #[cfg(feature = "os")]
+            "apps.disk_quota" => error,
             "apps.disk_capacity"
             | "apps.disk_capacity_unavailable"
             | "apps.storage_recovering"
@@ -1524,6 +1545,19 @@ impl MessageProcessor {
                 && let Some(code) =
                     super::apps::storage::AppStorage::capacity_error(&error.error.message)
             {
+                #[cfg(feature = "os")]
+                if plan.kind != PackageKind::App {
+                    // A plugin can have committed components. Keep them recoverable.
+                    if self
+                        .crud_store
+                        .finish_plugin_mutation(&plugin_id, 1, "interrupted", Some(code.into()))
+                        .await
+                        .is_ok()
+                    {
+                        self.publish_plugin_changed(&parent_guard.parent).await;
+                    }
+                    return Err(plugin_error(request_id, code));
+                }
                 // The new parent has never been active. Reuse durable removal
                 // to clean its native children and files, preserving this error.
                 self.purge_failed_app_install(context, request_id, parent_guard)
@@ -1568,15 +1602,20 @@ impl MessageProcessor {
                     .await;
                 return Err(plugin_error(request_id, code));
             }
+            let disk = AppStorage::disk_error(&reload_error).filter(|_| cfg!(feature = "os"));
             self.crud_store
                 .finish_plugin_mutation(
                     &plugin_id,
                     1,
                     "interrupted",
-                    Some("plugins.reload_unconfirmed".into()),
+                    Some(disk.unwrap_or("plugins.reload_unconfirmed").into()),
                 )
                 .await
-                .map_err(|_| error())?;
+                .map_err(|_| disk.map_or_else(error, |code| plugin_error(request_id, code)))?;
+            if let Some(code) = disk {
+                self.publish_plugin_changed(&parent_guard.parent).await;
+                return Err(plugin_error(request_id, code));
+            }
         } else {
             if let Some(trace) = reload_trace.as_mut() {
                 trace.finish(AppTraceOutcome::Confirmed);
@@ -1899,6 +1938,10 @@ impl MessageProcessor {
             .unwrap_or_else(|| {
                 if let Some(code) = storage_error {
                     let message = match code {
+                        #[cfg(feature = "os")]
+                        "apps.disk_quota" => {
+                            pioneer_tools::storage::StorageIssue::SharedQuota.message()
+                        }
                         "apps.disk_capacity" => {
                             "Insufficient disk space to continue the App operation"
                         }

@@ -63,6 +63,16 @@ class GatewayOsTests(unittest.TestCase):
                 self.assertIn("WorkingDirectory=/var/lib/pioneer-workdir", unit)
                 self.assertIn("Requires=pioneer-storage.service", unit)
                 self.assertIn("TemporaryFileSystem=/tmp:rw,nosuid,nodev,mode=1777,size=10%", unit)
+                self.assertIn("Delegate=cpu memory io pids", unit)
+                self.assertIn("DelegateSubgroup=gateway", unit)
+                self.assertIn("OOMPolicy=continue", unit)
+                for setting in ("StartLimitIntervalSec=0", "Restart=on-failure", "RestartSec=5s",
+                                "RestartSteps=5", "RestartMaxDelaySec=5min",
+                                "RuntimeDirectory=pioneer-gateway", "RuntimeDirectoryMode=0700",
+                                "RuntimeDirectoryPreserve=restart"):
+                    self.assertIn(setting, unit.splitlines())
+                self.assertIn("ReadOnlyPaths=/sys/fs/cgroup", unit)
+                self.assertIn("ReadWritePaths=/sys/fs/cgroup/system.slice/pioneer-gateway.service", unit)
                 self.assertIn("ExecStart=/usr/lib/pioneer/pioneer gateway-service", unit)
             for field in ("postgres", "kividb", "livekit", "prepared"):
                 setattr(args, field, root)

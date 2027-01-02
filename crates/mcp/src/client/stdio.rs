@@ -3,11 +3,7 @@ use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
-#[cfg(windows)]
-use process_wrap::tokio::JobObject;
-#[cfg(unix)]
-use process_wrap::tokio::ProcessGroup;
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use process_wrap::tokio::ChildWrapper;
 use rmcp::RoleClient;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use std::pin::Pin;
@@ -103,6 +99,7 @@ pub(crate) struct StdioChildOwner {
 }
 struct StdioChildState {
     child: Box<dyn ChildWrapper>,
+    lease: pioneer_process::Lease,
     stderr_reader: Option<tokio::task::JoinHandle<()>>,
     process_stopped: bool,
     process_error: Option<String>,
@@ -110,7 +107,11 @@ struct StdioChildState {
     reader_error: Option<String>,
 }
 impl StdioChildOwner {
-    fn new(mut child: Box<dyn ChildWrapper>, tail: &StderrTail) -> Arc<Self> {
+    fn new(
+        mut child: Box<dyn ChildWrapper>,
+        lease: pioneer_process::Lease,
+        tail: &StderrTail,
+    ) -> Arc<Self> {
         let observation = pioneer_observability::resources::ChildRegistration::register(
             child.id(),
             pioneer_observability::resources::ChildRole::Mcp,
@@ -128,6 +129,7 @@ impl StdioChildOwner {
                 process_stopped: false,
                 process_error: None,
                 observation,
+                lease,
                 reader_error: None,
             })),
             stop: Mutex::new(None),
@@ -206,6 +208,11 @@ impl StdioChildOwner {
                 }
             };
             state.observation.exited(status.success());
+            if !status.success()
+                && let Some(cause) = state.lease.limit()
+            {
+                tracing::warn!("{}", cause.message());
+            }
             state.process_stopped = true;
         }
         if let Some(reader) = state.stderr_reader.as_mut() {
@@ -256,19 +263,9 @@ pub(crate) fn build_stdio_transport(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut command = CommandWrap::from(command);
-    command.wrap(KillOnDrop);
-    #[cfg(unix)]
-    command.wrap(ProcessGroup::leader());
-    #[cfg(windows)]
-    command.wrap(JobObject);
-
-    #[cfg(feature = "os")]
-    let child = pioneer_os_policy::spawn(|| command.spawn())?;
-    #[cfg(not(feature = "os"))]
-    let child = command.spawn()?;
+    let (child, lease) = pioneer_process::spawn(command, true, pioneer_process::Role::Mcp, None)?;
     // Keep the wrapper and stderr reader together while taking the configured pipes.
-    let owner = StdioChildOwner::new(child, &stderr_tail);
+    let owner = StdioChildOwner::new(child, lease, &stderr_tail);
     let pipes = {
         let mut state = owner
             .state

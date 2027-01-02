@@ -2,6 +2,7 @@
 //! infers identity from equal text and never reconciles or executes tools.
 use anyhow::{Result, ensure};
 use pioneer_compaction::{HistoryUnit, SourceRef, SourceRole};
+use pioneer_provider::continuation::{Retention, message_retention};
 use pioneer_provider::{ChatMessage, Role};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,6 +98,28 @@ impl NativeHistoryLayout {
         thread: &str,
         messages: &[ChatMessage],
         message_tokens: &[u64],
+    ) -> Result<Self> {
+        Self::build(workspace, thread, messages, message_tokens, None)
+    }
+
+    /// Only the executing turn can summarize its own completed rounds.
+    /// Snapshots for other consumers keep the active continuation intact.
+    pub fn for_working_context(
+        workspace: &str,
+        thread: &str,
+        turn: &str,
+        messages: &[ChatMessage],
+        message_tokens: &[u64],
+    ) -> Result<Self> {
+        Self::build(workspace, thread, messages, message_tokens, Some(turn))
+    }
+
+    fn build(
+        workspace: &str,
+        thread: &str,
+        messages: &[ChatMessage],
+        message_tokens: &[u64],
+        execution_turn: Option<&str>,
     ) -> Result<Self> {
         ensure!(
             messages.len() == message_tokens.len(),
@@ -208,11 +231,7 @@ impl NativeHistoryLayout {
             }
             unit.complete &= calls == outcomes;
         }
-        // A completed call/result pair is not necessarily the end of the
-        // assistant turn. The selected native continuation profile may still need
-        // state from earlier rounds of that same turn. Mark those units pending
-        // until a final assistant response is present; Emergency respects this
-        // correctness boundary as it already respects incomplete tool pairs.
+        // Pair completion and provider continuation are independent constraints.
         let active_turns = messages
             .iter()
             .filter_map(|message| {
@@ -222,43 +241,60 @@ impl NativeHistoryLayout {
                     .flatten()
             })
             .collect::<BTreeSet<_>>();
-        let mut native_turns = BTreeSet::new();
+        let mut latest_native = BTreeMap::new();
         let mut last_assistant = BTreeMap::new();
-        for message in messages {
-            let Some(origin) = message.provenance.as_ref() else {
+        let mut compactable_turn = execution_turn.map(|turn| (thread.to_owned(), turn.to_owned()));
+        for (index, message) in messages.iter().enumerate() {
+            if message.role != Role::Assistant {
+                continue;
+            }
+            let Some(key) = message.provenance.as_ref().and_then(execution_turn_key) else {
                 continue;
             };
-            let Some(key) = execution_turn_key(origin) else {
+            if !active_turns.contains(&key) {
                 continue;
-            };
-            if message.role == Role::Assistant {
-                last_assistant.insert(
-                    key.clone(),
-                    message
-                        .tool_calls
-                        .as_ref()
-                        .is_some_and(|calls| !calls.is_empty()),
-                );
-                if message.provider_replay_state.as_ref().is_some_and(|state| {
-                    pioneer_provider::continuation::retention(state)
-                        != pioneer_provider::continuation::Retention::Ordinary
-                }) {
-                    native_turns.insert(key);
-                }
+            }
+            last_assistant.insert(key.clone(), index);
+            let retention = message_retention(message);
+            if retention.preserves_prefix() && compactable_turn.as_ref() == Some(&key) {
+                // Even one prefix-bound or unknown item protects the entire turn.
+                compactable_turn = None;
+            }
+            if retention != Retention::Ordinary {
+                latest_native.insert(key, index);
             }
         }
+        last_assistant.retain(|key, index| {
+            latest_native.contains_key(key)
+                && messages[*index]
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+        });
+        let key_at = |i: usize| messages[i].provenance.as_ref().and_then(execution_turn_key);
         for (unit, indexes) in result.units.iter_mut().zip(&result.message_indexes) {
-            if indexes.iter().any(|index| {
-                messages[*index].provenance.as_ref().is_some_and(|origin| {
-                    execution_turn_key(origin).is_some_and(|key| {
-                        active_turns.contains(&key)
-                            && native_turns.contains(&key)
-                            && last_assistant.get(&key) == Some(&true)
-                    })
-                })
-            }) {
-                unit.complete = false;
+            // Never promote an unresolved source or a round missing any result.
+            if !unit.complete {
+                continue;
             }
+            let Some((key, &last)) = indexes
+                .iter()
+                .find_map(|&i| last_assistant.get_key_value(&key_at(i)?))
+            else {
+                continue;
+            };
+            // Earlier whole rounds enter the same plan as previous turns. Keep
+            // the latest native state even when the newest call is ordinary.
+            unit.complete = compactable_turn.as_ref() == Some(key)
+                && unit.role == SourceRole::Own
+                && !unit.protected_input
+                && !indexes.contains(&latest_native[key])
+                && indexes.iter().any(|&i| messages[i].role == Role::Tool)
+                && indexes.iter().all(|&i| {
+                    i < last
+                        && matches!(messages[i].role, Role::Assistant | Role::Tool)
+                        && key_at(i).as_ref() == Some(key)
+                });
         }
         let mut seen = BTreeSet::new();
         for unit in &result.units {
@@ -276,6 +312,9 @@ impl NativeHistoryLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pioneer_compaction::{
+        CompactionMode, CompactionPlan, CoverageDomain, ModelBudget, plan_compaction,
+    };
     use pioneer_provider::{MessageProvenance, MessageSourceRef, ProviderToolCall};
     fn origin(message: &mut ChatMessage, unit: &str, source: &str, protected: bool) {
         message.provenance = Some(MessageProvenance {
@@ -347,13 +386,18 @@ mod tests {
     }
     #[test]
     fn retention_uses_actual_state_with_hot_and_cold_scopes_in_both_planner_modes() {
-        use pioneer_compaction::{CompactionMode, CoverageDomain, ModelBudget, plan_compaction};
         use pioneer_provider::ProviderReplayState;
         for (provider, model, payload, required) in [
             (
                 "openai",
                 "gpt-6.1-sol",
                 serde_json::json!({"schema_version":1,"wire_api":"responses","authority_scope":"synthetic","output":[{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"SYNTHETIC_CIPHERTEXT"}]}),
+                true,
+            ),
+            (
+                "gemini",
+                "gemini-3-flash",
+                serde_json::json!({"schema_version":2,"parts":[{"functionCall":{"name":"read","args":{}},"thoughtSignature":"signed"}]}),
                 true,
             ),
             (
@@ -568,6 +612,16 @@ mod tests {
                     );
                     assert_eq!(plan.is_err(), required, "{provider}/{hot}/{mode:?}");
                 }
+                if required {
+                    let plan = pressured_plan(&messages, &[100, 30_000, 100, 100, 100]);
+                    if message_retention(&messages[1]).preserves_prefix() {
+                        assert!(plan.is_err(), "{provider}/{model}/{hot}");
+                    } else {
+                        let (_, plan) = plan.unwrap();
+                        assert_eq!(plan.compact, [1], "{provider}/{model}/{hot}");
+                        assert_eq!(plan.retain, [0, 2]);
+                    }
+                }
                 let mut final_message = ChatMessage::assistant("final");
                 origin(&mut final_message, "final", "final", false);
                 final_message.provenance.as_mut().unwrap().sources[0].scope = "context:turn".into();
@@ -598,6 +652,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn pressured_plan(
+        messages: &[ChatMessage],
+        tokens: &[u64],
+    ) -> Result<(NativeHistoryLayout, CompactionPlan)> {
+        let layout =
+            NativeHistoryLayout::for_working_context("ws", "thread", "turn", messages, tokens)?;
+        let plan = plan_compaction(
+            &layout.units,
+            &ModelBudget::new(Some(32_768), None, None),
+            256,
+            0,
+            512,
+            CompactionMode::Normal,
+            CoverageDomain::WorkingContext,
+            false,
+            "fixture",
+        )
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok((layout, plan))
+    }
+
+    #[test]
+    fn one_plan_includes_previous_history_and_completed_active_rounds() {
+        let mut input = ChatMessage::user("current");
+        origin(&mut input, "input", "input", true);
+        let mut messages = vec![input];
+        for id in ["first", "recent", "latest"] {
+            let mut call = ChatMessage::assistant_tool_calls_with_provider_state(
+                None::<String>,
+                None::<String>,
+                vec![ProviderToolCall {
+                    id: id.into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }],
+                Some(pioneer_provider::ProviderReplayState::for_model(
+                    "openai",
+                    "fixture",
+                    serde_json::json!({
+                        "schema_version":1,"wire_api":"responses","authority_scope":"fixture",
+                        "output":[{"type":"function_call","call_id":id,"name":"read","arguments":"{}"}]
+                    }),
+                )),
+            );
+            origin(&mut call, id, id, false);
+            let mut result = ChatMessage::tool_result(id, "read", "output");
+            origin(&mut result, id, &format!("result-{id}"), false);
+            messages.extend([call, result]);
+        }
+        // Previous history alone would free enough space. The normal tail
+        // still keeps the recent round and the native continuation stays pinned.
+        let mut old = ChatMessage::user("previous");
+        origin(&mut old, "old", "old", false);
+        old.provenance.as_mut().unwrap().sources[0].scope = "input:previous".into();
+        old.provenance.as_mut().unwrap().inherited = true;
+        messages.insert(0, old);
+        let (layout, plan) =
+            pressured_plan(&messages, &[30_000, 100, 100, 4_000, 100, 21_000, 100, 100]).unwrap();
+        assert_eq!(plan.compact, [0, 2]);
+        assert_eq!(plan.retain, [1, 3, 4]);
+        assert_eq!(plan.coverage_domain, CoverageDomain::WorkingContext);
+        assert_eq!(layout.message_indexes[2], [2, 3]);
+        assert!(layout.units[3].complete);
+        assert!(!layout.units[4].complete);
+        messages.remove(0);
+        messages.drain(3..5);
+
+        let (_, plan) = pressured_plan(&messages, &[100, 100, 30_000, 100, 100]).unwrap();
+        assert_eq!(plan.compact, [1]);
+        assert_eq!(plan.retain, [0, 2]);
+        assert!(pressured_plan(&messages, &[100, 100, 100, 100, 30_000]).is_err());
+
+        // A later round can omit native state or introduce a stronger constraint.
+        let mut mixed = messages.clone();
+        mixed[3].provider_replay_state = None;
+        assert!(pressured_plan(&mixed, &[100, 100, 30_000, 100, 100]).is_err());
+        mixed[3].provider_replay_state = Some(pioneer_provider::ProviderReplayState::for_model(
+            "bedrock",
+            "fixture",
+            serde_json::json!({"blocks":[{"redactedContent":"opaque"}]}),
+        ));
+        assert!(pressured_plan(&mixed, &[100, 100, 30_000, 100, 100]).is_err());
+
+        messages[2].provenance.as_mut().unwrap().sources[0]
+            .version
+            .clear();
+        assert!(pressured_plan(&messages, &[100, 100, 30_000, 100, 100]).is_err());
+        messages.remove(2);
+        assert!(pressured_plan(&messages, &[100, 30_000, 100, 100]).is_err());
     }
 
     #[test]

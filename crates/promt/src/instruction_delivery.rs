@@ -305,6 +305,10 @@ fn native_instruction_policy(section: &PromptSection) -> InstructionPolicy {
 
 fn cli_instruction_policy(id: &PromptSectionId) -> InstructionPolicy {
     match id {
+        #[cfg(feature = "os")]
+        PromptSectionId::PioneerOs => {
+            provider_instructions(InstructionScope::Thread, InstructionTrust::Pioneer)
+        }
         PromptSectionId::IdentityBase
         | PromptSectionId::AssistantSafety
         | PromptSectionId::ArtifactOutputContract
