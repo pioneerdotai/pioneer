@@ -62,6 +62,23 @@ pub(in crate::message) async fn bind_phone(db: &CrudStore, target: &str) {
     );
 }
 
+// Drive the durable deadline without sleeping. An early wake must neither
+// issue a lease nor move the deadline, even across worker passes.
+pub(super) async fn initial_deadline(db: &CrudStore) -> i64 {
+    let origin = Some(ORIGIN);
+    let due = db
+        .push_deadline(origin)
+        .await
+        .unwrap()
+        .expect("queued push");
+    // A session expiry or cleanup deadline is not a pending notification.
+    assert!(due <= now_timestamp_secs() + 6);
+    db.push_page(origin, due - 1).await.unwrap();
+    assert!(db.push_claim(due - 1, false).await.unwrap().is_none());
+    assert_eq!(db.push_deadline(origin).await.unwrap(), Some(due));
+    due
+}
+
 // Each test binds before publication. Two passes expose duplicate events even
 // when they occupy different pages. No HTTP, live phone or provider is needed.
 async fn claim(processor: &MessageProcessor, principal: &str, kind: &str) -> String {
@@ -81,7 +98,13 @@ async fn claim_for_thread(
     kind: &str,
     thread: &str,
 ) -> pioneer_crud::push::Claim {
-    let n = now_timestamp_secs() + 1;
+    let n = initial_deadline(db).await;
+    if matches!(
+        kind,
+        "approval.requested" | "input.requested" | "task.review_requested"
+    ) {
+        assert!(n <= now_timestamp_secs(), "{kind} must be immediate");
+    }
     db.push_page(Some(ORIGIN), n).await.unwrap();
     let job = db
         .push_claim(n, false)
@@ -150,7 +173,8 @@ async fn claim_for_thread(
 }
 
 pub(in crate::message) async fn assert_no_launch_push(db: &CrudStore) {
-    let n = now_timestamp_secs() + 1;
+    // Look past even the longest grace period, including second rounding.
+    let n = now_timestamp_secs() + 6;
     db.push_page(Some(ORIGIN), n).await.unwrap();
     assert!(db.push_claim(n, false).await.unwrap().is_none());
 }
@@ -366,6 +390,80 @@ async fn push_notification_turn_replay_and_obsolete_status() {
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn push_answer_viewed_before_deadline_never_reaches_phone() {
+    let f = historical_task_fixture(TaskDeliveryMode::UserNotification).await;
+    let db = &f.processor.crud_store;
+    let a = bind_owner(db, &f.run.task_id).await;
+    let conn = db.database_connection();
+    let item_id = pioneer_protocol::task_delivery_result_item_id(TURN);
+    db.materialize_item_completed(
+        pioneer_protocol::ItemCompletedNotification {
+            workspace_id: a.workspace_id.clone(),
+            thread_id: a.root_thread_id.clone(),
+            turn_id: TURN.into(),
+            item: pioneer_protocol::TurnItem::AgentMessage {
+                id: item_id.clone(),
+                text: "Already visible on desktop".into(),
+                phase: pioneer_protocol::AgentMessagePhase::FinalAnswer,
+                markdown: None,
+                markdown_version: None,
+            },
+        },
+        now_timestamp_secs(),
+    )
+    .await
+    .unwrap();
+    let mut row = turn::Entity::find_by_id(TURN.to_owned())
+        .one(&conn)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    row.send_mode = Set(Some("agent".into()));
+    row.status = Set("completed".into());
+    let published = now_timestamp_secs();
+    row.update(&conn).await.unwrap();
+    let worker = db.with_maintenance_access();
+    let due = initial_deadline(&worker).await;
+    assert!((published + 3..=now_timestamp_secs() + 4).contains(&due));
+
+    // The read belongs to the principal, not to the phone's session.
+    let block = pioneer_entity::thread_timeline_block::Entity::find_by_id(
+        pioneer_crud::assistant_block_id(TURN, &item_id),
+    )
+    .one(&conn)
+    .await
+    .unwrap()
+    .unwrap();
+    db.mark_thread_read(pioneer_crud::MarkThreadReadRequest {
+        workspace_id: a.workspace_id,
+        thread_id: a.root_thread_id,
+        principal_id: pioneer_protocol::PrincipalId::new(a.initiating_principal_id).unwrap(),
+        through_turn_id: TURN.into(),
+        through_block: Some(pioneer_protocol::ThreadReadPosition {
+            block_id: block.block_id,
+            sort_key: block.sort_key,
+        }),
+        read_at_unix: now_timestamp_secs(),
+    })
+    .await
+    .unwrap();
+
+    worker.push_page(Some(ORIGIN), due).await.unwrap();
+    let job = worker.push_claim(due, false).await.unwrap().unwrap();
+    assert!(
+        f.processor
+            .prepare_push_for_test(&job, ORIGIN)
+            .await
+            .is_none()
+    );
+    obsolete(&worker, &job.claim).await;
+    // A push that never left Gateway needs neither a retry nor a dismiss.
+    worker.push_page(Some(ORIGIN), due + 5).await.unwrap();
+    assert!(worker.push_claim(due + 5, false).await.unwrap().is_none());
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn push_notification_mention_is_personal_and_disappears_on_edit() {
     let f = historical_task_fixture(TaskDeliveryMode::UserNotification).await;
     let db = &f.processor.crud_store;
@@ -380,15 +478,7 @@ async fn push_notification_mention_is_personal_and_disappears_on_edit() {
     let mention = json!({"nickname":"alice","principal_id":a.initiating_principal_id});
     row.mentions_json = Set(json!([mention]).to_string());
     let mut row = row.update(&conn).await.unwrap().into_active_model();
-    db.push_page(Some(ORIGIN), now_timestamp_secs() + 1)
-        .await
-        .unwrap();
-    assert!(
-        db.push_claim(now_timestamp_secs() + 1, false)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_no_launch_push(db).await;
     row.initiated_by_actor_id = Set(Some("P00000000000000000402".into()));
     // The previous value may be a JSON object. It neither emits a mention
     // nor counts as a previous mention once the list is repaired.

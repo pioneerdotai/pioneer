@@ -83,6 +83,55 @@ async fn push_dismiss_upgrade_rollback_and_reapply() -> Result<()> {
 }
 
 #[tokio::test]
+async fn push_grace_period_upgrade_rollback_and_reapply() -> Result<()> {
+    with_empty_database(async |database| {
+        let db = database.connection();
+        let preceding = Migrator::migrations()
+            .iter()
+            .position(|m| m.name() == "m20270102_000034_push_grace_period")
+            .context("push grace period migration")?;
+        Migrator::up(db, Some(u32::try_from(preceding)?)).await?;
+        // Use a fixed initial deadline to distinguish an untouched row from
+        // one scheduled against the database clock. No wall-clock sleeps.
+        let insert = "INSERT INTO push_event(event_id, principal_id, workspace_id, binding_snapshot, source_info, next_at)
+            VALUES ($1, 'p', 'ws', 'snapshot', jsonb_build_object('type', $2::text), 1)
+            RETURNING next_at AS value";
+        let old = scalar::<i64>(db, insert, ["old".into(), "turn.completed".into()]).await?;
+        assert_eq!(old, 1);
+        Migrator::up(db, Some(1)).await?;
+        for (kind, seconds) in [
+            ("turn.completed", 3),
+            ("message.mentioned", 3),
+            ("workflow.completed", 5),
+            ("turn.failed", 1),
+            ("workflow.failed", 1),
+            ("approval.requested", 0),
+            ("input.requested", 0),
+            ("task.review_requested", 0),
+        ] {
+            let clock = "SELECT ceil(extract(epoch FROM clock_timestamp()))::bigint AS value";
+            let before = scalar::<i64>(db, clock, []).await?;
+            let due = scalar::<i64>(db, insert, [kind.into(), kind.into()]).await?;
+            if seconds == 0 {
+                assert_eq!(due, 1, "{kind}");
+            } else {
+                let after = scalar::<i64>(db, clock, []).await?;
+                assert!((before + seconds..=after + seconds).contains(&due), "{kind}");
+            }
+        }
+        Migrator::down(db, Some(1)).await?;
+        let reverted = scalar::<i64>(db, insert, ["down".into(), "turn.completed".into()]).await?;
+        assert_eq!(reverted, 1);
+        Migrator::up(db, None).await?;
+        let reapplied = scalar::<i64>(db, insert, ["up".into(), "turn.completed".into()]).await?;
+        assert!(reapplied > 1);
+        assert_eq!(scalar::<i64>(db, "SELECT next_at AS value FROM push_event WHERE event_id='old'", []).await?, old);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn push_source_guards_upgrade_and_rollback_preserve_opaque_workflow_records() -> Result<()> {
     with_empty_database(async |database| {
         let db = database.connection();
