@@ -958,9 +958,21 @@ pub async fn upsert_turn_work_item_projection<C: ConnectionTrait>(
             turn_work_item_projection::Column::Status,
             turn_work_item_projection::Column::StartedAt,
             turn_work_item_projection::Column::CompletedAt,
-            turn_work_item_projection::Column::MetadataJson,
             turn_work_item_projection::Column::UpdatedAt,
         ])
+        // Retry/recovery events advance the projection without carrying a body.
+        // Preserve only the header, not stale classification/audit metadata.
+        .value(
+            turn_work_item_projection::Column::MetadataJson,
+            Expr::cust(
+                "CASE WHEN excluded.item_type = turn_work_item_projection.item_type
+                        AND excluded.metadata_json -> 'workHeader' IS NULL
+                        AND turn_work_item_projection.metadata_json -> 'workHeader' IS NOT NULL
+                 THEN jsonb_set(excluded.metadata_json::jsonb, '{workHeader}',
+                                turn_work_item_projection.metadata_json::jsonb -> 'workHeader')
+                 ELSE excluded.metadata_json::jsonb END",
+            ),
+        )
         .to_owned(),
     )
     .exec(db)
@@ -968,6 +980,81 @@ pub async fn upsert_turn_work_item_projection<C: ConnectionTrait>(
     .context("failed to upsert turn work item projection")?;
 
     Ok(())
+}
+
+/// Repair only legacy headers on the maintenance pool, never on a timeline read.
+/// Keyset pagination also advances past missing or unreadable canonical items.
+pub async fn backfill_work_headers_page(
+    db: &pioneer_postgres_pools::PostgresDatabase,
+    after: Option<&str>,
+) -> Result<Option<String>> {
+    use turn_work_item_projection::{Column as P, Entity as Projection};
+
+    const PAGE: u64 = 16;
+    const NEEDS_HEADER: &str = "(metadata_json ->> 'workHeader' IS NULL
+          OR (item_type = 'file_change' AND metadata_json #>> '{workHeader,changedFileCount}' IS NULL)
+          OR (item_type <> 'system_event' AND COALESCE(metadata_json #>> '{workHeader,toolName}', '') = '')
+          OR (item_type = 'command_execution' AND metadata_json #>> '{workHeader,command,0}' IS NULL))";
+    let mut query = Projection::find()
+        .filter(P::ItemType.is_in([
+            "command_execution",
+            "dynamic_tool_call",
+            "file_change",
+            "web_search",
+            "web_fetch",
+            "download",
+            "system_event",
+        ]))
+        .filter(Expr::cust(NEEDS_HEADER));
+    if let Some(after) = after {
+        query = query.filter(P::WorkItemId.gt(after));
+    }
+    let rows = query
+        .order_by_asc(P::WorkItemId)
+        .limit(PAGE)
+        .all(db)
+        .await?;
+    let next = rows.last().map(|row| row.work_item_id.clone());
+    for row in rows {
+        // Decode one payload at a time, outside the writer transaction. The
+        // canonical reader handles both inline and compressed payloads.
+        let mut items = match crate::turn_reads::list_turn_items_by_ids(
+            db,
+            &row.turn_id,
+            std::slice::from_ref(&row.item_id),
+        )
+        .await
+        {
+            Ok(items) => items,
+            Err(error) => {
+                tracing::warn!(work_item_id = %row.work_item_id, %error, "could not read work header source");
+                continue;
+            }
+        };
+        let Some(item) = items.pop().filter(|item| item.item_type == row.item_type) else {
+            continue;
+        };
+        let Some(payload) = item.payload else {
+            continue;
+        };
+        let header = pioneer_protocol::TurnItem::work_header_fields(&payload);
+        if !row.metadata_json.is_object() || row.metadata_json["workHeader"] == header {
+            continue;
+        }
+        let mut metadata = row.metadata_json;
+        metadata["workHeader"] = header;
+        // A concurrent projection wins. Repair is not a new source revision.
+        Projection::update_many()
+            .filter(P::WorkItemId.eq(row.work_item_id))
+            .filter(P::ItemType.eq(row.item_type))
+            .filter(P::SourceSequence.eq(row.source_sequence))
+            .filter(P::UpdatedAt.eq(row.updated_at))
+            .filter(Expr::cust(NEEDS_HEADER))
+            .col_expr(P::MetadataJson, Expr::val(metadata))
+            .exec(db)
+            .await?;
+    }
+    Ok(next)
 }
 
 pub async fn delete_turn_work_items_for_turn<C: ConnectionTrait>(

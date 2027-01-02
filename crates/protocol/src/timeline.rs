@@ -417,13 +417,23 @@ impl TurnItemType {
 }
 
 impl TurnItem {
+    fn work_files(header: &mut JsonValue, count: usize, first: Option<&str>) {
+        header["changedFileCount"] = serde_json::json!(count);
+        if let Some(path) = first {
+            header["changedFiles"] =
+                serde_json::json!([path.chars().take(240).collect::<String>()]);
+        }
+    }
+
     fn work_command<'a>(parts: impl Iterator<Item = &'a str>, arguments: &JsonValue) -> JsonValue {
         // Some providers supply the command only as a tool argument.
         let mut parts = parts.filter(|v| !v.trim().is_empty()).peekable();
-        let fallback = arguments
-            .get("cmd")
-            .and_then(JsonValue::as_str)
-            .filter(|cmd| !cmd.trim().is_empty());
+        let fallback = ["cmd", "command"].into_iter().find_map(|key| {
+            arguments
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .filter(|cmd| !cmd.trim().is_empty())
+        });
         let mut budget = 240;
         let mut bounded = |part: &str| {
             let value: String = part.chars().take(budget).collect();
@@ -474,11 +484,17 @@ impl TurnItem {
                 &payload["arguments"],
             );
         }
-        if let Some(file) = payload
-            .pointer("/changedFiles/0")
-            .and_then(JsonValue::as_str)
-        {
-            header["changedFiles"] = json!([file.chars().take(240).collect::<String>()]);
+        if payload["type"] == "fileChange" {
+            let files = payload["changedFiles"].as_array();
+            let count = payload["changedFileCount"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or_else(|| files.map_or(0, Vec::len));
+            Self::work_files(
+                &mut header,
+                count,
+                files.and_then(|v| v.first()).and_then(JsonValue::as_str),
+            );
         }
         for key in ["status", "nativeMethod"] {
             if let Some(value) = payload["details"].get(key).and_then(JsonValue::as_str) {
@@ -528,7 +544,18 @@ impl TurnItem {
             _ => return Err(serde::de::Error::custom("inline row cannot be collapsed")),
         };
         value["type"] = json!(tag);
-        let name = value["toolName"].as_str().unwrap_or(tag).to_owned();
+        let name = value["toolName"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(match kind {
+                TurnItemType::CommandExecution => "exec_command",
+                TurnItemType::FileChange => "apply_patch",
+                TurnItemType::WebSearch => "web_search",
+                TurnItemType::WebFetch => "web_fetch",
+                TurnItemType::DynamicToolCall => "Tool",
+                _ => tag,
+            })
+            .to_owned();
         value["outputPolicy"] = json!(crate::ToolOutputPolicySnapshot::for_tool_name(&name));
         value["toolName"] = json!(name);
         value["arguments"] = json!({});
@@ -575,15 +602,14 @@ impl TurnItem {
             }
             Self::FileChange {
                 changed_files,
+                changed_file_count,
                 exit_code,
                 ..
             } => {
-                v["changedFiles"] = json!(
-                    changed_files
-                        .iter()
-                        .take(1)
-                        .map(|s| short(s))
-                        .collect::<Vec<_>>()
+                Self::work_files(
+                    &mut v,
+                    changed_file_count.unwrap_or(changed_files.len()),
+                    changed_files.first().map(String::as_str),
                 );
                 v["exitCode"] = json!(exit_code);
             }

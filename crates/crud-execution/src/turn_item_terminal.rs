@@ -357,6 +357,7 @@ mod tests {
             },
             recovery: None,
             changed_files: Vec::new(),
+            changed_file_count: None,
             exit_code: None,
             stdout: None,
             stderr: None,

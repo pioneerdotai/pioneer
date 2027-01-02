@@ -412,6 +412,14 @@ impl CrudStore {
         find_turn_work_item_projection(&self.connection, work_item_id).await
     }
 
+    pub async fn backfill_work_headers_page(&self, after: Option<&str>) -> Result<Option<String>> {
+        pioneer_crud_conversations::thread_timeline_projection::backfill_work_headers_page(
+            &self.connection,
+            after,
+        )
+        .await
+    }
+
     pub async fn list_turn_work_item_projections_by_ids(
         &self,
         turn_id: &str,

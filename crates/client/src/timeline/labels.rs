@@ -295,9 +295,12 @@ pub fn command_execution_display_command(
 }
 
 fn command_parts_from_arguments(arguments: &JsonValue) -> Vec<String> {
-    if let Some(cmd) = arguments.get("cmd").and_then(JsonValue::as_str)
-        && !cmd.trim().is_empty()
-    {
+    if let Some(cmd) = ["cmd", "command"].into_iter().find_map(|key| {
+        arguments
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .filter(|cmd| !cmd.trim().is_empty())
+    }) {
         return vec![cmd.to_owned()];
     }
 

@@ -63,7 +63,13 @@ impl RowPresentation {
                 command,
                 tool_name,
                 ..
-            } => command_execution_display_command(command, arguments)
+            } => item_view
+                .opaque_meta
+                .as_ref()
+                .and_then(|meta| meta.get("workCommandTitle")?.as_str())
+                .map(str::to_owned)
+                .or_else(|| command_execution_display_command(command, arguments))
+                .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| tool_name.clone()),
             _ => t!("timeline.command.running").to_string(),
         };
