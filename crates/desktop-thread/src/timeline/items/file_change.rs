@@ -36,17 +36,22 @@ impl RowPresentation {
         expanded: bool,
         cx: &mut App,
     ) -> AnyElement {
-        let (tool_name, changed_files, exit_code) = match item {
+        let (tool_name, changed_files, file_count, exit_code) = match item {
             TurnItem::FileChange {
                 tool_name,
                 changed_files,
+                changed_file_count,
                 exit_code,
                 ..
-            } => (tool_name.as_str(), changed_files.as_slice(), *exit_code),
-            _ => ("apply_patch", &[][..], None),
+            } => (
+                tool_name.as_str(),
+                changed_files.as_slice(),
+                changed_file_count.unwrap_or(changed_files.len()),
+                *exit_code,
+            ),
+            _ => ("apply_patch", &[][..], 0, None),
         };
 
-        let file_count = changed_files.len();
         let headline = if file_count == 0 {
             tool_name.to_owned()
         } else {

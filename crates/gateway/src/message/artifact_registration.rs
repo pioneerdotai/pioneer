@@ -316,6 +316,7 @@ mod tests {
             storage: Default::default(),
             recovery: None,
             changed_files: vec!["created.txt".to_owned(), "updated.txt".to_owned()],
+            changed_file_count: None,
             exit_code: Some(0),
             stdout: None,
             stderr: None,

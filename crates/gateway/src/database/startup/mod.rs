@@ -399,6 +399,20 @@ pub(crate) async fn run(
         .await
 }
 
+async fn backfill_work_headers(store: &CrudStore) {
+    let mut cursor = None;
+    while maintenance_checkpoint().await.is_ok() {
+        match store.backfill_work_headers_page(cursor.as_deref()).await {
+            Ok(Some(next)) => cursor = Some(next),
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(%error, "work header repair deferred until next startup");
+                break;
+            }
+        }
+    }
+}
+
 async fn run_inner(
     crud_store: Arc<CrudStore>,
     thread_episodic_indexing_enabled: bool,
@@ -429,8 +443,8 @@ async fn run_inner(
     let refill_stage =
         trace.stage(pioneer_observability::GatewayOperationStage::DatabaseThreadEpisodicRefill);
     let refill_cancellation = maintenance_cancellation();
-    run_thread_episodic_refill(
-        crud_store,
+    let refill = run_thread_episodic_refill(
+        crud_store.clone(),
         thread_episodic_indexing_enabled,
         executor_config,
         thread_episodic_lock_root,
@@ -442,8 +456,8 @@ async fn run_inner(
         refill_supervisor,
         RefillOwner::Startup,
         refill_cancellation.clone(),
-    )
-    .await;
+    );
+    tokio::join!(refill, backfill_work_headers(&crud_store));
     if refill_cancellation.is_cancelled() {
         refill_stage.cancel();
         trace.finish_cancelled();

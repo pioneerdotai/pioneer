@@ -48992,6 +48992,7 @@ fn apply_patch_completed_notification(
             },
             recovery: None,
             changed_files: vec![path],
+            changed_file_count: None,
             exit_code: None,
             stdout: None,
             stderr: None,
