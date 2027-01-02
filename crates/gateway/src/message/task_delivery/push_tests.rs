@@ -410,6 +410,8 @@ async fn push_notification_mention_is_personal_and_disappears_on_edit() {
 
 #[pioneer_postgres_test::postgres_test]
 async fn push_read_receipt_dismisses_only_the_bound_phones_mention() {
+    use crate::message::tests::{semantic_block_sort_key, synthetic_user_timeline_block};
+
     let f = historical_task_fixture(TaskDeliveryMode::UserNotification).await;
     let db = &f.processor.crud_store;
     let a = bind_owner(db, &f.run.task_id).await;
@@ -429,7 +431,20 @@ async fn push_read_receipt_dismisses_only_the_bound_phones_mention() {
     row.initiated_by_actor_id = Set(Some("P00000000000000000402".into()));
     row.mentions_json =
         Set(json!([{"nickname":"alice","principal_id":a.initiating_principal_id}]).to_string());
-    row.update(&conn).await.unwrap();
+    let row = row.update(&conn).await.unwrap();
+    // The historical fixture starts the parent turn with empty input, so it
+    // has no user message for the read cursor to target.
+    let sort_key = semantic_block_sort_key(row.created_at.timestamp_millis(), TURN, 0, "user");
+    synthetic_user_timeline_block(
+        &a.workspace_id,
+        &a.root_thread_id,
+        TURN,
+        sort_key.clone(),
+        row.created_at,
+    )
+    .insert(&conn)
+    .await
+    .unwrap();
     let job = claim_for_thread(
         db,
         &a.initiating_principal_id,
@@ -468,7 +483,8 @@ async fn push_read_receipt_dismisses_only_the_bound_phones_mention() {
         through_block: None,
         read_at_unix: now_timestamp_secs(),
     };
-    db.mark_thread_read(read.clone()).await.unwrap();
+    let receipt = db.mark_thread_read(read.clone()).await.unwrap();
+    assert_eq!(receipt.cursor.sort_key, sort_key);
     assert!(
         db.reconcile_push(who("wrong-session"), ORIGIN, "phone", &ids)
             .await
