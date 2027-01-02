@@ -814,6 +814,7 @@ pub struct MessageProcessor {
     push_service: Option<Arc<task_push::PushService>>,
     push_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     task_event_listener_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    inbox_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     skills_watcher_worker: Arc<Mutex<Option<skills::watcher::SkillsWatcherWorker>>>,
     tool_loop_config: ToolLoopConfig,
     memory_loop_config: Arc<StdRwLock<MemoryLoopConfig>>,
@@ -1523,6 +1524,7 @@ impl MessageProcessor {
             push_service: None,
             push_worker: Arc::new(Mutex::new(None)),
             task_event_listener_worker: Arc::new(Mutex::new(None)),
+            inbox_worker: Arc::new(Mutex::new(None)),
             skills_watcher_worker: Arc::new(Mutex::new(None)),
             tool_loop_config: normalized_tool_loop_config,
             memory_loop_config,
@@ -4173,6 +4175,7 @@ impl MessageProcessor {
         for worker in [
             &self.resilience_worker,
             &self.task_event_listener_worker,
+            &self.inbox_worker,
             &self.push_worker,
             &self.hook_recovery_worker,
         ] {
@@ -4862,6 +4865,7 @@ impl MessageProcessor {
     }
 
     async fn start_task_event_listener(self: &Arc<Self>) {
+        self.start_inbox_worker().await;
         self.start_push_worker().await;
         let mut guard = self.task_event_listener_worker.lock().await;
         if guard.is_some() {
@@ -6172,6 +6176,7 @@ impl MessageProcessor {
             push_service: None,
             push_worker: Arc::new(Mutex::new(None)),
             task_event_listener_worker: Arc::new(Mutex::new(None)),
+            inbox_worker: Arc::new(Mutex::new(None)),
             skills_watcher_worker: Arc::new(Mutex::new(None)),
             tool_loop_config: normalized_tool_loop_config,
             memory_loop_config,

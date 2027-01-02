@@ -135,6 +135,7 @@ async fn grant_and_completion_race_uses_durable_writer_order_not_request_clock()
         .unwrap()
         .unwrap();
     let expected = u64::from(run.inbox_sequence.unwrap() > grant.inbox_after_sequence.unwrap());
+    pioneer_crud_tasks::test_support::completion_inbox::project(&db.maintenance()).await;
     assert_eq!(unread(&store, A).await, expected);
     assert_eq!(unread(&store, B).await, 1);
     // A rolled-back regrant never becomes the start of a different interval.
@@ -149,6 +150,7 @@ async fn grant_and_completion_race_uses_durable_writer_order_not_request_clock()
     .unwrap();
     tx.rollback().await.unwrap();
     assert_eq!(grant_workspace(&store).await, grant);
+    pioneer_crud_tasks::test_support::completion_inbox::project(&db.maintenance()).await;
     assert_eq!(unread(&store, A).await, expected);
 }
 
@@ -203,6 +205,7 @@ async fn publication_intervals_use_operation_time_and_preserve_continuous_partic
         chrono::Utc::now().timestamp(),
     )
     .await;
+    pioneer_crud_tasks::test_support::completion_inbox::project(&db.maintenance()).await;
     assert_eq!(
         unread(&store, A).await,
         1,
@@ -238,10 +241,12 @@ async fn publication_intervals_use_operation_time_and_preserve_continuous_partic
     patch(pioneer_crud::PersistedThreadAccessClass::Private)
         .await
         .unwrap();
+    pioneer_crud_tasks::test_support::completion_inbox::project(&db.maintenance()).await;
     assert_eq!(unread(&store, A).await, 0);
     patch(pioneer_crud::PersistedThreadAccessClass::Workspace)
         .await
         .unwrap();
+    pioneer_crud_tasks::test_support::completion_inbox::project(&db.maintenance()).await;
     assert_eq!(
         unread(&store, A).await,
         0,

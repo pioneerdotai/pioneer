@@ -283,18 +283,14 @@ impl MessageProcessor {
             self.dirty_push_peers(
                 request_context,
                 &response_payload.workspace_id,
-                Some(&response_payload.thread_id),
-                None,
+                &response_payload.thread_id,
             );
         }
         if let Some(mutation) = push_mutation {
-            mutation.finish(
-                Some((
-                    response_payload.thread_id.clone(),
-                    response_payload.unread_count,
-                )),
-                None,
-            );
+            mutation.finish(Some((
+                response_payload.thread_id.clone(),
+                response_payload.unread_count,
+            )));
         }
         log_thread_read_outcome(
             thread_id,

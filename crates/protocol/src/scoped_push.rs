@@ -20,6 +20,9 @@ pub struct WorkspacePushParams {
     #[serde(default, skip_serializing_if = "is_false")]
     pub thread_sections: bool,
     pub inbox: bool,
+    // Skip retained history while keeping live completion notifications.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inbox_badge_only: bool,
     /// Known metadata identities; indicators never discover or create threads.
     #[serde(default)]
     pub thread_ids: Vec<String>,

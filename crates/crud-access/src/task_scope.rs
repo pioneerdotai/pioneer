@@ -145,20 +145,22 @@ pub fn task_scope_query(
         )
         .join_as(
             JoinType::LeftJoin,
-            thread_lineage::Entity,
-            S::Lineage,
-            Expr::col((S::Lineage, thread_lineage::Column::ChildThreadId))
-                .equals((S::Origin, thread::Column::Id)),
-        )
-        .join_as(
-            JoinType::LeftJoin,
             thread::Entity,
             S::Thread,
             Condition::all()
                 .add(
                     Expr::col((S::Thread, thread::Column::Id)).eq(Expr::case(
                         Expr::col((S::Origin, thread::Column::AccessClass)).eq("internal"),
-                        Expr::col((S::Lineage, thread_lineage::Column::RootThreadId)),
+                        Expr::from(
+                            Query::select()
+                                .column((S::Lineage, thread_lineage::Column::RootThreadId))
+                                .from_as(thread_lineage::Entity, S::Lineage)
+                                .and_where(
+                                    Expr::col((S::Lineage, thread_lineage::Column::ChildThreadId))
+                                        .equals((S::Origin, thread::Column::Id)),
+                                )
+                                .to_owned(),
+                        ),
                     )
                     .finally(Expr::col((S::Origin, thread::Column::Id)))),
                 )

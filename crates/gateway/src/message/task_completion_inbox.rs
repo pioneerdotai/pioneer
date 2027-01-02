@@ -7,7 +7,62 @@ use pioneer_protocol::{
     TaskCompletionInboxListResponse,
 };
 
+fn inbox_retry_delay(previous: Duration) -> Duration {
+    previous
+        .saturating_mul(2)
+        .clamp(Duration::from_millis(250), Duration::from_secs(30))
+}
+
 impl MessageProcessor {
+    /// Same lifetime as Task fanout, independent of connections and RPCs.
+    /// Acknowledge before discovering durable tickets, including on startup.
+    pub(super) async fn start_inbox_worker(self: &Arc<Self>) {
+        let mut worker = self.inbox_worker.lock().await;
+        if worker.is_some() {
+            return;
+        }
+        let database = self
+            .crud_store
+            .with_maintenance_access()
+            .database_connection();
+        let mut changes = database.work_signal("tasks.inbox").subscribe();
+        let owner = Arc::downgrade(self);
+        *worker = Some(tokio::spawn(async move {
+            let mut retry = Duration::ZERO;
+            loop {
+                let Some(processor) = owner.upgrade() else {
+                    break;
+                };
+                let result: anyhow::Result<bool> = async {
+                    changes.begin_pass(&database).await?;
+                    pioneer_crud::project_inbox_pass(&database, |workspace, changes| {
+                        processor.publish_inbox_changes(workspace, changes);
+                    })
+                    .await
+                }
+                .await;
+                drop(processor);
+                match result {
+                    Ok(more) => {
+                        retry = Duration::ZERO;
+                        if more {
+                            tokio::task::yield_now().await;
+                        } else {
+                            changes.changed().await;
+                        }
+                    }
+                    Err(error) => {
+                        retry = inbox_retry_delay(retry);
+                        warn!(error = %error, ?retry, "inbox projection will retry outstanding tickets");
+                        // A new signal must not bypass backoff during an outage.
+                        // begin_pass observes all intervening commits before discovery.
+                        tokio::time::sleep(retry).await;
+                    }
+                }
+            }
+        }));
+    }
+
     fn completion_inbox_access<'a>(
         &self,
         context: &'a RequestContext,
@@ -69,38 +124,30 @@ impl MessageProcessor {
             .await;
             return;
         };
-        let push_mutation = read_all
-            .then(|| {
-                self.begin_push_mutation(context.connection_id(), workspace.workspace_id(), false)
-            })
-            .flatten();
         let result = async {
             let limit = params.limit.unwrap_or(30).clamp(1, 100) as usize;
             // A short read snapshot keeps the page and total on the same ACL
             // and receipt revision. Release it before projection/serialization.
             let db = self.crud_store.database_connection();
             if read_all {
-                pioneer_crud::mark_all_task_completion_inbox_read(
-                    &db,
+                let change = db.work_signal("tasks.inbox").changing();
+                let changed = pioneer_crud::mark_all_task_completion_inbox_read(
+                    &db.maintenance(),
                     &access,
                     &chrono::Utc::now().to_rfc3339(),
                 )
                 .await?;
-                // The mutation is durable and writer capacity has been released.
-                // Invalidate even if the subsequent response snapshot fails.
-                self.dirty_push_inbox(
-                    workspace.workspace_id(),
-                    Some(&context.principal().principal_id),
-                    Some(context.connection_id()),
-                );
-                self.notify_task_completion_inbox_read_legacy(
-                    context,
-                    workspace.workspace_id(),
-                    false,
-                )
-                .await;
+                change.completed(changed);
+                if changed {
+                    self.notify_task_completion_inbox_read_legacy(
+                        context,
+                        workspace.workspace_id(),
+                        false,
+                    )
+                    .await;
+                }
             }
-            let snapshot = db.begin_read().await?;
+            let (snapshot, unread_count) = pioneer_crud::inbox_snapshot(&db, &access).await?;
             let rows = pioneer_crud::list_task_completion_inbox(
                 &snapshot,
                 &access,
@@ -108,8 +155,6 @@ impl MessageProcessor {
                 limit + 1,
             )
             .await?;
-            let unread_count =
-                pioneer_crud::count_unread_task_completion_inbox(&snapshot, &access).await?;
             snapshot.commit().await?;
             let next_cursor = if rows.len() > limit {
                 let last = &rows[limit - 1];
@@ -131,18 +176,6 @@ impl MessageProcessor {
         .await;
         match result {
             Ok(response) => {
-                if let Some(mutation) = push_mutation {
-                    mutation.finish(
-                        None,
-                        Some(pioneer_protocol::TaskInboxPatch {
-                            replace: true,
-                            upserts: response.entries.clone(),
-                            removes: Vec::new(),
-                            unread_count: response.unread_count,
-                            next_cursor: response.next_cursor.clone(),
-                        }),
-                    );
-                }
                 self.send_task_response(context.connection_id(), id, &response)
                     .await;
             }
@@ -184,37 +217,32 @@ impl MessageProcessor {
             .await;
             return;
         };
-        let push_mutation = mark_read
-            .then(|| {
-                self.begin_push_mutation(context.connection_id(), workspace.workspace_id(), false)
-            })
-            .flatten();
         let result = async {
             let db = self.crud_store.database_connection();
             if mark_read {
+                let change = db.work_signal("tasks.inbox").changing();
                 let at = chrono::Utc::now().to_rfc3339();
-                pioneer_crud::mark_task_completion_inbox_read(&db, &access, &params.run_id, &at)
-                    .await?;
-                self.dirty_push_peers(
-                    context,
-                    workspace.workspace_id(),
-                    None,
-                    Some(&params.run_id),
-                );
-                // Commit already happened; notify peers even if response loading fails.
-                self.notify_task_completion_inbox_read_legacy(
-                    context,
-                    workspace.workspace_id(),
-                    false,
+                let changed = pioneer_crud::mark_task_completion_inbox_read(
+                    &db,
+                    &access,
+                    &params.run_id,
+                    &at,
                 )
-                .await;
+                .await?;
+                change.completed(changed);
+                if changed {
+                    self.notify_task_completion_inbox_read_legacy(
+                        context,
+                        workspace.workspace_id(),
+                        false,
+                    )
+                    .await;
+                }
             }
-            let snapshot = db.begin_read().await?;
+            let (snapshot, unread_count) = pioneer_crud::inbox_snapshot(&db, &access).await?;
             let row =
                 pioneer_crud::find_task_completion_inbox_entry(&snapshot, &access, &params.run_id)
                     .await?;
-            let unread_count =
-                pioneer_crud::count_unread_task_completion_inbox(&snapshot, &access).await?;
             snapshot.commit().await?;
             row.map(|row| {
                 completion_inbox_entry(workspace.workspace_id(), row).map(|entry| {
@@ -229,18 +257,6 @@ impl MessageProcessor {
         .await;
         match result {
             Ok(Some(entry)) => {
-                if let Some(mutation) = push_mutation {
-                    mutation.finish(
-                        None,
-                        Some(pioneer_protocol::TaskInboxPatch {
-                            replace: false,
-                            upserts: Vec::new(),
-                            removes: vec![params.run_id.clone()],
-                            unread_count: entry.unread_count,
-                            next_cursor: None,
-                        }),
-                    );
-                }
                 self.send_task_response(context.connection_id(), id, &entry)
                     .await;
             }
@@ -290,8 +306,10 @@ impl MessageProcessor {
             .await;
             return;
         }
+        let db = self.crud_store.database_connection();
+        let change = db.work_signal("tasks.inbox").changing();
         let result = pioneer_crud::mark_viewed_task_completion_inbox_read_with_changes(
-            &self.crud_store.database_connection(),
+            &db,
             &access,
             &params,
             &chrono::Utc::now().to_rfc3339(),
@@ -299,17 +317,9 @@ impl MessageProcessor {
         .await;
         match result {
             Ok(viewed) => {
-                if !viewed.changed_run_ids.is_empty() {
-                    for run in &viewed.changed_run_ids {
-                        self.dirty_push(
-                            workspace.workspace_id(),
-                            None,
-                            None,
-                            Some(run),
-                            false,
-                            Some(&context.principal().principal_id),
-                        );
-                    }
+                let changed = !viewed.changed_run_ids.is_empty();
+                change.completed(changed);
+                if changed {
                     self.notify_task_completion_inbox_read_legacy(
                         context,
                         workspace.workspace_id(),
@@ -330,17 +340,7 @@ impl MessageProcessor {
         }
     }
 
-    pub(super) async fn notify_task_completion_inbox_read(
-        &self,
-        context: &RequestContext,
-        workspace_id: &str,
-    ) {
-        self.dirty_push_inbox(workspace_id, Some(&context.principal().principal_id), None);
-        self.notify_task_completion_inbox_read_legacy(context, workspace_id, false)
-            .await;
-    }
-
-    async fn notify_task_completion_inbox_read_legacy(
+    pub(super) async fn notify_task_completion_inbox_read_legacy(
         &self,
         context: &RequestContext,
         workspace_id: &str,
@@ -353,10 +353,8 @@ impl MessageProcessor {
             .connection_ids_for_principal(&context.principal().principal_id)
             .await
             .into_iter()
-            // Only viewed has a mandatory post-confirmation range reload in
-            // shared Client (desktop and mobile); independent hints and other
-            // read paths keep their original fanout. A failed reload surfaces
-            // an error/Retry instead of depending on this redundant own hint.
+            // A viewed acknowledgement already confirms the source proofs.
+            // Subscribed devices receive their absolute value via workspace/push.
             .filter(|connection| !exclude_source || *connection != context.connection_id())
             .collect();
         let hint = pioneer_protocol::TaskCompletionInboxChangedNotification {
@@ -407,4 +405,18 @@ pub(super) fn completion_inbox_entry(
             .map(|error| crate::task_projection::project_error(error).error.message),
         read_at: row.read_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_retries_back_off_and_are_bounded() {
+        let mut delay = Duration::ZERO;
+        for millis in [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+            delay = inbox_retry_delay(delay);
+            assert_eq!(delay, Duration::from_millis(millis));
+        }
+    }
 }

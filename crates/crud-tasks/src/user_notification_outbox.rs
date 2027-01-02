@@ -149,7 +149,7 @@ pub async fn acknowledge_user_notification<C: ConnectionTrait>(
     recipient_principal_id: &str,
     notification_id: &str,
     acknowledged_at_unix: i64,
-) -> Result<Option<user_notification_outbox::Model>> {
+) -> Result<Option<(user_notification_outbox::Model, bool)>> {
     let Some(model) = find_user_notification_for_recipient(
         db,
         workspace_id,
@@ -161,12 +161,12 @@ pub async fn acknowledge_user_notification<C: ConnectionTrait>(
         return Ok(None);
     };
     if model.acknowledged_at.is_some() {
-        return Ok(Some(model));
+        return Ok(Some((model, false)));
     }
     let acknowledged_at = chrono::DateTime::from_timestamp(acknowledged_at_unix, 0)
         .context("invalid user notification acknowledgement timestamp")?
         .fixed_offset();
-    user_notification_outbox::Entity::update_many()
+    let update = user_notification_outbox::Entity::update_many()
         .col_expr(
             user_notification_outbox::Column::Status,
             Expr::val("acknowledged"),
@@ -182,8 +182,14 @@ pub async fn acknowledge_user_notification<C: ConnectionTrait>(
         .exec(db)
         .await
         .context("failed to acknowledge durable user notification")?;
-    find_user_notification_for_recipient(db, workspace_id, recipient_principal_id, notification_id)
-        .await
+    let row = find_user_notification_for_recipient(
+        db,
+        workspace_id,
+        recipient_principal_id,
+        notification_id,
+    )
+    .await?;
+    Ok(row.map(|row| (row, update.rows_affected != 0)))
 }
 
 #[cfg(test)]
@@ -256,7 +262,7 @@ mod tests {
                     .is_empty()
             );
 
-            let acknowledged = acknowledge_user_notification(
+            let (acknowledged, changed) = acknowledge_user_notification(
                 db,
                 "workspace-a",
                 "principal-a",
@@ -266,6 +272,19 @@ mod tests {
             .await
             .expect("acknowledge notification")
             .expect("notification exists");
+            assert!(changed);
+            let (replayed, changed) = acknowledge_user_notification(
+                db,
+                "workspace-a",
+                "principal-a",
+                "notification-a",
+                1_700_000_011,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(!changed);
+            assert_eq!(replayed.acknowledged_at, acknowledged.acknowledged_at);
             assert_eq!(acknowledged.status, "acknowledged");
             assert_eq!(
                 acknowledged

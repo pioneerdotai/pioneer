@@ -236,11 +236,35 @@ fn fanout_metadata_query(
     after: i64,
     limit: usize,
 ) -> sea_orm::Select<task_event::Entity> {
+    use pioneer_protocol::constants::events;
+
+    // Test the committed ticket once per page, before payload admission.
+    // A progress-only page never evaluates the inbox subquery.
+    let inbox: Expr = Expr::case(
+        task_event::Column::EventType.is_in([
+            events::TASK_RUN_COMPLETED,
+            events::TASK_RUN_FAILED,
+            events::TASK_RUN_BLOCKED,
+            events::TASK_RUN_CANCELLED,
+            events::TASK_RUN_CREATED,
+            events::TASK_RUN_RETRY_SCHEDULED,
+            events::TASK_FAILED, // includes DepthLimitExceeded
+            events::TASK_UPDATED,
+            events::TASK_DETACHED,
+            events::TASK_PAUSED,
+            events::TASK_RESUMED,
+            events::TASK_TREE_CHANGED,
+        ]),
+        Expr::exists(crate::completion_inbox::pending_for_task(task_id)),
+    )
+    .finally(false)
+    .into();
     // Select the persisted original length without fetching the payload.
     task_event::Entity::find()
         .select_only()
         .columns([task_event::Column::Id, task_event::Column::Sequence])
         .column_as(task_event::Column::PayloadJsonBytes, "payload_bytes")
+        .column_as(inbox, "inbox_pending")
         .filter(task_event::Column::TaskId.eq(task_id))
         .filter(task_event::Column::Sequence.gt(after))
         .order_by_asc(task_event::Column::Sequence)
@@ -259,13 +283,18 @@ pub async fn fanout_page(
 ) -> Result<crate::event_fanout::TaskEventFanoutPage<task_event::Model>> {
     let bytes = *bytes_left;
     let metadata = fanout_metadata_query(task_id, after, limit)
-        .into_tuple::<(String, i64, i64)>()
+        .into_tuple::<(String, i64, i64, bool)>()
         .all(db)
         .await?;
     use crate::event_fanout::TaskEventFanoutPage;
     let mut ids = Vec::new();
     let mut used = 0usize;
-    for (id, _, length) in metadata {
+    // The journal and the feed commit atomically. Signal once before decoding
+    // or delivering the page, including on replay and for linked Tasks.
+    if metadata.iter().any(|row| row.3) {
+        db.work_signal("tasks.inbox").notify();
+    }
+    for (id, _, length, _) in metadata {
         let length = usize::try_from(length).context("invalid task event byte length")?;
         if length > bytes.saturating_sub(used) {
             if ids.is_empty()

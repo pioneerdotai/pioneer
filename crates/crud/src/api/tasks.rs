@@ -27,11 +27,12 @@ pub use pioneer_crud_tasks::agent_execution_binding::{
 };
 pub use pioneer_crud_tasks::child_repository::UnreconciledTerminalTaskChildTurnRecord;
 pub use pioneer_crud_tasks::completion_inbox::{
-    TaskCompletionInboxAccess, TaskCompletionInboxRow, count_unread_task_completion_inbox,
-    find_task_completion_inbox_entry, find_unread_task_completion_inbox_entries,
-    list_task_completion_inbox, mark_all_task_completion_inbox_read,
-    mark_task_completion_inbox_read, mark_viewed_task_completion_inbox_read,
-    mark_viewed_task_completion_inbox_read_with_changes,
+    InboxChange, TaskCompletionInboxAccess, TaskCompletionInboxRow,
+    count_unread_task_completion_inbox, find_task_completion_inbox_entry,
+    find_unread_task_completion_inbox_entries, inbox_snapshot, list_task_completion_inbox,
+    mark_all_task_completion_inbox_read, mark_task_completion_inbox_read,
+    mark_viewed_task_completion_inbox_read, mark_viewed_task_completion_inbox_read_with_changes,
+    project_inbox_pass,
 };
 pub use pioneer_crud_tasks::conversation_snapshot::{
     NewTaskRunConversationSnapshot, TaskRunConversationSnapshotRecord,

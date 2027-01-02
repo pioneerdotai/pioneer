@@ -1578,6 +1578,32 @@ async fn late_budget_result_cannot_undo_prefix_progress_or_real_error_bookkeepin
 }
 
 #[tokio::test]
+async fn progress_does_not_signal_inbox_even_with_outstanding_workspace_work() {
+    use futures_util::FutureExt;
+    pioneer_postgres_test::with_database(async |fixture| {
+        let store = store(fixture).await;
+        let task = created(&store, "inbox-progress").await;
+        drain_custom_publisher_fanout(&store).await;
+        store
+            .connection
+            .execute_unprepared(
+                "INSERT INTO pioneer_inbox.feed(workspace_id) VALUES ('ws_task')
+             ON CONFLICT (workspace_id) DO UPDATE SET pending=true",
+            )
+            .await?;
+        let mut inbox = store.connection.work_signal("tasks.inbox").subscribe();
+        inbox.begin_pass(&store.connection).await?;
+        progress(&store, &task.id, "still running").await;
+        assert!(inbox.changed().now_or_never().is_none());
+        assert_eq!(drain_custom_publisher_fanout(&store).await.len(), 1);
+        assert!(inbox.changed().now_or_never().is_none());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn nonexecuting_trigger_reconciliation_wakes_fanout_and_noop_stays_parked() {
     pioneer_postgres_test::with_database(async |fixture| {
         let store = store(fixture).await;
@@ -1959,6 +1985,10 @@ async fn task_events_append_project_and_read_back_lifecycle_state() {
         let run = sample_task_run(timestamp);
         let agent_spec = sample_task_agent_spec(timestamp);
 
+        use futures_util::FutureExt;
+        let mut inbox = store.connection.work_signal("tasks.inbox").subscribe();
+        inbox.begin_pass(&store.connection).await?;
+
         let created = store
             .append_task_event(
                 TaskEventPayload::TaskCreated { task: task.clone() },
@@ -2003,6 +2033,9 @@ async fn task_events_append_project_and_read_back_lifecycle_state() {
             .await
             .expect("run started event should append");
 
+        store.task_event_fanout_page(&task.id, 0, 128, &mut { BYTES }, true).await?;
+        assert!(inbox.changed().now_or_never().is_none());
+
         store
             .append_task_event(
                 TaskEventPayload::RunCompleted {
@@ -2020,6 +2053,19 @@ async fn task_events_append_project_and_read_back_lifecycle_state() {
             )
             .await
             .expect("run completed event should append");
+
+        // A committed completion must wake the owner even when this page
+        // cannot deliver its payload yet. Replaying a drained ticket is idle.
+        assert!(matches!(
+            store.task_event_fanout_page(&task.id, 4, 128, &mut 0, false).await?,
+            TaskEventFanoutPage::BudgetDeferred
+        ));
+        assert!(inbox.changed().now_or_never().is_some());
+        inbox.begin_pass(&store.connection).await?;
+        let db = store.connection.maintenance();
+        assert!(!crate::completion_inbox::project_inbox_pass(&db, |_, _| {}).await?);
+        store.task_event_fanout_page(&task.id, 4, 128, &mut { BYTES }, true).await?;
+        assert!(inbox.changed().now_or_never().is_none());
 
         let completed = store
             .append_task_event(

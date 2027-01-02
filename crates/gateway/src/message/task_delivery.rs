@@ -196,8 +196,10 @@ impl MessageProcessor {
             .await;
             return;
         }
-        let row = match pioneer_crud::acknowledge_user_notification(
-            &self.crud_store.database_connection(),
+        let db = self.crud_store.database_connection();
+        let change = db.work_signal("tasks.inbox").changing();
+        let (row, changed) = match pioneer_crud::acknowledge_user_notification(
+            &db,
             workspace.workspace_id(),
             request_context.principal().principal_id.as_str(),
             params.notification_id.trim(),
@@ -207,6 +209,7 @@ impl MessageProcessor {
         {
             Ok(Some(row)) => row,
             Ok(None) => {
+                change.completed(false);
                 self.send_error(
                     connection_id,
                     AuthorizationExternalError::NotFound.response(request_id),
@@ -228,6 +231,7 @@ impl MessageProcessor {
                 return;
             }
         };
+        change.completed(changed);
         let notification = match task_user_notification_from_row(row) {
             Ok(notification) => notification,
             Err(error) => {
@@ -244,8 +248,14 @@ impl MessageProcessor {
                 return;
             }
         };
-        self.notify_task_completion_inbox_read(request_context, workspace.workspace_id())
+        if changed {
+            self.notify_task_completion_inbox_read_legacy(
+                request_context,
+                workspace.workspace_id(),
+                false,
+            )
             .await;
+        }
         let response = pioneer_protocol::TaskUserNotificationAcknowledgeResponse { notification };
         match JsonRpcResponse::from_result(request_id.clone(), &response) {
             Ok(response) => {

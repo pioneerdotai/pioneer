@@ -291,6 +291,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             // This fixture drives the existing durable fanout quantum directly,
             // so no background dispatcher races the observation barriers.
         }
+        processor.start_inbox_worker().await;
         let start = generate_test_request_id("pushclient", "start");
         processor.process_request_for_connection(source, &json!({
             "jsonrpc":"2.0", "id":start, "method":"thread/start",
@@ -507,8 +508,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             workspace_id: workspace.clone(),
         }, NonZeroUsize::new(32).unwrap()));
         if hidden_cli_start {
-            // Subscription retains delivery; the shell's visible demand owns
-            // initial inbox loading before combined push can be negotiated.
+            // The badge joins the workspace snapshot without a list RPC.
             core.0.dispatch(pioneer_client::core::ClientIntent::SetScopeDemand {
                 scope: ClientScope::TaskInbox { workspace_id: workspace.clone() },
                 demand: pioneer_client::core::ClientDemand::Visible,
@@ -538,7 +538,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             stage.set("hidden CLI activation and root activity");
             assert!(!core.0.workspace_tree(&workspace).unwrap().snapshot().threads_by_id.contains_key(&child.child_thread_id));
             let baseline_prefix = prefix_requests.load(Ordering::SeqCst);
-            assert!(baseline_prefix > 0, "visible inbox demand reached the Gateway bootstrap");
+            assert_eq!(baseline_prefix,0,"badge bootstrap must not fetch the inbox");
             let baseline_push = push_requests.load(Ordering::SeqCst);
             let source_epoch="hidden-source-combined";
             let register_source=generate_test_request_id("pushclient","source-combined");
@@ -546,7 +546,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
                 "jsonrpc":"2.0","id":register_source,"method":pioneer_protocol::constants::methods::WORKSPACE_PUSH,
                 "params":pioneer_protocol::WorkspacePushParams {
                     thread_sections: false,
-                    workspace_id:workspace.clone(),epoch:source_epoch.into(),tree:true,inbox:true,
+                    workspace_id:workspace.clone(),epoch:source_epoch.into(),tree:true,inbox:true,inbox_badge_only:false,
                     thread_ids:vec![THREAD.into(),SECOND_THREAD.into()],run_ids:vec![],inbox_cursor:None,
                 }
             }).to_string()).await;
@@ -564,7 +564,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             let fanout = processor.scoped_for_background_reconciliation().task_event_fanout_quantum().await.unwrap();
             assert_eq!(fanout.errors, 0);
             assert!(fanout.emitted > 0);
-            hold.finish(None, None);
+            hold.finish(None);
             let started = packets_rx.recv().await.expect("root RunStarted push");
             assert_eq!(started.epoch, snapshot.epoch);
             assert!(!started.snapshot && !started.resync_required);
@@ -685,7 +685,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             assert_ne!(admitted.id,child.child_turn_id);
             assert!(matches!(admitted.author.as_ref().unwrap().actor,pioneer_protocol::PersistedActorRef::AgentExecution(_)));
             assert!(pioneer_crud::load_agent_turn_response(&store.database_connection(),&admitted.id).await.unwrap().is_some());
-            hold.finish(None, None);
+            hold.finish(None);
 
             // A second real root producer is an ordered ingress barrier after
             // start. Hidden-ID rejection would instead request tree/prefix and
@@ -699,7 +699,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             let fanout = processor.scoped_for_background_reconciliation().task_event_fanout_quantum().await.unwrap();
             assert_eq!(fanout.errors, 0);
             assert!(fanout.emitted > 0);
-            hold.finish(None, None);
+            hold.finish(None);
             stage.set("root terminal and inbox ingress");
             let mut saw_terminal = false;
             let mut saw_inbox = false;
@@ -840,7 +840,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             }, now_timestamp_secs()).await.unwrap();
             processor.notify_semantic_timeline_item_changed(&workspace, thread, turn, &answer, Some("completed")).await;
         }
-        hold.finish(None, None);
+        hold.finish(None);
         let completed = packets_rx.recv().await.expect("committed completion push");
         assert!(!completed.snapshot && !completed.resync_required);
         assert_eq!(completed.epoch, snapshot.epoch);
@@ -907,7 +907,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             workspace_id:workspace.clone(),thread_id:THREAD.into(),turn_id:RENEWED_TURN.into(),item:post.clone(),
         },now_timestamp_secs()).await.unwrap();
         processor.notify_semantic_timeline_item_changed(&workspace,THREAD,RENEWED_TURN,&post,Some("completed")).await;
-        renewal_hold.finish(None,None);
+        renewal_hold.finish(None);
         let completed=packets_rx.recv().await.expect("post renewal completion");
         assert!(!completed.snapshot && !completed.resync_required);
         assert_eq!(completed.epoch,renewed_snapshot.epoch);

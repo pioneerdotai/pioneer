@@ -269,6 +269,7 @@ impl TaskOccurrenceRepository {
         let before = self
             .get_task_occurrence_contract(&contract.occurrence_id)
             .await?;
+        let inbox = self.connection.work_signal("tasks.inbox").changing();
         let result = async {
             self.retry_write_on_conflict(|| async {
                 let transaction = self
@@ -303,6 +304,18 @@ impl TaskOccurrenceRepository {
             let after = self
                 .get_task_occurrence_contract(&contract.occurrence_id)
                 .await?;
+            // Task, delivery plan and occurrence ID are immutable. Retrying
+            // on another run moves the occurrence between completion groups.
+            if before.as_ref().map(|row| &row.run_id) != after.as_ref().map(|row| &row.run_id) {
+                crate::completion_inbox::finish_if_pending(
+                    &self.connection,
+                    inbox,
+                    crate::completion_inbox::pending_for_task(&contract.task_id),
+                )
+                .await;
+            } else {
+                inbox.completed(false);
+            }
             change.completed(before != after);
         }
         result

@@ -2,6 +2,21 @@
 //! Written for execution only after external source approval.
 use super::*;
 
+// These fixtures commit raw SQL without starting the Gateway services.
+// Drive the real background consumer at each controlled commit boundary.
+async fn project_committed_inbox(processor: &MessageProcessor) {
+    let db = processor
+        .crud_store
+        .with_maintenance_access()
+        .database_connection();
+    while pioneer_crud::project_inbox_pass(&db, |workspace, changes| {
+        processor.publish_inbox_changes(workspace, changes);
+    })
+    .await
+    .unwrap()
+    {}
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_push_delivers_committed_answer_and_read_without_tree_hint() {
     pioneer_postgres_test::with_database(async |fixture| {
@@ -360,7 +375,7 @@ async fn private_dirty_during_bootstrap_does_not_disclose_or_retire_member_scope
     processor
         .notify_thread_unread_changed(&workspace, PRIVATE)
         .await;
-    bootstrap_hold.finish(None, None);
+    bootstrap_hold.finish(None);
     let mut accepted = None;
     while accepted.is_none() {
         let frame = tokio::time::timeout(Duration::from_secs(5), member_rx.recv())
@@ -399,7 +414,7 @@ async fn private_dirty_during_bootstrap_does_not_disclose_or_retire_member_scope
         "accessible committed message",
     )
     .await;
-    hold.finish(None, None);
+    hold.finish(None);
     loop {
         let Message::Text(text) = tokio::time::timeout(Duration::from_secs(5), member_rx.recv())
             .await
@@ -458,14 +473,7 @@ async fn private_dirty_during_bootstrap_does_not_disclose_or_retire_member_scope
     store.database_connection().execute_unprepared(&format!(
         "INSERT INTO task(id,workspace_id,owner_kind,owner_id,created_by_thread_id,executor_kind,status,title,goal,priority,revision,created_at,updated_at) VALUES('K0000000000000000000B','{workspace}','workspace','{workspace}','{PUBLIC}','system','completed','Unaffected inbox','Goal',0,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP); INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind,completed_at,created_at,updated_at) VALUES('R0000000000000000000B','K0000000000000000000B','R0000000000000000000B',1,1,'succeeded','system',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
     )).await.unwrap();
-    processor.dirty_push(
-        &workspace,
-        None,
-        None,
-        Some("R0000000000000000000B"),
-        false,
-        None,
-    );
+    project_committed_inbox(&processor).await;
     send_epic6_test_message(
         &processor,
         source,
@@ -475,7 +483,7 @@ async fn private_dirty_during_bootstrap_does_not_disclose_or_retire_member_scope
         "post revoke committed accessible message",
     )
     .await;
-    hold.finish(None, None);
+    hold.finish(None);
     let next_b = recv_notification_by_method(&mut source_rx, events::WORKSPACE_PUSH_CHANGED).await;
     let next_b: pioneer_protocol::WorkspacePushNotification =
         serde_json::from_value(next_b.params.unwrap()).unwrap();
@@ -545,7 +553,7 @@ async fn inbox_reset_keeps_delivered_coverage_and_point_ack_cannot_hide_reset() 
         store.database_connection().execute_unprepared(&format!(
             "INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind,completed_at,created_at,updated_at) VALUES('{run}','K0000000000000000000I','{run}',1,{},'succeeded','system',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", index + 1
         )).await.unwrap();
-        processor.dirty_push(&workspace, None, None, Some(&run), false, None);
+        project_committed_inbox(&processor).await;
         let update = recv_notification_by_method(&mut rx, events::WORKSPACE_PUSH_CHANGED).await;
         let update: pioneer_protocol::WorkspacePushNotification =
             serde_json::from_value(update.params.unwrap()).unwrap();
@@ -565,35 +573,23 @@ async fn inbox_reset_keeps_delivered_coverage_and_point_ack_cannot_hide_reset() 
     assert_eq!(reset.unread_count, 31);
     assert_eq!(reset.next_cursor, None);
 
-    // A pending broad metadata invalidation precedes the point operation.
-    // The same production mutation hold/cache API used by the RPC handler
-    // prevents the worker from taking it while the committed receipt is written.
+    // Keep the reset pending until the receipt has been handed to this scope.
+    let mutation = processor.begin_push_mutation(connection, &workspace, false).unwrap();
     processor.dirty_push_inbox(&workspace, None, None);
-    let mutation = processor
-        .begin_push_mutation(connection, &workspace, false)
-        .unwrap();
     let run = &delivered[0].run_id;
     let principal = authenticated_test_superuser().principal_id.clone();
     store.database_connection().execute_unprepared(&format!(
         "UPDATE task SET title='After' WHERE id='K0000000000000000000I'; INSERT INTO task_run_read(principal_id,run_id,read_at) VALUES('{}','{run}',CURRENT_TIMESTAMP)", principal.as_str()
     )).await.unwrap();
-    mutation.finish(
-        None,
-        Some(pioneer_protocol::TaskInboxPatch {
-            replace: false,
-            upserts: vec![],
-            removes: vec![run.clone()],
-            unread_count: 30,
-            next_cursor: None,
-        }),
-    );
+    project_committed_inbox(&processor).await;
+    mutation.finish(None);
     let update = recv_notification_by_method(&mut rx, events::WORKSPACE_PUSH_CHANGED).await;
     let update: pioneer_protocol::WorkspacePushNotification =
         serde_json::from_value(update.params.unwrap()).unwrap();
     let update = update.inbox.unwrap();
     assert!(
         update.replace,
-        "point ready value must not swallow broad obligation"
+        "a receipt must not swallow a metadata reset"
     );
     assert_eq!(update.upserts.len(), 30);
     assert_eq!(update.unread_count, 30);
@@ -604,16 +600,11 @@ async fn inbox_reset_keeps_delivered_coverage_and_point_ack_cannot_hide_reset() 
             .all(|entry| entry.title == "After" && entry.run_id != *run)
     );
 
-    // A genuine authoritative replacement covers that same broad obligation.
     processor.dirty_push_inbox(&workspace, None, None);
-    let mutation = processor
-        .begin_push_mutation(connection, &workspace, false)
-        .unwrap();
     // The earlier replacement already removed this identity from the scope.
     // A fresh authoritative replacement carries only the retained membership.
     let mut expected_replacement = update;
     expected_replacement.removes.clear();
-    mutation.finish(None, Some(expected_replacement.clone()));
     let replacement = recv_notification_by_method(&mut rx, events::WORKSPACE_PUSH_CHANGED).await;
     let replacement: pioneer_protocol::WorkspacePushNotification =
         serde_json::from_value(replacement.params.unwrap()).unwrap();
@@ -676,7 +667,8 @@ async fn inbox_reset_keeps_delivered_coverage_and_point_ack_cannot_hide_reset() 
         .unwrap();
     assert_eq!(summary.errors, 0);
     assert!(summary.emitted >= 2);
-    hold.finish(None, None);
+    project_committed_inbox(&processor).await;
+    hold.finish(None);
     let terminal = recv_notification_by_method(&mut rx, events::WORKSPACE_PUSH_CHANGED).await;
     let terminal: pioneer_protocol::WorkspacePushNotification =
         serde_json::from_value(terminal.params.unwrap()).unwrap();
@@ -701,8 +693,12 @@ async fn inbox_reset_keeps_delivered_coverage_and_point_ack_cannot_hide_reset() 
     store.database_connection().execute_unprepared(&format!(
         "UPDATE task SET title='{large_title}' WHERE id='K0000000000000000000I'; UPDATE task_run SET result_json='{result}' WHERE task_id='K0000000000000000000I'; WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i+1 FROM n WHERE i<399) INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind,result_json,completed_at,created_at,updated_at) SELECT ('R'||lpad(i::text,20,'0')),'K0000000000000000000I',('R'||lpad(i::text,20,'0')),1,i,'succeeded','system','{result}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM n"
     )).await.unwrap();
+    // Coalesce all three committed batches into the requested replacement.
+    let hold = processor.begin_push_mutation(connection, &workspace, false).unwrap();
+    project_committed_inbox(&processor).await;
     eprintln!("inbox coverage: byte-capped replacement");
     processor.dirty_push_inbox(&workspace, None, None);
+    hold.finish(None);
     let capped = recv_notification_by_method(&mut rx, events::WORKSPACE_PUSH_CHANGED).await;
     let capped: pioneer_protocol::WorkspacePushNotification =
         serde_json::from_value(capped.params.unwrap()).unwrap();
@@ -718,7 +714,7 @@ async fn inbox_reset_keeps_delivered_coverage_and_point_ack_cannot_hide_reset() 
     store.database_connection().execute_unprepared(&format!(
         "INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind,completed_at,created_at,updated_at) VALUES('{NEW}','K0000000000000000000I','{NEW}',1,99999,'succeeded','system',(CURRENT_TIMESTAMP + INTERVAL '1 second'),CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
     )).await.unwrap();
-    processor.dirty_push(&workspace, None, None, Some(NEW), false, None);
+    project_committed_inbox(&processor).await;
     eprintln!("inbox coverage: new entry beyond retained frontier");
     let added = recv_notification_by_method(&mut rx, events::WORKSPACE_PUSH_CHANGED).await;
     let added: pioneer_protocol::WorkspacePushNotification =

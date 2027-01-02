@@ -222,11 +222,13 @@ impl InvitationService {
         .await;
         let accepted = match result {
             Ok(AcceptTransactionOutcome::Accepted(accepted)) => {
+                let inbox = database.work_signal("tasks.inbox").changing();
                 transaction
                     .commit()
                     .await
                     .context("failed to commit invitation accept transaction")
                     .map_err(InvitationAcceptServiceError::Storage)?;
+                inbox.completed(true);
                 accepted
             }
             Ok(AcceptTransactionOutcome::Unavailable { terminal_change }) => {

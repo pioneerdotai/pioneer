@@ -1,8 +1,8 @@
 //! Retained task inbox presentation over Client publications.
 use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable, StyledExt, VirtualListScrollHandle, button::*, h_flex,
-    popover::Popover, scroll::ScrollableElement, separator::Separator, spinner::Spinner,
-    theme::ActiveTheme, v_flex, v_virtual_list,
+    popover::Popover, scroll::ScrollableElement, separator::Separator, theme::ActiveTheme, v_flex,
+    v_virtual_list,
 };
 use gpui_kit::{prelude::*, *};
 use pioneer_client::{
@@ -323,7 +323,7 @@ impl TaskNotificationView {
                 .retain(|scope, _| !matches!(scope, ClientScope::TaskInbox { .. }));
             self.permissions_epoch = permissions_epoch;
             self.lazy = LazyInboxDemand::default();
-            self.refresh();
+            self.watch_inbox();
             cx.notify();
         }
         let next = self
@@ -342,6 +342,7 @@ impl TaskNotificationView {
             if opened.operation_id() > self.opened_operation {
                 self.opened_operation = opened.operation_id();
                 self.inbox_open = false;
+                self.watch_inbox();
                 cx.emit(TaskNotificationEvent::OpenThread {
                     thread_id: opened.thread_id().to_owned(),
                 });
@@ -351,10 +352,11 @@ impl TaskNotificationView {
         cx.notify();
     }
 
-    pub fn refresh(&self) {
+    fn watch_inbox(&self) {
         if let Some(workspace) = &self.workspace {
             self.client.dispatch(ClientIntent::TaskNotification {
-                intent: TaskNotificationIntent::Refresh {
+                intent: TaskNotificationIntent::Watch {
+                    list_visible: Some(self.inbox_open),
                     workspace_id: workspace.clone(),
                 },
             });
@@ -751,7 +753,6 @@ impl TaskNotificationView {
 impl Render for TaskNotificationView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let unread = self.input.as_ref().map_or(0, |p| p.unread_count());
-        let loading = self.input.as_ref().is_some_and(|p| p.is_loading());
         let labels = self.labels.clone();
         let owner = cx.weak_entity();
         let open_owner = owner.clone();
@@ -775,6 +776,7 @@ impl Render for TaskNotificationView {
                     .on_open_change(move |open, _, cx| {
                         let _ = open_owner.update(cx, |view, cx| {
                             view.inbox_open = *open;
+                            view.watch_inbox();
                             cx.notify();
                         });
                     })
@@ -793,16 +795,13 @@ impl Render for TaskNotificationView {
                                             .size_3p5()
                                             .opacity(if unread > 0 { 1.0 } else { 0.6 }),
                                     )
-                                    .when(unread > 0 && !loading, |this| {
+                                    .when(unread > 0, |this| {
                                         this.child(
                                             div()
                                                 .text_xs()
                                                 .text_color(cx.theme().primary)
                                                 .child(unread.to_string()),
                                         )
-                                    })
-                                    .when(loading, |this| {
-                                        this.child(div().child(Spinner::new().small()))
                                     }),
                             ),
                     )
