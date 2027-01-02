@@ -66,6 +66,7 @@ async fn mark_thread_read_once(
     request: MarkThreadReadRequest,
 ) -> Result<ThreadReadResponse> {
     let principal_id = request.principal_id.to_string();
+    let push = db.work_signal("tasks.push").changing();
     let transaction = db
         .begin()
         .await
@@ -140,7 +141,7 @@ async fn mark_thread_read_once(
             return Err(anyhow::Error::new(ThreadReadFailure::InvalidTarget));
         }
 
-        advance_thread_read_cursor(
+        let advanced = advance_thread_read_cursor(
             &transaction,
             &request.principal_id,
             request.thread_id.as_str(),
@@ -157,16 +158,17 @@ async fn mark_thread_read_once(
         .await?
         .context("thread read cursor is missing after monotonic upsert")?;
         let cursor = thread_read_cursor_from_model(&cursor_model);
-        Ok((thread_model.workspace_id, cursor))
+        Ok((thread_model.workspace_id, cursor, advanced))
     }
     .await;
 
     match outcome {
-        Ok((workspace_id, cursor)) => {
+        Ok((workspace_id, cursor, advanced)) => {
             transaction
                 .commit()
                 .await
                 .context("failed to commit thread read transaction")?;
+            push.completed(advanced);
             // Counting can scan an arbitrarily long thread history. The
             // cursor mutation above is the only atomic write; perform the
             // derived response count through the reader after releasing

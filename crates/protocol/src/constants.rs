@@ -10,6 +10,7 @@ pub mod methods {
     pub const AUTHORIZATION_CAPABILITIES: &str = "authorization/capabilities";
     pub const AUTH_PROFILE_UPDATE: &str = "auth/profile/update";
     pub const PUSH_RESOLVE: &str = "push/resolve";
+    pub const PUSH_RECONCILE: &str = "push/reconcile";
     pub const PUSH_STATUS: &str = "push/status";
     pub const PUSH_BIND: &str = "push/bind";
     pub const PUSH_UNBIND: &str = "push/unbind";
@@ -232,6 +233,7 @@ pub mod methods {
         AUTHORIZATION_CAPABILITIES,
         AUTH_PROFILE_UPDATE,
         PUSH_RESOLVE,
+        PUSH_RECONCILE,
         PUSH_STATUS,
         PUSH_BIND,
         PUSH_UNBIND,

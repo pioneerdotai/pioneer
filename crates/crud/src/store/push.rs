@@ -162,7 +162,7 @@ impl CrudStore {
     pub async fn push_page(&self, origin: Option<&str>, now: i64) -> Result<()> {
         let _: bool = self
             .push_write(
-                "SELECT to_jsonb(true) AS result FROM push_page($1,$2)",
+                "SELECT to_jsonb(true) AS result FROM push_page($1,$2), push_dismiss_page($2)",
                 vec![origin.map(str::to_owned).into(), now.into()],
             )
             .await?;
@@ -255,7 +255,9 @@ impl CrudStore {
     pub async fn push_deadline(&self, origin: Option<&str>) -> Result<Option<i64>> {
         call(
             &self.connection,
-            "SELECT to_jsonb(push_deadline($1)) AS result",
+            "SELECT to_jsonb(least(push_deadline($1),
+              (SELECT ceil(extract(epoch FROM min(updated_at)))::bigint+2 FROM push_delivery
+               WHERE failure_class='dismiss_pending'))) AS result",
             vec![origin.map(str::to_owned).into()],
         )
         .await
@@ -270,6 +272,34 @@ pub struct PushTarget {
 }
 
 impl CrudStore {
+    // The installed trigger predicate and the binding must see a single
+    // snapshot. The caller supplies neither principal nor device in the RPC.
+    pub async fn reconcile_push(
+        &self,
+        who: Subject<'_>,
+        origin: &str,
+        subscription: &str,
+        event_ids: &[String],
+    ) -> Result<Vec<String>> {
+        anyhow::ensure!(
+            (1..=pioneer_protocol::push::MAX_DISMISS_EVENTS).contains(&event_ids.len())
+        );
+        call(
+            &self.connection,
+            include_str!("push_reconcile.sql"),
+            vec![
+                who.gateway.into(),
+                who.principal.into(),
+                who.device.into(),
+                who.session.into(),
+                origin.into(),
+                subscription.into(),
+                serde_json::to_value(event_ids)?.into(),
+            ],
+        )
+        .await
+    }
+
     // The queue has no generated entity. Its composite binding fence, recursive
     // lineage and per-source predicates must see one read snapshot.
     pub async fn push_target(

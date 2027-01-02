@@ -35,6 +35,7 @@ pub enum PushAction {
     Bind(Bind),
     Unbind(Unbind),
     Resolve(pioneer_protocol::push::Resolve),
+    Reconcile(pioneer_protocol::push::Reconcile),
     OpenTask(pioneer_protocol::push::Resolve),
 }
 
@@ -44,6 +45,7 @@ pub enum PushAction {
 pub enum PushReply {
     Status(Status),
     Target(pioneer_protocol::push::Target),
+    Reconciled(pioneer_protocol::push::Reconciled),
     TaskThread(String),
     Unsupported,
     Conflict,
@@ -71,6 +73,41 @@ impl ClientCore {
         let transport = sender.requests_for_connection(request.connection_id);
         let timeout = Duration::from_secs(20);
         let response: anyhow::Result<Status> = match &request.action {
+            PushAction::Reconcile(params) => {
+                let result: anyhow::Result<pioneer_protocol::push::Reconciled> =
+                    rpc::send_json_rpc_request_typed(
+                        &transport,
+                        methods::PUSH_RECONCILE,
+                        params,
+                        timeout,
+                    );
+                if !valid() {
+                    return PushReply::Stale;
+                }
+                return match result {
+                    Ok(reply)
+                        if reply.event_ids.len() <= params.event_ids.len()
+                            && reply
+                                .event_ids
+                                .iter()
+                                .all(|id| params.event_ids.contains(id)) =>
+                    {
+                        PushReply::Reconciled(reply)
+                    }
+                    Err(error)
+                        if matches!(
+                            rpc::json_rpc_response_error(&error),
+                            Some(JsonRpcResponseError::Server {
+                                code: Some(pioneer_protocol::METHOD_NOT_FOUND_CODE),
+                                ..
+                            })
+                        ) =>
+                    {
+                        PushReply::Unsupported
+                    }
+                    _ => PushReply::Unavailable,
+                };
+            }
             PushAction::Resolve(params) | PushAction::OpenTask(params) => {
                 use pioneer_protocol::push::Target;
                 let result: anyhow::Result<Target> = rpc::send_json_rpc_request_typed(

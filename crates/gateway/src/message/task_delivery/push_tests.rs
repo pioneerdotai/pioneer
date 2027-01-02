@@ -267,6 +267,59 @@ async fn obsolete(db: &CrudStore, lease: &str) {
     );
 }
 
+// Move past the coalescing deadline without sleeping. A retry must keep
+// the command ID, expiration, subscription and exact target set.
+async fn expect_dismiss(processor: &MessageProcessor, ids: &[String]) {
+    let db = &processor.crud_store;
+    let n = now_timestamp_secs() + 4;
+    assert!(
+        db.push_deadline(Some(ORIGIN))
+            .await
+            .unwrap()
+            .is_some_and(|due| due <= n)
+    );
+    db.push_page(Some(ORIGIN), n).await.unwrap();
+    let job = db
+        .push_claim(n, false)
+        .await
+        .unwrap()
+        .expect("dismiss command");
+    let body = processor.prepare_push_for_test(&job, ORIGIN).await.unwrap();
+    let Work::Deliver { event_id, .. } = &job.kind else {
+        panic!("expected delivery")
+    };
+    assert_eq!(
+        body,
+        json!({
+            "subscriptionId":"phone", "eventId":event_id, "expiresAt":job.expires_at,
+            "type":"notification.dismiss", "data":{"eventIds":ids}
+        })
+    );
+    assert!(!ids.contains(event_id));
+    assert!(
+        processor
+            .prepare_push_for_test(&job, "https://wrong.example")
+            .await
+            .is_none()
+    );
+    assert!(db.push_finish(&job.claim, n, n + 1, "retry").await.unwrap());
+    db.push_page(Some(ORIGIN), n + 1).await.unwrap();
+    let retry = db.push_claim(n + 1, false).await.unwrap().unwrap();
+    assert_eq!(
+        processor
+            .prepare_push_for_test(&retry, ORIGIN)
+            .await
+            .unwrap(),
+        body
+    );
+    assert!(
+        db.push_finish(&retry.claim, n + 1, 0, "accepted")
+            .await
+            .unwrap()
+    );
+    assert!(db.push_claim(n + 1, false).await.unwrap().is_none());
+}
+
 async fn bind_owner(db: &CrudStore, task: &str) -> task_execution_admission::Model {
     let a = task_execution_admission::Entity::find_by_id(task.to_owned())
         .one(&db.database_connection())
@@ -353,6 +406,114 @@ async fn push_notification_mention_is_personal_and_disappears_on_edit() {
     row.mentions_json = Set("[]".into());
     row.update(&conn).await.unwrap();
     obsolete(db, &key).await;
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn push_read_receipt_dismisses_only_the_bound_phones_mention() {
+    use crate::message::tests::{semantic_block_sort_key, synthetic_user_timeline_block};
+
+    let f = historical_task_fixture(TaskDeliveryMode::UserNotification).await;
+    let db = &f.processor.crud_store;
+    let a = bind_owner(db, &f.run.task_id).await;
+    let conn = db.database_connection();
+    let actor =
+        pioneer_entity::gateway_principal::Entity::find_by_id(a.initiating_principal_id.clone())
+            .one(&conn)
+            .await
+            .unwrap()
+            .unwrap();
+    let mut row = turn::Entity::find_by_id(TURN.to_owned())
+        .one(&conn)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    row.initiated_by_actor_id = Set(Some("P00000000000000000402".into()));
+    row.mentions_json =
+        Set(json!([{"nickname":"alice","principal_id":a.initiating_principal_id}]).to_string());
+    let row = row.update(&conn).await.unwrap();
+    // The historical fixture starts the parent turn with empty input, so it
+    // has no user message for the read cursor to target.
+    let sort_key = semantic_block_sort_key(row.created_at.timestamp_millis(), TURN, 0, "user");
+    synthetic_user_timeline_block(
+        &a.workspace_id,
+        &a.root_thread_id,
+        TURN,
+        sort_key.clone(),
+        row.created_at,
+    )
+    .insert(&conn)
+    .await
+    .unwrap();
+    let job = claim_for_thread(
+        db,
+        &a.initiating_principal_id,
+        "message.mentioned",
+        &a.root_thread_id,
+    )
+    .await;
+    let Work::Deliver { event_id, .. } = job.kind else {
+        panic!("expected delivery")
+    };
+    assert!(
+        db.push_finish(&job.claim, now_timestamp_secs(), 0, "accepted")
+            .await
+            .unwrap()
+    );
+    let who = |session| pioneer_crud::push::Subject {
+        gateway: &actor.gateway_id,
+        principal: &a.initiating_principal_id,
+        device: "D00000000000000000401",
+        session,
+    };
+    let session = "S00000000000000000401";
+    let ids = vec![event_id.clone(), uuid::Uuid::new_v4().to_string()];
+    assert!(
+        db.reconcile_push(who(session), ORIGIN, "phone", &ids)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let read = pioneer_crud::MarkThreadReadRequest {
+        workspace_id: a.workspace_id.clone(),
+        thread_id: a.root_thread_id.clone(),
+        principal_id: pioneer_protocol::PrincipalId::new(a.initiating_principal_id.clone())
+            .unwrap(),
+        through_turn_id: TURN.into(),
+        through_block: None,
+        read_at_unix: now_timestamp_secs(),
+    };
+    let receipt = db.mark_thread_read(read.clone()).await.unwrap();
+    assert_eq!(receipt.cursor.sort_key, sort_key);
+    assert!(
+        db.reconcile_push(who("wrong-session"), ORIGIN, "phone", &ids)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.reconcile_push(who(session), ORIGIN, "other", &ids)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        db.reconcile_push(who(session), ORIGIN, "phone", &ids)
+            .await
+            .unwrap(),
+        vec![event_id.clone()]
+    );
+    expect_dismiss(&f.processor, std::slice::from_ref(&event_id)).await;
+    db.mark_thread_read(read).await.unwrap();
+    let later = now_timestamp_secs() + 12;
+    db.push_page(Some(ORIGIN), later).await.unwrap();
+    assert!(db.push_claim(later, false).await.unwrap().is_none());
+    assert_eq!(
+        db.reconcile_push(who(session), ORIGIN, "phone", &ids)
+            .await
+            .unwrap(),
+        vec![event_id]
+    );
 }
 
 #[pioneer_postgres_test::postgres_test]
@@ -467,7 +628,13 @@ async fn push_notification_request_needs_authority_and_is_revoked_on_answer() {
             .unwrap()
             .expect("answered request still opens the thread");
         assert_eq!(target.details["pending"], false);
-        obsolete(db, &key).await;
+        assert!(db.push_live_source(&key, ORIGIN).await.unwrap().is_none());
+        assert!(
+            !db.push_finish(&key, now_timestamp_secs(), 0, "accepted")
+                .await
+                .unwrap()
+        );
+        expect_dismiss(&f.processor, std::slice::from_ref(event_id)).await;
     }
 }
 
@@ -614,5 +781,14 @@ async fn push_notification_review_uses_admission_round_and_human_policy() {
     row.status = Set("rejected".into());
     row.resolved_at = Set(Some(chrono::Utc::now().fixed_offset()));
     row.update(&conn).await.unwrap();
-    obsolete(db, &key).await;
+    assert!(db.push_live_source(&key, ORIGIN).await.unwrap().is_none());
+    assert!(
+        !db.push_finish(&key, now_timestamp_secs(), 0, "accepted")
+            .await
+            .unwrap()
+    );
+    let Work::Deliver { event_id, .. } = job.kind else {
+        panic!("expected delivery")
+    };
+    expect_dismiss(&f.processor, &[event_id]).await;
 }
